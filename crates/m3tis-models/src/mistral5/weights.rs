@@ -9,7 +9,7 @@
 use super::config::{BlockSpec, FfnKind, Mistral5Config, Mistral5MtpConfig, MixerKind};
 use super::weight_cache;
 use crate::engine::LoadOptions;
-use crate::weight_cache::is_cache_data_error;
+use crate::weight_cache::{is_cache_data_error, weight_cache_data_err};
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Stream};
 use m3tis_format::safetensors::SafetensorsIndex;
@@ -19,6 +19,28 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Default BF16 biased exponent threshold for pruning dead Clamped-ReLU² neurons in Mistral 5
+/// dense and shared FFNs (`112` -> `< 2^(112-127) = 2^-15`, squared output `~1e-10`).
+pub const DEFAULT_PRUNE_DENSE_EXP: u8 = 112;
+
+/// Select the BF16 biased-exponent threshold (`0` disables pruning, `1..=254` prunes rows whose
+/// max element magnitude is strictly below `2^(exp - 127)`).
+pub fn select_prune_dense_exp() -> u8 {
+    match std::env::var("M3TIS_MISTRAL5_PRUNE_DENSE_EXP") {
+        Ok(raw) => match raw.trim().parse::<u8>() {
+            Ok(0) => 0,
+            Ok(v) if v <= 254 => v,
+            _ => {
+                eprintln!(
+                    "[mistral5] ignoring invalid M3TIS_MISTRAL5_PRUNE_DENSE_EXP='{raw}' (expected 0..=254); using {DEFAULT_PRUNE_DENSE_EXP}"
+                );
+                DEFAULT_PRUNE_DENSE_EXP
+            }
+        },
+        Err(_) => DEFAULT_PRUNE_DENSE_EXP,
+    }
+}
 
 /// Dense projection precision in VRAM. Stored in both weight-cache and prefix-cache fingerprints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,12 +346,14 @@ pub struct Mistral5Weights {
     pub mtp: Option<MtpWeights>,
     pub dense_mode: DenseMode,
     pub head_q4: bool,
+    pub prune_dense_exp: u8,
     pub source_content_digest: u64,
     pub dense_vram_bytes: usize,
     pub mtp_vram_bytes: usize,
 }
 
 impl Mistral5Weights {
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         ctx: &Arc<CudaContext>,
         stream: &Stream,
@@ -339,6 +363,7 @@ impl Mistral5Weights {
         cfg: &Mistral5Config,
         opts: &LoadOptions,
         load_mtp: bool,
+        prune_dense_exp: u8,
     ) -> Result<Self> {
         let mut checkpoint = SafetensorsIndex::open_dir(dir)?;
         let track_content = opts.weight_cache_dir.is_some()
@@ -360,6 +385,7 @@ impl Mistral5Weights {
             dense_mode,
             head_q4,
             load_mtp,
+            prune_dense_exp,
         ) {
             Ok(s) => s,
             Err(err) => {
@@ -384,24 +410,38 @@ impl Mistral5Weights {
         let mut cached = None;
         if let Some(reader) = &mut reader {
             let identity = reader.file_identity();
-            let mut loader = SchemaLoader {
-                ctx,
-                stream,
-                linear,
-                st: &checkpoint,
-                source: weight_cache::Source::Cache(reader),
-                dense_mode,
-                resident_bytes: 0,
+            let loaded_res = {
+                let mut loader = SchemaLoader {
+                    ctx,
+                    stream,
+                    linear,
+                    st: &checkpoint,
+                    source: weight_cache::Source::Cache(reader),
+                    dense_mode,
+                    prune_dense_exp,
+                    resident_bytes: 0,
+                    pruned_dense_removed: 0,
+                    pruned_dense_total: 0,
+                };
+                loader
+                    .load_all(cfg, head_q4, load_mtp)
+                    .map(|res| (res, loader.pruned_dense_removed, loader.pruned_dense_total))
             };
-            match loader.load_all(cfg, head_q4, load_mtp).and_then(|res| {
+            match loaded_res.and_then(|(res, removed, total)| {
                 reader.finish_verify(stream)?;
-                Ok(res)
+                Ok((res, removed, total))
             }) {
-                Ok(loaded) => {
+                Ok((loaded, removed, total)) => {
                     eprintln!(
                         "[weight-cache] Mistral 5 hit in {:.2}s",
                         t0.elapsed().as_secs_f64()
                     );
+                    if removed > 0 {
+                        let pct = 100.0 * removed as f64 / total.max(1) as f64;
+                        eprintln!(
+                            "[mistral5] pruned dense/shared FFN dead neurons (exp<{prune_dense_exp}): -{removed}/{total} rows ({pct:.1}%)"
+                        );
+                    }
                     cached = Some((loaded, reader.header().source_content_digest));
                 }
                 Err(err) if is_cache_data_error(err.as_ref()) => {
@@ -433,9 +473,20 @@ impl Mistral5Weights {
                         st: &checkpoint,
                         source: weight_cache::Source::Checkpoint(writer),
                         dense_mode,
+                        prune_dense_exp,
                         resident_bytes: 0,
+                        pruned_dense_removed: 0,
+                        pruned_dense_total: 0,
                     };
                     let loaded = loader.load_all(cfg, head_q4, load_mtp)?;
+                    if loader.pruned_dense_removed > 0 {
+                        let pct = 100.0 * loader.pruned_dense_removed as f64
+                            / loader.pruned_dense_total.max(1) as f64;
+                        eprintln!(
+                            "[mistral5] pruned dense/shared FFN dead neurons (exp<{prune_dense_exp}): -{}/{} rows ({pct:.1}%)",
+                            loader.pruned_dense_removed, loader.pruned_dense_total
+                        );
+                    }
                     let digest = checkpoint.content_digest();
                     if let weight_cache::Source::Checkpoint(Some(writer)) = loader.source {
                         let flags = u32::from(head_q4) | ((dense_mode as u32) << 1);
@@ -461,6 +512,7 @@ impl Mistral5Weights {
             mtp,
             dense_mode,
             head_q4,
+            prune_dense_exp,
             source_content_digest: digest,
             dense_vram_bytes,
             mtp_vram_bytes,
@@ -485,7 +537,10 @@ struct SchemaLoader<'a, 'source, 'store> {
     st: &'a SafetensorsIndex,
     source: weight_cache::Source<'source, 'store>,
     dense_mode: DenseMode,
+    prune_dense_exp: u8,
     resident_bytes: usize,
+    pruned_dense_removed: usize,
+    pruned_dense_total: usize,
 }
 
 fn put_bytes(ctx: &Arc<CudaContext>, stream: &Stream, bytes: &[u8]) -> Result<DeviceBuf> {
@@ -557,6 +612,88 @@ impl SchemaLoader<'_, '_, '_> {
         } else {
             let buf = self.bf16(name, &[n, k])?;
             Ok(DenseWeight::Bf16 { buf, n, k })
+        }
+    }
+
+    fn dense_from_bf16(
+        &mut self,
+        name: &str,
+        n: usize,
+        k: usize,
+        raw: &[u8],
+    ) -> Result<DenseWeight> {
+        debug_assert_eq!(raw.len(), n * k * 2);
+        let use_q4 = self.dense_mode == DenseMode::Q4 && k % 64 == 0;
+        if use_q4 {
+            let key = format!("{name}.q4");
+            let ctx = self.ctx;
+            let stream = self.stream;
+            let linear = self.linear;
+            let w = self.source.q4(ctx, stream, &key, (n, k), || {
+                let tmp = ctx.alloc_device(raw.len())?;
+                unsafe {
+                    stream.htod_async(tmp.ptr(), raw.as_ptr(), raw.len())?;
+                }
+                let packed = linear.pack_bf16_to_q4(ctx, stream, tmp.ptr(), n, k)?;
+                stream.synchronize()?;
+                Ok(packed)
+            })?;
+            self.resident_bytes += w.vram_bytes();
+            Ok(DenseWeight::Q4(w))
+        } else {
+            let (ctx, stream) = (self.ctx, self.stream);
+            let buf = self.raw(name, raw.len(), || put_bytes(ctx, stream, raw))?;
+            Ok(DenseWeight::Bf16 { buf, n, k })
+        }
+    }
+
+    /// Load a Clamped-ReLU² `(w1 [full_h, d], w2 [d, full_h])` dense or shared-expert FFN pair,
+    /// optionally pruning dead rows of `w1` whose max magnitude exponent `< prune_dense_exp`,
+    /// aligned up to a multiple of `64` for Q4 `gs=64` compatibility and cached in `M3TISWGT`.
+    fn load_pruned_ffn_pair(
+        &mut self,
+        w1_key: &str,
+        w2_key: &str,
+        full_h: usize,
+        d: usize,
+    ) -> Result<(DenseWeight, DenseWeight)> {
+        if self.prune_dense_exp == 0 || full_h <= 64 || full_h % 64 != 0 {
+            let w1 = self.dense(w1_key, full_h, d)?;
+            let w2 = self.dense(w2_key, d, full_h)?;
+            return Ok((w1, w2));
+        }
+        let meta_key = format!("{w1_key}.kept_h");
+        if let Some(cached_h) = self.source.read_host_u32(&meta_key)? {
+            let kept_h = cached_h as usize;
+            if kept_h < 64 || kept_h > full_h || kept_h % 64 != 0 {
+                return Err(weight_cache_data_err(format!(
+                    "M3TISWGT '{meta_key}' invalid kept_h={kept_h} (full_h={full_h})"
+                )));
+            }
+            let w1 = self.dense(w1_key, kept_h, d)?;
+            let w2 = self.dense(w2_key, d, kept_h)?;
+            self.pruned_dense_removed += full_h - kept_h;
+            self.pruned_dense_total += full_h;
+            return Ok((w1, w2));
+        }
+
+        let w1_raw = read_bf16_bytes(self.st, w1_key, &[full_h, d])?;
+        let w2_raw = read_bf16_bytes(self.st, w2_key, &[d, full_h])?;
+        let keep = select_live_bf16_rows(&w1_raw, full_h, d, self.prune_dense_exp);
+        let kept_h = keep.len();
+        self.source.write_host_u32(&meta_key, kept_h as u32);
+        self.pruned_dense_removed += full_h - kept_h;
+        self.pruned_dense_total += full_h;
+        if kept_h == full_h {
+            let w1 = self.dense_from_bf16(w1_key, full_h, d, &w1_raw)?;
+            let w2 = self.dense_from_bf16(w2_key, d, full_h, &w2_raw)?;
+            Ok((w1, w2))
+        } else {
+            let w1_pruned = gather_bf16_rows(&w1_raw, d, &keep);
+            let w2_pruned = gather_bf16_cols(&w2_raw, d, full_h, &keep);
+            let w1 = self.dense_from_bf16(w1_key, kept_h, d, &w1_pruned)?;
+            let w2 = self.dense_from_bf16(w2_key, d, kept_h, &w2_pruned)?;
+            Ok((w1, w2))
         }
     }
 
@@ -753,6 +890,12 @@ impl SchemaLoader<'_, '_, '_> {
         } else {
             None
         };
+        let (shared_w1, shared_w2) = self.load_pruned_ffn_pair(
+            &format!("{prefix}.shared_experts.w1.weight"),
+            &format!("{prefix}.shared_experts.w2.weight"),
+            shared_h,
+            d,
+        )?;
         Ok(MoeWeights {
             shortcut_reader_logit,
             shortcut_pre_norm,
@@ -761,8 +904,8 @@ impl SchemaLoader<'_, '_, '_> {
             down_proj: self.dense(&format!("{prefix}.routed_expert_down_proj.weight"), lat, d)?,
             routed_norm: self.bf16(&format!("{prefix}.routed_expert_norm.weight"), &[lat])?,
             up_proj: self.dense(&format!("{prefix}.routed_expert_up_proj.weight"), d, lat)?,
-            shared_w1: self.dense(&format!("{prefix}.shared_experts.w1.weight"), shared_h, d)?,
-            shared_w2: self.dense(&format!("{prefix}.shared_experts.w2.weight"), d, shared_h)?,
+            shared_w1,
+            shared_w2,
             pack_layer,
         })
     }
@@ -807,8 +950,7 @@ impl SchemaLoader<'_, '_, '_> {
                     } else {
                         format!("{fp}.feed_forward.w2.weight")
                     };
-                    let w1 = self.dense(&w1_key, cfg.hidden_dim, d)?;
-                    let w2 = self.dense(&w2_key, d, cfg.hidden_dim)?;
+                    let (w1, w2) = self.load_pruned_ffn_pair(&w1_key, &w2_key, cfg.hidden_dim, d)?;
                     BlockFfnWeights::Dense {
                         norm,
                         conn,
@@ -956,8 +1098,7 @@ impl SchemaLoader<'_, '_, '_> {
                 } else {
                     format!("{p}.feed_forward.w2.weight")
                 };
-                let w1 = self.dense(&w1_key, cfg.hidden_dim, d)?;
-                let w2 = self.dense(&w2_key, d, cfg.hidden_dim)?;
+                let (w1, w2) = self.load_pruned_ffn_pair(&w1_key, &w2_key, cfg.hidden_dim, d)?;
                 (None, Some(DenseFfnWeights { w1, w2 }))
             };
             layers.push(MtpLayerWeights {
@@ -986,6 +1127,71 @@ pub(crate) fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
     let lsb = (bits >> 16) & 1;
     ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+}
+
+/// Select live BF16 rows of `w1` (`[full_h, d]`) whose max element magnitude has biased exponent
+/// `>= prune_exp` (`(u16 & 0x7FFF) >= ((prune_exp as u16) << 7)`), padded up to a multiple of `64`
+/// (`64..=full_h`) with the highest-magnitude dead rows, returned in ascending row order.
+pub(crate) fn select_live_bf16_rows(
+    w1_raw: &[u8],
+    full_h: usize,
+    d: usize,
+    prune_exp: u8,
+) -> Vec<usize> {
+    debug_assert_eq!(w1_raw.len(), full_h * d * 2);
+    let thresh_bits = u16::from(prune_exp) << 7;
+    let row_bytes = d * 2;
+    let mut keep = Vec::with_capacity(full_h);
+    let mut dead: Vec<(u16, usize)> = Vec::new();
+    for r in 0..full_h {
+        let row = &w1_raw[r * row_bytes..(r + 1) * row_bytes];
+        let mut max_mag = 0u16;
+        for pair in row.chunks_exact(2) {
+            let mag = u16::from_le_bytes([pair[0], pair[1]]) & 0x7FFF;
+            if mag > max_mag {
+                max_mag = mag;
+            }
+        }
+        if max_mag >= thresh_bits {
+            keep.push(r);
+        } else {
+            dead.push((max_mag, r));
+        }
+    }
+    let target_h = keep.len().next_multiple_of(64).clamp(64, full_h);
+    if target_h >= full_h {
+        return (0..full_h).collect();
+    }
+    let pad = target_h - keep.len();
+    if pad > 0 {
+        dead.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        keep.extend(dead.iter().take(pad).map(|&(_, r)| r));
+        keep.sort_unstable();
+    }
+    keep
+}
+
+fn gather_bf16_rows(w1_raw: &[u8], d: usize, keep: &[usize]) -> Vec<u8> {
+    let row_bytes = d * 2;
+    let mut out = Vec::with_capacity(keep.len() * row_bytes);
+    for &r in keep {
+        out.extend_from_slice(&w1_raw[r * row_bytes..(r + 1) * row_bytes]);
+    }
+    out
+}
+
+fn gather_bf16_cols(w2_raw: &[u8], d: usize, full_h: usize, keep: &[usize]) -> Vec<u8> {
+    let kept_h = keep.len();
+    let mut out = vec![0u8; d * kept_h * 2];
+    for o in 0..d {
+        let src_row = &w2_raw[o * full_h * 2..(o + 1) * full_h * 2];
+        let dst_row = &mut out[o * kept_h * 2..(o + 1) * kept_h * 2];
+        for (dst_c, &src_c) in keep.iter().enumerate() {
+            dst_row[dst_c * 2] = src_row[src_c * 2];
+            dst_row[dst_c * 2 + 1] = src_row[src_c * 2 + 1];
+        }
+    }
+    out
 }
 
 fn read_bf16_bytes(st: &SafetensorsIndex, name: &str, expected: &[usize]) -> Result<Vec<u8>> {

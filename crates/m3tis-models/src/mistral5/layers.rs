@@ -11,7 +11,7 @@ use super::state::{DsaLayerState, GdpLayerState, MTP_MAX_VERIFY};
 use super::weights::{BlockFfnWeights, BlockWeights, DsaWeights, GdpWeights, MixerWeights};
 use super::Mistral5Engine;
 use crate::vision::VisionEmbedSpan;
-use m3tis_cache::{PF_RING_BUFS, PF_WAVE_SLOTS, TieredExpertPool};
+use m3tis_cache::{PF_RING_BUFS, PF_STAGE_SLOTS, PF_WAVE_SLOTS, TieredExpertPool};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Event, PinnedHostBuf, Stream};
 use std::error::Error;
 use std::ops::Range;
@@ -67,6 +67,7 @@ pub(super) struct Scratch {
     pub(super) router_ids: DeviceBuf,      // [max_rows, topk] i32
     pub(super) router_weights: DeviceBuf,  // [max_rows, topk] f32
     pub(super) expert_slots: DeviceBuf,    // [max(max_rows * topk, num_experts)] i32
+    pub(super) expert_half_ns: DeviceBuf,  // [max(max_rows * topk, num_experts)] i32
     pub(super) expert_offsets: DeviceBuf,  // [2 * num_experts + 16] i32
     pub(super) expert_counts: DeviceBuf,   // [num_experts] i32
     pub(super) expert_tokens: DeviceBuf,   // [max_rows * topk] i32
@@ -156,6 +157,7 @@ impl Scratch {
             router_ids: a(routes * 4)?,
             router_weights: a(routes * 4)?,
             expert_slots: a(routes.max(cfg.num_experts) * 4)?,
+            expert_half_ns: a(routes.max(cfg.num_experts) * 4)?,
             expert_offsets: a((2 * cfg.num_experts + 16) * 4)?,
             expert_counts: a(cfg.num_experts * 4)?,
             expert_tokens: a(routes * 4)?,
@@ -175,6 +177,7 @@ pub(super) struct RouteIo {
     pub(super) ids: PinnedHostBuf,
     pub(super) weights: PinnedHostBuf,
     pub(super) slots: PinnedHostBuf,
+    pub(super) half_ns: PinnedHostBuf,
     pub(super) ready: Event,
     pub(super) recent: Vec<Vec<usize>>,
 }
@@ -191,6 +194,7 @@ impl RouteIo {
             ids: ctx.alloc_pinned(routes * 4)?,
             weights: ctx.alloc_pinned(routes * 4)?,
             slots: ctx.alloc_pinned(routes * 4)?,
+            half_ns: ctx.alloc_pinned(routes * 4)?,
             ready: ctx.event()?,
             recent: vec![Vec::new(); pack_layers],
         })
@@ -594,13 +598,14 @@ impl Mistral5Engine {
                     .dense_ffn
                     .as_ref()
                     .ok_or("missing MTP dense FFN")?;
+                let ffn_h = ffn.w1.n();
                 ffn.w1.project(
                     &self.stream,
                     &self.linear,
                     self.scratch.x_shared.ptr(),
                     d,
                     self.scratch.dense_ffn_mid.ptr(),
-                    self.cfg.hidden_dim,
+                    ffn_h,
                     rows,
                     false,
                 )?;
@@ -608,14 +613,14 @@ impl Mistral5Engine {
                     &self.stream,
                     self.scratch.dense_ffn_mid.ptr(),
                     self.scratch.dense_ffn_mid.ptr(),
-                    rows * self.cfg.hidden_dim,
+                    rows * ffn_h,
                     self.cfg.clamp_scale,
                 )?;
                 ffn.w2.project(
                     &self.stream,
                     &self.linear,
                     self.scratch.dense_ffn_mid.ptr(),
-                    self.cfg.hidden_dim,
+                    ffn_h,
                     self.scratch.y.ptr(),
                     d,
                     rows,
@@ -674,7 +679,6 @@ impl Mistral5Engine {
     ) -> Result<()> {
         let d = self.cfg.dim;
         let lat = self.cfg.expert_latent_dim;
-        let shared_h = self.cfg.expert_hidden_dim * self.cfg.num_shared_experts;
         let num_experts = self.cfg.num_experts;
         let topk = self.cfg.num_experts_per_tok;
 
@@ -684,6 +688,7 @@ impl Mistral5Engine {
                 .moe
                 .as_ref()
                 .unwrap();
+            let shared_h = moe.shared_w1.n();
             self.linear.linear_bf16(
                 &self.stream,
                 routed_in_ptr,
@@ -1084,13 +1089,14 @@ impl Mistral5Engine {
                 cfg.num_residuals,
                 cfg.norm_eps,
             )?;
+            let ffn_h = ffn.w1.n();
             ffn.w1.project(
                 stream,
                 linear,
                 scratch.x_shared.ptr(),
                 cfg.dim,
                 scratch.dense_ffn_mid.ptr(),
-                cfg.hidden_dim,
+                ffn_h,
                 rows,
                 false,
             )?;
@@ -1098,14 +1104,14 @@ impl Mistral5Engine {
                 stream,
                 scratch.dense_ffn_mid.ptr(),
                 scratch.dense_ffn_mid.ptr(),
-                rows * cfg.hidden_dim,
+                rows * ffn_h,
                 cfg.clamp_scale,
             )?;
             ffn.w2.project(
                 stream,
                 linear,
                 scratch.dense_ffn_mid.ptr(),
-                cfg.hidden_dim,
+                ffn_h,
                 scratch.y.ptr(),
                 cfg.dim,
                 rows,
@@ -1139,7 +1145,6 @@ impl Mistral5Engine {
     ) -> Result<()> {
         let topk = self.cfg.num_experts_per_tok;
         let routes = rows * topk;
-        let shared_h = self.cfg.expert_hidden_dim * self.cfg.num_shared_experts;
 
         // Phase 1 (Graphable): wide_read2_norm + gate + router_topk + down_proj + mixer + wide_write(attn) + wide_read_norm(ffn)
         let pack_layer = {
@@ -1276,6 +1281,7 @@ impl Mistral5Engine {
             let BlockFfnWeights::Moe { moe, .. } = &self.weights.blocks[block_idx].ffn else {
                 unreachable!()
             };
+            let shared_h = moe.shared_w1.n();
             moe.shared_w1.project(
                 &self.stream,
                 &self.linear,
@@ -1831,9 +1837,7 @@ impl Mistral5Engine {
         let topk = self.cfg.num_experts_per_tok;
         let routes = rows * topk;
         let base = pack_layer * num_experts;
-        let half_n = self.cfg.expert_hidden_dim / 2;
         let lat = self.cfg.expert_latent_dim;
-        let eh = self.cfg.expert_hidden_dim;
 
         let tags = &self.route_io.ids.as_i32_mut()[..routes];
         let weights = &self.route_io.weights.as_f32_mut()[..routes];
@@ -1859,12 +1863,18 @@ impl Mistral5Engine {
             self.pool.poll_spec_only()?;
             self.pool.demand(&self.stream, base, num_experts, &keys)?;
             let slots = &mut self.route_io.slots.as_i32_mut()[..routes];
-            for (dst, &id) in slots.iter_mut().zip(tags.iter()) {
-                *dst = self
+            let half_ns = &mut self.route_io.half_ns.as_i32_mut()[..routes];
+            let mut step_max_half_n = 16usize;
+            for ((dst_s, dst_h), &id) in slots.iter_mut().zip(half_ns.iter_mut()).zip(tags.iter()) {
+                let key = base + id as usize;
+                *dst_s = self
                     .pool
                     .vram_cache
-                    .peek(base + id as usize)
+                    .peek(key)
                     .ok_or("missing demanded Mistral 5 expert slot")? as i32;
+                let hn = self.expert_half_ns[key];
+                *dst_h = hn;
+                step_max_half_n = step_max_half_n.max(hn as usize);
             }
             unsafe {
                 self.stream.htod_async(
@@ -1872,24 +1882,36 @@ impl Mistral5Engine {
                     self.route_io.slots.as_ptr(),
                     routes * 4,
                 )?;
+                self.stream.htod_async(
+                    self.scratch.expert_half_ns.ptr(),
+                    self.route_io.half_ns.as_ptr(),
+                    routes * 4,
+                )?;
             }
-            let stride_w1 = self.pool.hot_stride(0);
-            let stride_w2 = self.pool.hot_stride(2);
-            let cap_w1 = self.pool.vram_slab(0).len() / stride_w1;
-            let cap_w2 = self.pool.vram_slab(2).len() / stride_w2;
+            let w1_hot = self.pool.hot_stride(0);
+            let w1_cold = self.pool.cold_stride(0);
+            let w2_hot = self.pool.hot_stride(2);
+            let w2_cold = self.pool.cold_stride(2);
+            debug_assert_eq!(w1_hot, self.pool.hot_stride(1));
+            debug_assert_eq!(w1_cold, self.pool.cold_stride(1));
+            let cap = self.pool.vram_slots();
+            let hot_slots = self.pool.vram_hot_slots();
             self.ops.mxfp4_w1_act(
                 &self.stream,
                 self.scratch.latent_in.ptr(),
                 self.pool.vram_slab(0).ptr(),
                 self.pool.vram_slab(1).ptr(),
                 self.scratch.expert_slots.ptr(),
+                self.scratch.expert_half_ns.ptr(),
                 self.scratch.expert_mid.ptr(),
                 rows,
-                half_n,
+                step_max_half_n,
                 lat,
                 topk,
-                cap_w1,
-                stride_w1,
+                cap,
+                hot_slots,
+                w1_hot,
+                w1_cold,
                 self.cfg.clamp_scale,
             )?;
             self.ops.mxfp4_w2_reduce(
@@ -1897,14 +1919,17 @@ impl Mistral5Engine {
                 self.scratch.expert_mid.ptr(),
                 self.pool.vram_slab(2).ptr(),
                 self.scratch.expert_slots.ptr(),
+                self.scratch.expert_half_ns.ptr(),
                 self.scratch.router_weights.ptr(),
                 self.scratch.latent_out.ptr(),
                 rows,
                 lat,
-                eh,
+                2 * step_max_half_n,
                 topk,
-                cap_w2,
-                stride_w2,
+                cap,
+                hot_slots,
+                w2_hot,
+                w2_cold,
             )?;
             if let Some(next_l) = next_pack_layer
                 .filter(|_| self.fwd_opts.spec_prefetch_p > 0)
@@ -1951,12 +1976,20 @@ impl Mistral5Engine {
     ) -> Result<()> {
         let num_experts = self.cfg.num_experts;
         let topk = self.cfg.num_experts_per_tok;
-        let half_n = self.cfg.expert_hidden_dim / 2;
         let lat = self.cfg.expert_latent_dim;
-        let eh = self.cfg.expert_hidden_dim;
 
-        let plan = PrefillPlan::build(&mut self.pool, base, num_experts, topk, tags, weights, keys);
+        let plan = PrefillPlan::build(
+            &mut self.pool,
+            &self.expert_half_ns,
+            base,
+            num_experts,
+            topk,
+            tags,
+            weights,
+            keys,
+        );
         upload_slice(&self.stream, &self.scratch.expert_slots, &plan.slots)?;
+        upload_slice(&self.stream, &self.scratch.expert_half_ns, &plan.half_ns)?;
         upload_slice(&self.stream, &self.scratch.expert_offsets, &plan.offsets)?;
         upload_slice(&self.stream, &self.scratch.expert_counts, &plan.counts)?;
         upload_slice(&self.stream, &self.scratch.expert_tokens, &plan.tokens)?;
@@ -1971,8 +2004,10 @@ impl Mistral5Engine {
             self.pool.pf_submit_nvme_wave(buf, wkeys)?;
         }
 
-        let stride_w1 = self.pool.hot_stride(0);
-        let stride_w2 = self.pool.hot_stride(2);
+        let w1_hot = self.pool.hot_stride(0);
+        let w2_hot = self.pool.hot_stride(2);
+        debug_assert_eq!(w1_hot, self.pool.hot_stride(1));
+        debug_assert_eq!(self.pool.cold_stride(0), self.pool.cold_stride(1));
 
         for (i, wave) in plan.waves.iter().enumerate() {
             match wave.tier {
@@ -1992,23 +2027,34 @@ impl Mistral5Engine {
             }
 
             let staged = !matches!(wave.tier, WaveTier::Vram);
-            let (w1_lo, w1_hi, w2) = if staged {
+            let (w1_lo, w1_hi, w2, cap, hot_slots, w1_cold, w2_cold) = if staged {
                 (
                     self.pool.pf_stage_vram(0),
                     self.pool.pf_stage_vram(1),
                     self.pool.pf_stage_vram(2),
+                    PF_STAGE_SLOTS,
+                    PF_STAGE_SLOTS,
+                    0usize,
+                    0usize,
                 )
             } else {
                 (
                     self.pool.vram_slab(0),
                     self.pool.vram_slab(1),
                     self.pool.vram_slab(2),
+                    self.pool.vram_slots(),
+                    self.pool.vram_hot_slots(),
+                    self.pool.cold_stride(0),
+                    self.pool.cold_stride(2),
                 )
             };
-            let cap_w1 = w1_lo.len() / stride_w1;
-            let cap_w2 = w2.len() / stride_w2;
             let wave_routes = wave.routes.len();
             let r_start = wave.routes.start;
+            let wave_max_half_n = plan.half_ns[wave.slots.clone()]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(16) as usize;
 
             self.ops.mxfp4_pf_w1_act(
                 &self.stream,
@@ -2016,6 +2062,7 @@ impl Mistral5Engine {
                 w1_lo.ptr(),
                 w1_hi.ptr(),
                 self.scratch.expert_slots.at(wave.slots.start * 4),
+                self.scratch.expert_half_ns.at(wave.slots.start * 4),
                 self.scratch.expert_offsets.at(wave.offsets * 4),
                 self.scratch.expert_counts.at(i * 4),
                 self.scratch.expert_tokens.at(r_start * 4),
@@ -2023,10 +2070,12 @@ impl Mistral5Engine {
                 rows,
                 wave_routes,
                 wave.slots.len(),
-                half_n,
+                wave_max_half_n,
                 lat,
-                cap_w1,
-                stride_w1,
+                cap,
+                hot_slots,
+                w1_hot,
+                w1_cold,
                 self.cfg.clamp_scale,
             )?;
             self.ops.mxfp4_pf_w2(
@@ -2034,6 +2083,7 @@ impl Mistral5Engine {
                 self.scratch.expert_mid.ptr(),
                 w2.ptr(),
                 self.scratch.expert_slots.at(wave.slots.start * 4),
+                self.scratch.expert_half_ns.at(wave.slots.start * 4),
                 self.scratch.expert_offsets.at(wave.offsets * 4),
                 self.scratch.expert_counts.at(i * 4),
                 self.scratch.expert_weights.at(r_start * 4),
@@ -2041,9 +2091,11 @@ impl Mistral5Engine {
                 wave_routes,
                 wave.slots.len(),
                 lat,
-                eh,
-                cap_w2,
-                stride_w2,
+                2 * wave_max_half_n,
+                cap,
+                hot_slots,
+                w2_hot,
+                w2_cold,
             )?;
 
             if let WaveTier::Ram(buf) | WaveTier::Nvme(buf) = wave.tier {
@@ -2082,6 +2134,7 @@ struct Wave {
 struct PrefillPlan {
     waves: Vec<Wave>,
     slots: Vec<i32>,
+    half_ns: Vec<i32>,
     offsets: Vec<i32>,
     counts: Vec<i32>,
     tokens: Vec<i32>,
@@ -2090,8 +2143,10 @@ struct PrefillPlan {
 }
 
 impl PrefillPlan {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         pool: &mut TieredExpertPool,
+        expert_half_ns: &[i32],
         base: usize,
         num_experts: usize,
         topk: usize,
@@ -2125,6 +2180,7 @@ impl PrefillPlan {
         let mut plan = Self {
             waves: Vec::new(),
             slots: Vec::new(),
+            half_ns: Vec::new(),
             offsets: Vec::new(),
             counts: Vec::new(),
             tokens: Vec::with_capacity(tags.len()),
@@ -2133,7 +2189,15 @@ impl PrefillPlan {
         };
 
         if !residents.is_empty() {
-            plan.push_wave(WaveTier::Vram, &residents, base, topk, &sorted, weights);
+            plan.push_wave(
+                WaveTier::Vram,
+                &residents,
+                expert_half_ns,
+                base,
+                topk,
+                &sorted,
+                weights,
+            );
         }
         let mut wave_idx = 0usize;
         for (is_ram, mut slice) in [(true, ram.as_slice()), (false, nvme.as_slice())] {
@@ -2153,16 +2217,26 @@ impl PrefillPlan {
                     .enumerate()
                     .map(|(i, &key)| (key, buf * PF_WAVE_SLOTS + i))
                     .collect();
-                plan.push_wave(tier, &entries, base, topk, &sorted, weights);
+                plan.push_wave(
+                    tier,
+                    &entries,
+                    expert_half_ns,
+                    base,
+                    topk,
+                    &sorted,
+                    weights,
+                );
             }
         }
         plan
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_wave(
         &mut self,
         tier: WaveTier,
         entries: &[(usize, usize)],
+        expert_half_ns: &[i32],
         base: usize,
         topk: usize,
         routes_by_expert: &[Vec<usize>],
@@ -2173,6 +2247,7 @@ impl PrefillPlan {
         let route_start = self.tokens.len();
         for &(key, slot) in entries {
             self.slots.push(slot as i32);
+            self.half_ns.push(expert_half_ns[key]);
             self.offsets.push((self.tokens.len() - route_start) as i32);
             for &route in &routes_by_expert[key - base] {
                 self.inverse[route] = self.tokens.len() as i32;

@@ -62,6 +62,7 @@ impl PrefixCache {
                     weights.dense_mode as u8,
                     u8::from(weights.head_q4),
                     u8::from(weights.mtp.is_some()),
+                    weights.prune_dense_exp,
                 ]);
                 if let Some(vis) = vision {
                     h.update(vis.fingerprint_tag().as_bytes());

@@ -389,35 +389,50 @@ static __device__ __forceinline__ float m5_mx_dot(const bf *x, const byte *w, in
     return warp_sum(sum);
 }
 
+static __device__ __forceinline__ size_t m5_slot_offset(int slot, int hot_slots, size_t hot_stride,
+                                                        size_t cold_stride) {
+    if (slot < hot_slots)
+        return size_t(slot) * hot_stride;
+    return size_t(hot_slots) * hot_stride + size_t(slot - hot_slots) * cold_stride;
+}
+
 // Decode / small-batch W1 (split into [w1_lo, w1_hi] in M3TISPK4 slots) + fused clamped_relu2.
-// grid = (half_n / 4, routes, 2), block = 128.
+// Supports per-route variable pruned `half_ns[route]` (multiple of 16, `<= max_half_n`) and split
+// hot/cold VRAM slabs (`hot_slots`, `hot_stride`, `cold_stride`).
+// grid = (max_half_n / 4, routes, 2), block = 128.
 KERNEL m3tis_m5_mxfp4_w1_act(const bf *x, const byte *w1_lo, const byte *w1_hi, const int *slots,
-                             bf *mid, int half_n, int k, int topk, int capacity, size_t stride,
+                             const int *route_half_ns, bf *mid, int max_half_n, int k, int topk,
+                             int capacity, int hot_slots, size_t hot_stride, size_t cold_stride,
                              float clamp_scale) {
     __shared__ float2 lut[256];
     m5_init_lut(lut);
     int row = blockIdx.x * 4 + (threadIdx.x >> 5);
     int route = blockIdx.y;
     int half = blockIdx.z;
-    if (row >= half_n)
+    int e_half_n = route_half_ns[route];
+    if (e_half_n <= 0 || e_half_n > max_half_n || row >= e_half_n)
         return;
     int slot = slots[route];
     bf y = bf(0.0f);
     if (unsigned(slot) < unsigned(capacity)) {
-        const byte *slab = (half == 0 ? w1_lo : w1_hi) + size_t(slot) * stride;
+        const byte *slab = (half == 0 ? w1_lo : w1_hi) +
+                           m5_slot_offset(slot, hot_slots, hot_stride, cold_stride);
         const bf *xin = x + size_t(route / topk) * k;
-        float dot = m5_mx_dot(xin, slab, half_n, k, row, lut);
+        float dot = m5_mx_dot(xin, slab, e_half_n, k, row, lut);
         y = clamped_relu2_bf16_val(dot, clamp_scale);
     }
     if ((threadIdx.x & 31) == 0)
-        mid[size_t(route) * (2 * half_n) + half * half_n + row] = y;
+        mid[size_t(route) * (2 * max_half_n) + half * e_half_n + row] = y;
 }
 
 // Decode / small-batch W2 weighted reduce across topk experts.
+// Supports per-route variable pruned `2 * route_half_ns[route]` (multiple of 32, `<= max_k`)
+// and split hot/cold VRAM slabs.
 // grid = (n / 4, T, 1), block = 128.
 KERNEL m3tis_m5_mxfp4_w2_reduce(const bf *mid, const byte *w2, const int *slots,
-                                const float *weights, bf *out, int n, int k, int topk, int capacity,
-                                size_t stride) {
+                                const int *route_half_ns, const float *weights, bf *out, int n,
+                                int max_k, int topk, int capacity, int hot_slots,
+                                size_t hot_stride, size_t cold_stride) {
     __shared__ float2 lut[256];
     m5_init_lut(lut);
     int row = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -428,22 +443,30 @@ KERNEL m3tis_m5_mxfp4_w2_reduce(const bf *mid, const byte *w2, const int *slots,
     for (int j = 0; j < topk; ++j) {
         int route = token * topk + j;
         int slot = slots[route];
-        if (unsigned(slot) < unsigned(capacity))
+        int e_k = 2 * route_half_ns[route];
+        if (unsigned(slot) < unsigned(capacity) && e_k > 0 && e_k <= max_k) {
+            const byte *slab = w2 + m5_slot_offset(slot, hot_slots, hot_stride, cold_stride);
             sum += weights[route] *
-                   m5_mx_dot(mid + size_t(route) * k, w2 + size_t(slot) * stride, n, k, row, lut);
+                   m5_mx_dot(mid + size_t(route) * max_k, slab, n, e_k, row, lut);
+        }
     }
     if ((threadIdx.x & 31) == 0)
         out[size_t(token) * n + row] = bf(sum);
 }
 
 // Grouped WMMA Tensor-Core prefill W1 (handles w1_lo via blockIdx.z==0, w1_hi via blockIdx.z==1).
-// grid = (half_n / 16, active_groups, 2), block = 32.
+// Supports per-group variable pruned `group_half_ns[group]` and split hot/cold VRAM slabs.
+// grid = (max_half_n / 16, active_groups, 2), block = 32.
 KERNEL m3tis_m5_mxfp4_pf_w1_act(const bf *x, const byte *w1_lo, const byte *w1_hi, const int *slots,
-                                const int *offsets, const int *active, const int *tokens, bf *mid,
-                                int t_count, int routes, int half_n, int k, int capacity,
-                                size_t stride, float clamp_scale) {
+                                const int *group_half_ns, const int *offsets, const int *active,
+                                const int *tokens, bf *mid, int t_count, int routes,
+                                int max_half_n, int k, int capacity, int hot_slots,
+                                size_t hot_stride, size_t cold_stride, float clamp_scale) {
     int group = blockIdx.y;
     if (group >= *active)
+        return;
+    int e_half_n = group_half_ns[group];
+    if (e_half_n <= 0 || e_half_n > max_half_n || blockIdx.x * 16 >= e_half_n)
         return;
     int slot = slots[group];
     int beg = offsets[group], end = offsets[group + 1];
@@ -451,7 +474,9 @@ KERNEL m3tis_m5_mxfp4_pf_w1_act(const bf *x, const byte *w1_lo, const byte *w1_h
         return;
     int half = blockIdx.z;
     bool hit = unsigned(slot) < unsigned(capacity);
-    const byte *w = hit ? ((half == 0 ? w1_lo : w1_hi) + size_t(slot) * stride) : nullptr;
+    const byte *w = hit ? ((half == 0 ? w1_lo : w1_hi) +
+                           m5_slot_offset(slot, hot_slots, hot_stride, cold_stride))
+                        : nullptr;
 
     __shared__ __align__(32) bf a[256], b[256];
     __shared__ __align__(32) float y[256];
@@ -459,7 +484,7 @@ KERNEL m3tis_m5_mxfp4_pf_w1_act(const bf *x, const byte *w1_lo, const byte *w1_h
     wmma::fragment<wmma::matrix_b, 16, 16, 16, bf, wmma::col_major> bf_frag;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
 
-    int full_n = 2 * half_n;
+    int max_full_n = 2 * max_half_n;
     for (int m = beg; m < end; m += 16) {
         wmma::fill_fragment(acc, 0.0f);
         for (int kk = 0; hit && kk < k; kk += 16) {
@@ -469,7 +494,8 @@ KERNEL m3tis_m5_mxfp4_pf_w1_act(const bf *x, const byte *w1_lo, const byte *w1_h
                 a[i] = unsigned(tok) < unsigned(t_count) ? x[size_t(tok) * k + col] : bf(0.0f);
                 size_t wi = (size_t(wr) * k + col) >> 1;
                 int shift = (col & 1) << 2;
-                b[i] = bf(m5_e2m1[(w[wi] >> shift) & 15u] * m5_mx_scale(w, half_n, k, wr, col >> 5));
+                b[i] = bf(m5_e2m1[(w[wi] >> shift) & 15u] *
+                          m5_mx_scale(w, e_half_n, k, wr, col >> 5));
             }
             __syncwarp();
             wmma::load_matrix_sync(af, a, 16);
@@ -482,7 +508,7 @@ KERNEL m3tis_m5_mxfp4_pf_w1_act(const bf *x, const byte *w1_lo, const byte *w1_h
         for (int i = threadIdx.x; i < 256; i += 32) {
             int route = m + (i >> 4);
             if (route < end) {
-                mid[size_t(route) * full_n + half * half_n + blockIdx.x * 16 + (i & 15)] =
+                mid[size_t(route) * max_full_n + half * e_half_n + blockIdx.x * 16 + (i & 15)] =
                     hit ? clamped_relu2_bf16_val(y[i], clamp_scale) : bf(0.0f);
             }
         }
@@ -491,10 +517,12 @@ KERNEL m3tis_m5_mxfp4_pf_w1_act(const bf *x, const byte *w1_lo, const byte *w1_h
 }
 
 // Grouped WMMA Tensor-Core prefill W2 (multiplies each route row by its routing weight).
+// Supports per-group variable pruned `2 * group_half_ns[group]` and split hot/cold VRAM slabs.
 // grid = (n / 16, active_groups, 1), block = 32.
-KERNEL m3tis_m5_mxfp4_pf_w2(const bf *mid, const byte *w2, const int *slots, const int *offsets,
-                            const int *active, const float *weights, bf *out_sorted, int routes,
-                            int n, int k, int capacity, size_t stride) {
+KERNEL m3tis_m5_mxfp4_pf_w2(const bf *mid, const byte *w2, const int *slots,
+                            const int *group_half_ns, const int *offsets, const int *active,
+                            const float *weights, bf *out_sorted, int routes, int n, int max_k,
+                            int capacity, int hot_slots, size_t hot_stride, size_t cold_stride) {
     int group = blockIdx.y;
     if (group >= *active)
         return;
@@ -502,8 +530,10 @@ KERNEL m3tis_m5_mxfp4_pf_w2(const bf *mid, const byte *w2, const int *slots, con
     int beg = offsets[group], end = offsets[group + 1];
     if (beg < 0 || end > routes || beg >= end)
         return;
-    bool hit = unsigned(slot) < unsigned(capacity);
-    const byte *w = hit ? (w2 + size_t(slot) * stride) : nullptr;
+    int e_half_n = group_half_ns[group];
+    int e_k = (e_half_n > 0 && 2 * e_half_n <= max_k) ? (2 * e_half_n) : 0;
+    bool hit = unsigned(slot) < unsigned(capacity) && e_k > 0;
+    const byte *w = hit ? (w2 + m5_slot_offset(slot, hot_slots, hot_stride, cold_stride)) : nullptr;
 
     __shared__ __align__(32) bf a[256], b[256];
     __shared__ __align__(32) float y[256];
@@ -513,14 +543,14 @@ KERNEL m3tis_m5_mxfp4_pf_w2(const bf *mid, const byte *w2, const int *slots, con
 
     for (int m = beg; m < end; m += 16) {
         wmma::fill_fragment(acc, 0.0f);
-        for (int kk = 0; hit && kk < k; kk += 16) {
+        for (int kk = 0; hit && kk < e_k; kk += 16) {
             for (int i = threadIdx.x; i < 256; i += 32) {
                 int row = i >> 4, col = kk + (i & 15), wr = blockIdx.x * 16 + row;
                 int r_idx = m + row;
-                a[i] = (r_idx < end) ? mid[size_t(r_idx) * k + col] : bf(0.0f);
-                size_t wi = (size_t(wr) * k + col) >> 1;
+                a[i] = (r_idx < end) ? mid[size_t(r_idx) * max_k + col] : bf(0.0f);
+                size_t wi = (size_t(wr) * e_k + col) >> 1;
                 int shift = (col & 1) << 2;
-                b[i] = bf(m5_e2m1[(w[wi] >> shift) & 15u] * m5_mx_scale(w, n, k, wr, col >> 5));
+                b[i] = bf(m5_e2m1[(w[wi] >> shift) & 15u] * m5_mx_scale(w, n, e_k, wr, col >> 5));
             }
             __syncwarp();
             wmma::load_matrix_sync(af, a, 16);

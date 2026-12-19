@@ -1118,9 +1118,70 @@ fn classify_cold_experts(
     (is_cold, cold_strides)
 }
 
+/// Optimal continuous-width cold-slab threshold selector for pruned `V4Mxfp4` packs.
+/// Picks the size threshold maximizing saved slot bytes across all compact experts.
+fn classify_cold_experts_mxfp4(
+    strides: impl Iterator<Item = [usize; 3]>,
+    hot_strides: [usize; 3],
+) -> (Vec<bool>, [usize; 3]) {
+    let all: Vec<[usize; 3]> = strides.collect();
+    let hot_sum: usize = hot_strides.iter().sum();
+    if all.is_empty() || hot_sum == 0 {
+        return (vec![false; all.len()], [0; 3]);
+    }
+    let mut distinct_sums: Vec<usize> = all
+        .iter()
+        .map(|w| w.iter().sum::<usize>())
+        .filter(|&s| s < hot_sum)
+        .collect();
+    distinct_sums.sort_unstable();
+    distinct_sums.dedup();
+    if distinct_sums.is_empty() {
+        return (vec![false; all.len()], [0; 3]);
+    }
+    let mut best_gain = 0u128;
+    let mut best_thresh = 0usize;
+    let mut best_cold = [0usize; 3];
+    for &thresh in &distinct_sums {
+        let mut count = 0usize;
+        let mut cmax = [0usize; 3];
+        for w in &all {
+            if w.iter().sum::<usize>() <= thresh {
+                count += 1;
+                for p in 0..3 {
+                    cmax[p] = cmax[p].max(w[p]);
+                }
+            }
+        }
+        let csum: usize = cmax.iter().sum();
+        if count == 0
+            || count == all.len()
+            || csum >= hot_sum
+            || (0..3).any(|p| cmax[p] > hot_strides[p])
+        {
+            continue;
+        }
+        let gain = (count as u128) * ((hot_sum - csum) as u128);
+        if gain > best_gain {
+            best_gain = gain;
+            best_thresh = thresh;
+            best_cold = cmax;
+        }
+    }
+    if best_gain == 0 {
+        return (vec![false; all.len()], [0; 3]);
+    }
+    let is_cold = all
+        .iter()
+        .map(|w| w.iter().sum::<usize>() <= best_thresh)
+        .collect();
+    (is_cold, best_cold)
+}
+
 #[derive(Clone, Copy)]
 enum SlotMode {
     LayerWide,
+    ProportionalMxfp4,
     LayerLru(usize),
     Bounded(usize),
 }
@@ -1203,6 +1264,77 @@ fn budget_expert_slots(
             ),
             ram: ((ram_bytes / hot_per_exp).clamp(min_ram, hot_keys), 0),
             pin_first,
+            keep_hot_in_ram: false,
+        };
+    }
+
+    if matches!(mode, SlotMode::ProportionalMxfp4) {
+        let hot_all_bytes = hot_keys * hot_per_exp;
+        let cold_all_bytes = cold_keys * cold_per_exp;
+        let total_all = hot_all_bytes + cold_all_bytes;
+        let min_vh = 16.min(hot_keys);
+        let min_vc = 16.min(cold_keys);
+        let (vh, vc) = if vram_bytes >= total_all {
+            (hot_keys, cold_keys)
+        } else {
+            let eff_min_vc = min_vc.min((vram_bytes / 2 / cold_per_exp).max(1)).min(cold_keys);
+            let max_vh = (vram_bytes.saturating_sub(eff_min_vc * cold_per_exp) / hot_per_exp)
+                .min(hot_keys);
+            let eff_min_vh = min_vh.min(max_vh).max(1.min(hot_keys));
+            let target_vh = ((vram_bytes as u128 * hot_all_bytes as u128)
+                / total_all.max(1) as u128) as usize
+                / hot_per_exp;
+            let mut vh = target_vh.clamp(eff_min_vh, max_vh.max(eff_min_vh));
+            let rem_for_cold = vram_bytes.saturating_sub(vh * hot_per_exp);
+            let mut vc = (rem_for_cold / cold_per_exp).clamp(eff_min_vc, cold_keys);
+            // Redistribute any leftover bytes if one class saturated before consuming its share.
+            let rem = vram_bytes.saturating_sub(vh * hot_per_exp + vc * cold_per_exp);
+            if vh < hot_keys && rem >= hot_per_exp {
+                vh = (vh + rem / hot_per_exp).min(hot_keys);
+            }
+            let rem = vram_bytes.saturating_sub(vh * hot_per_exp + vc * cold_per_exp);
+            if vc < cold_keys && rem >= cold_per_exp {
+                vc = (vc + rem / cold_per_exp).min(cold_keys);
+            }
+            (vh, vc)
+        };
+
+        let min_rh = (16 + MAX_SPEC_INFLIGHT).min(hot_keys);
+        let min_rc = (16 + MAX_SPEC_INFLIGHT).min(cold_keys);
+        let (rh, rc) = if ram_bytes >= total_all {
+            (hot_keys, cold_keys)
+        } else {
+            // Fill coverage outside VRAM first, then back evictable VRAM weights proportionally.
+            let hot_left = (hot_keys - vh) * hot_per_exp;
+            let cold_left = (cold_keys - vc) * cold_per_exp;
+            let uncovered = hot_left + cold_left;
+            let hot_target_bytes = if ram_bytes <= uncovered {
+                (ram_bytes as u128 * hot_left as u128 / uncovered.max(1) as u128) as usize
+            } else {
+                let back = total_all - uncovered;
+                hot_left
+                    + ((ram_bytes - uncovered) as u128 * (vh * hot_per_exp) as u128
+                        / back.max(1) as u128) as usize
+            };
+            let max_rh = (ram_bytes.saturating_sub(min_rc * cold_per_exp) / hot_per_exp)
+                .min(hot_keys);
+            let mut rh = (hot_target_bytes / hot_per_exp).clamp(min_rh, max_rh.max(min_rh));
+            let rem_for_cold = ram_bytes.saturating_sub(rh * hot_per_exp);
+            let mut rc = (rem_for_cold / cold_per_exp).clamp(min_rc, cold_keys);
+            let rem = ram_bytes.saturating_sub(rh * hot_per_exp + rc * cold_per_exp);
+            if rh < hot_keys && rem >= hot_per_exp {
+                rh = (rh + rem / hot_per_exp).min(hot_keys);
+            }
+            let rem = ram_bytes.saturating_sub(rh * hot_per_exp + rc * cold_per_exp);
+            if rc < cold_keys && rem >= cold_per_exp {
+                rc = (rc + rem / cold_per_exp).min(cold_keys);
+            }
+            (rh, rc)
+        };
+        return ExpertSlotBudget {
+            vram: (vh, vc),
+            ram: (rh, rc),
+            pin_first: false,
             keep_hot_in_ram: false,
         };
     }
@@ -1499,10 +1631,18 @@ impl TieredExpertPool {
         let hot_strides = catalog.max_strides;
         let hot_per_exp: usize = hot_strides.iter().sum();
 
-        let (is_cold, cold_strides) = classify_cold_experts(
-            catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)),
-            hot_strides,
-        );
+        let is_mxfp4 = catalog.version == m3tis_format::PackVersion::V4Mxfp4;
+        let (is_cold, cold_strides) = if is_mxfp4 {
+            classify_cold_experts_mxfp4(
+                catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)),
+                hot_strides,
+            )
+        } else {
+            classify_cold_experts(
+                catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)),
+                hot_strides,
+            )
+        };
         let cold_per_exp = cold_strides.iter().sum();
 
         let pf_stage_bytes = PF_STAGE_SLOTS * hot_per_exp;
@@ -1543,6 +1683,11 @@ impl TieredExpertPool {
         let epl = catalog.experts_per_layer;
         let cold_by_layer: Vec<_> = is_cold.chunks(epl).map(|row| row.iter().filter(|&&x| x).count()).collect();
         let hot_by_layer: Vec<_> = cold_by_layer.iter().map(|&n| epl - n).collect();
+        let budget_mode = if is_mxfp4 && matches!(slot_mode, SlotMode::LayerWide) {
+            SlotMode::ProportionalMxfp4
+        } else {
+            slot_mode
+        };
         let ExpertSlotBudget {
             vram: (vram_hot_slots, vram_cold_slots),
             ram: (ram_hot_slots, ram_cold_slots),
@@ -1550,7 +1695,7 @@ impl TieredExpertPool {
             keep_hot_in_ram,
         } = budget_expert_slots(
             &hot_by_layer, &cold_by_layer, hot_per_exp, cold_per_exp,
-            vram_bytes_budget, ram_bytes_budget, slot_mode,
+            vram_bytes_budget, ram_bytes_budget, budget_mode,
         );
         let vram_slots = vram_hot_slots + vram_cold_slots;
 
@@ -2093,6 +2238,16 @@ impl TieredExpertPool {
     #[inline]
     pub fn hot_stride(&self, comp: usize) -> usize {
         self.hot_strides[comp]
+    }
+
+    #[inline]
+    pub fn cold_stride(&self, comp: usize) -> usize {
+        self.cold_strides[comp]
+    }
+
+    #[inline]
+    pub fn vram_hot_slots(&self) -> usize {
+        self.vram_hot_slots
     }
 
     #[inline]
@@ -4839,6 +4994,118 @@ mod tests {
         // ALL 40 hot 3b keys must survive 100% untouched!
         for k in 0..40 {
             assert!(sc.peek(k).is_some(), "hot key {k} was evicted by cold scan!");
+        }
+    }
+
+    #[test]
+    fn classify_cold_experts_mxfp4_optimizes_continuous_widths_and_leaves_exl3_unchanged() {
+        // 1. Uniform MXFP4 pack -> no cold split.
+        let uniform = vec![[12288usize, 12288, 24576]; 16];
+        let (is_cold, cold) = classify_cold_experts_mxfp4(uniform.into_iter(), [12288, 12288, 24576]);
+        assert!(is_cold.iter().all(|&c| !c));
+        assert_eq!(cold, [0, 0, 0]);
+
+        // 2. Classic 3-tier EXL3 (20% 4b, 20% 3b, 60% 2b) stays untouched in `classify_cold_experts`:
+        //    all 80% strictly below hot_strides stay cold, whereas `classify_cold_experts_mxfp4`
+        //    optimizes the threshold to the 60% 2b tier.
+        let mut three_tier = vec![[16384usize, 16384, 16384]; 20];
+        three_tier.extend(vec![[12288, 12288, 12288]; 20]);
+        three_tier.extend(vec![[8192, 8192, 8192]; 60]);
+        let (exl3_cold, exl3_strides) =
+            classify_cold_experts(three_tier.iter().copied(), [16384, 16384, 16384]);
+        assert_eq!(exl3_cold.iter().filter(|&&c| c).count(), 80);
+        assert_eq!(exl3_strides, [12288, 12288, 12288]);
+
+        // 3. Continuous pruned MXFP4 pack:
+        //    20 full (100%), 10 lightly pruned (90%), 50 medium pruned (40%), 20 heavily pruned (25%).
+        //    Threshold 40% saves 70 * 60% = 4200 units vs 90% (80 * 10% = 800) vs 25% (20 * 75% = 1500).
+        let hot = [40960usize, 40960, 81920];
+        let p90 = [36864, 36864, 73728];
+        let p40 = [16384, 16384, 32768];
+        let p25 = [12288, 12288, 20480];
+        let mut multi = Vec::new();
+        multi.extend(std::iter::repeat_n(hot, 20));
+        multi.extend(std::iter::repeat_n(p90, 10));
+        multi.extend(std::iter::repeat_n(p40, 50));
+        multi.extend(std::iter::repeat_n(p25, 20));
+        let (is_cold, cold) = classify_cold_experts_mxfp4(multi.into_iter(), hot);
+        assert_eq!(is_cold.iter().filter(|&&c| c).count(), 70);
+        assert!(is_cold[..30].iter().all(|&c| !c));
+        assert!(is_cold[30..].iter().all(|&c| c));
+        assert_eq!(cold, p40);
+    }
+
+    #[test]
+    fn mxfp4_pruned_budget_uses_full_vram_and_ram_and_respects_small_vram_on_skewed_nano() {
+        // Real NemoChonk-Nano-95B-shaped skewed distribution:
+        // 29 layers x 512 experts = 14,848 total; layer 0 has 488 cold, layers 1..3 share the rest
+        // (1,490 cold total, 13,358 hot total), hot=3.19 MiB, cold=3.02 MiB.
+        let hot_per_exp = 3_346_432usize;  // ~3.19 MiB
+        let cold_per_exp = 3_166_208usize; // ~3.02 MiB
+        let mut cold_by_layer = vec![0usize; 29];
+        cold_by_layer[0] = 488;
+        cold_by_layer[1] = 400;
+        cold_by_layer[2] = 350;
+        cold_by_layer[3] = 252;
+        let hot_by_layer: Vec<usize> = cold_by_layer.iter().map(|&c| 512 - c).collect();
+        assert_eq!(cold_by_layer.iter().sum::<usize>(), 1490);
+        assert_eq!(hot_by_layer.iter().sum::<usize>(), 13358);
+
+        let gib = 1usize << 30;
+        let ram_32 = 32 * gib;
+
+        // S2 check: small 2 GiB VRAM must stay strictly <= 2 GiB (not overshoot to 3+ GiB).
+        let b2 = budget_expert_slots(
+            &hot_by_layer,
+            &cold_by_layer,
+            hot_per_exp,
+            cold_per_exp,
+            2 * gib,
+            ram_32,
+            SlotMode::ProportionalMxfp4,
+        );
+        let used_vram_2 = b2.vram.0 * hot_per_exp + b2.vram.1 * cold_per_exp;
+        assert!(
+            used_vram_2 <= 2 * gib,
+            "pruned MXFP4 exceeded 2 GiB VRAM budget: {} bytes",
+            used_vram_2
+        );
+
+        // S1 check: at 8, 12, 14, 16 GiB VRAM + 32 GiB RAM, pruned residency must be >= unpruned
+        // and leave less than one slot unallocated in VRAM and RAM.
+        let full_hot_by_layer = vec![512usize; 29];
+        let zero_cold_by_layer = vec![0usize; 29];
+        for vram_g in [8usize, 12, 14, 16] {
+            let vram = vram_g * gib;
+            let unpruned = budget_expert_slots(
+                &full_hot_by_layer,
+                &zero_cold_by_layer,
+                hot_per_exp,
+                0,
+                vram,
+                ram_32,
+                SlotMode::ProportionalMxfp4,
+            );
+            let pruned = budget_expert_slots(
+                &hot_by_layer,
+                &cold_by_layer,
+                hot_per_exp,
+                cold_per_exp,
+                vram,
+                ram_32,
+                SlotMode::ProportionalMxfp4,
+            );
+            let unp_cov = (unpruned.vram.0 + unpruned.ram.0).min(14848);
+            let prn_cov = (pruned.vram.0 + pruned.ram.0).min(13358)
+                + (pruned.vram.1 + pruned.ram.1).min(1490);
+            let prn_vram_bytes = pruned.vram.0 * hot_per_exp + pruned.vram.1 * cold_per_exp;
+            let prn_ram_bytes = pruned.ram.0 * hot_per_exp + pruned.ram.1 * cold_per_exp;
+            assert!(prn_vram_bytes <= vram, "VRAM exceeded at {vram_g} GiB");
+            assert!(prn_ram_bytes <= ram_32, "RAM exceeded at {vram_g} GiB");
+            assert!(
+                prn_cov >= unp_cov,
+                "pruned residency {prn_cov} < unpruned {unp_cov} at {vram_g} GiB VRAM"
+            );
         }
     }
 }

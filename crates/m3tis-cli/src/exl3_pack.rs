@@ -32,6 +32,9 @@ use std::time::{Duration, Instant};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub const PACK_NAME: &str = "experts.m3tis";
+/// Default UE8M0 biased-exponent threshold for `--prune-dead` (`112`: prunes `w1` rows whose
+/// maximum UE8M0 block scale is `< 2^-15`, so every element magnitude is `<= 6 * 2^-16 ~= 9.2e-5`).
+pub const DEFAULT_PRUNE_DEAD_EXP: u8 = 112;
 const INDEX_NAME: &str = "model.safetensors.index.json";
 const CONSOLIDATED_INDEX_NAME: &str = "consolidated.safetensors.index.json";
 const PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
@@ -93,6 +96,26 @@ impl Projection {
     }
 }
 
+/// Raw unpruned Mistral 5 expert tensor spans (`w1` and `w2`, weights + UE8M0 scales)
+/// used when `--prune-dead` compacts an expert with `keep_rows.len() < expert_hidden`.
+struct Mistral5RawSpans {
+    w1_w: ShardSpan,
+    w1_s: ShardSpan,
+    w2_w: ShardSpan,
+    w2_s: ShardSpan,
+}
+
+struct Mistral5PrunePlan {
+    prune_exp: u8,
+    expert_hidden: usize,
+    expert_latent: usize,
+    /// Per-expert hole-filled neuron permutation (multiple of 32, `32..=expert_hidden`),
+    /// or empty when the expert has no compactable dead rows (zero-copy verbatim path).
+    keep_rows: Vec<Vec<u32>>,
+    /// Parallel to `keep_rows`: `Some(raw)` iff `!keep_rows[k].is_empty()`.
+    raw_spans: Vec<Option<Mistral5RawSpans>>,
+}
+
 /// Where every routed expert's projections are, and the pack layout they get.
 struct Plan {
     index: SafetensorsIndex,
@@ -103,6 +126,7 @@ struct Plan {
     tensors: Vec<[Projection; 3]>,
     max_lens: [u64; 3],
     version: PackVersion,
+    mistral5_prune: Option<Mistral5PrunePlan>,
 }
 
 fn read_json(path: &Path) -> Result<Value> {
@@ -312,12 +336,26 @@ fn check_listed(dir: &Path, listed: &BTreeMap<String, String>) -> Result<()> {
 }
 
 impl Plan {
-    fn open(dir: &Path, force_indexed: bool) -> Result<Self> {
+    fn open(dir: &Path, force_indexed: bool, prune_dead_exp: Option<u8>) -> Result<Self> {
+        if let Some(exp) = prune_dead_exp
+            && !(1..=254).contains(&exp)
+        {
+            return Err(format!(
+                "invalid --prune-dead-exp {exp}: expected a UE8M0 biased exponent in 1..=254 (default {DEFAULT_PRUNE_DEAD_EXP} = 2^-15)"
+            )
+            .into());
+        }
         let arch = detect_model_arch(dir).ok();
         if matches!(arch, Some(ModelArch::Mistral5)) {
             let _listed = check_shards(dir)?;
             let index = open_index(dir)?;
-            return Self::open_mistral5(dir, index);
+            return Self::open_mistral5(dir, index, prune_dead_exp);
+        }
+        if prune_dead_exp.is_some() {
+            return Err(
+                "--prune-dead / --prune-dead-exp is only supported for Mistral 5 (NemoChonk) MXFP4 checkpoints"
+                    .into(),
+            );
         }
         let config = dir.join("config.json");
         let cfg = read_json(&config)?;
@@ -477,6 +515,7 @@ impl Plan {
             tensors,
             max_lens,
             version,
+            mistral5_prune: None,
         })
     }
 
@@ -543,10 +582,15 @@ impl Plan {
             tensors,
             max_lens,
             version: PackVersion::V4Mxfp4,
+            mistral5_prune: None,
         })
     }
 
-    fn open_mistral5(dir: &Path, index: SafetensorsIndex) -> Result<Self> {
+    fn open_mistral5(
+        dir: &Path,
+        index: SafetensorsIndex,
+        prune_dead_exp: Option<u8>,
+    ) -> Result<Self> {
         use m3tis_models::mistral5::config::{FfnKind, Mistral5Config};
         let cfg = Mistral5Config::from_ckpt_dir(dir)?;
         let experts = cfg.num_experts;
@@ -586,12 +630,18 @@ impl Plan {
             )
             .into());
         }
-        let mut tensors = Vec::with_capacity(layer_prefixes.len() * experts);
+        let total_experts = layer_prefixes.len() * experts;
+        let mut tensors = Vec::with_capacity(total_experts);
+        let mut all_raw: Vec<Mistral5RawSpans> = if prune_dead_exp.is_some() {
+            Vec::with_capacity(total_experts)
+        } else {
+            Vec::new()
+        };
         let mut max_lens = [0u64; 3];
         for pref in &layer_prefixes {
             for expert in 0..experts {
                 let ep = format!("{pref}.experts.{expert}");
-                let [w1_lo, w1_hi, w2] = mistral5_projections(
+                let ([w1_lo, w1_hi, w2], raw) = mistral5_projections(
                     &index,
                     &ep,
                     cfg.expert_hidden_dim,
@@ -601,8 +651,117 @@ impl Plan {
                 max_lens[1] = max_lens[1].max(w1_hi.len());
                 max_lens[2] = max_lens[2].max(w2.len());
                 tensors.push([w1_lo, w1_hi, w2]);
+                if prune_dead_exp.is_some() {
+                    all_raw.push(raw);
+                }
             }
         }
+
+        let mistral5_prune = if let Some(prune_exp) = prune_dead_exp {
+            if cfg.expert_hidden_dim < 32
+                || cfg.expert_hidden_dim % 32 != 0
+                || cfg.expert_latent_dim == 0
+                || cfg.expert_latent_dim % 32 != 0
+            {
+                return Err(format!(
+                    "unsupported Mistral 5 MoE dims for --prune-dead: hidden={}, latent={}",
+                    cfg.expert_hidden_dim, cfg.expert_latent_dim
+                )
+                .into());
+            }
+            let scan_t0 = Instant::now();
+            // Scan w1.weight_scale in shard-offset order so even spinning HDDs stream sequentially.
+            let mut order: Vec<usize> = (0..total_experts).collect();
+            order.sort_unstable_by_key(|&k| (all_raw[k].w1_s.shard, all_raw[k].w1_s.offset));
+            let mut keep_rows = vec![Vec::<u32>::new(); total_experts];
+            let mut scale_buf = vec![0u8; cfg.expert_hidden_dim * (cfg.expert_latent_dim / 32)];
+            let mut pruned_cnt = 0usize;
+            let mut total_kept_rows = 0u64;
+            for key in order {
+                let span = &all_raw[key].w1_s;
+                index
+                    .shard_file(span.shard)?
+                    .read_exact_at(&mut scale_buf, span.offset)
+                    .map_err(|e| {
+                        format!(
+                            "cannot read {} ({} bytes at offset {}) from {}: {e}",
+                            span.name,
+                            span.bytes,
+                            span.offset,
+                            index.shards[span.shard].display()
+                        )
+                    })?;
+                let kept = select_live_mxfp4_rows(
+                    &scale_buf,
+                    cfg.expert_hidden_dim,
+                    cfg.expert_latent_dim / 32,
+                    prune_exp,
+                );
+                if kept.len() < cfg.expert_hidden_dim {
+                    pruned_cnt += 1;
+                    total_kept_rows += kept.len() as u64;
+                    keep_rows[key] = kept;
+                } else {
+                    total_kept_rows += cfg.expert_hidden_dim as u64;
+                }
+            }
+
+            // Update planned component lengths and max_lens to exact pruned sizes.
+            let lat = cfg.expert_latent_dim as u64;
+            let full_bytes: u64 = tensors
+                .iter()
+                .flatten()
+                .map(|p| align4k(p.len()))
+                .sum();
+            max_lens = [0u64; 3];
+            let mut raw_spans: Vec<Option<Mistral5RawSpans>> = Vec::with_capacity(total_experts);
+            for (key, raw) in all_raw.into_iter().enumerate() {
+                if !keep_rows[key].is_empty() {
+                    let e_h = keep_rows[key].len() as u64;
+                    let e_half = e_h / 2;
+                    let w1_w_bytes = e_half * (lat / 2);
+                    let w1_s_bytes = e_half * (lat / 32);
+                    let w2_w_bytes = lat * e_half;
+                    let w2_s_bytes = lat * (e_h / 32);
+                    tensors[key][0].data.bytes = w1_w_bytes;
+                    tensors[key][0].scales.as_mut().unwrap().bytes = w1_s_bytes;
+                    tensors[key][1].data.bytes = w1_w_bytes;
+                    tensors[key][1].scales.as_mut().unwrap().bytes = w1_s_bytes;
+                    tensors[key][2].data.bytes = w2_w_bytes;
+                    tensors[key][2].scales.as_mut().unwrap().bytes = w2_s_bytes;
+                    raw_spans.push(Some(raw));
+                } else {
+                    raw_spans.push(None);
+                }
+                for p in 0..3 {
+                    max_lens[p] = max_lens[p].max(tensors[key][p].len());
+                }
+            }
+            let pruned_bytes: u64 = tensors
+                .iter()
+                .flatten()
+                .map(|p| align4k(p.len()))
+                .sum();
+            let mean_pct = 100.0 * total_kept_rows as f64
+                / (total_experts as f64 * cfg.expert_hidden_dim as f64);
+            println!(
+                "[m3tis pack] dead-neuron scan (exp<{prune_exp}) in {:.1}s: {pruned_cnt}/{total_experts} experts compacted, mean width {mean_pct:.1}% ({:.2} vs {:.2} GB, -{:.2} GB)",
+                scan_t0.elapsed().as_secs_f64(),
+                pruned_bytes as f64 / 1e9,
+                full_bytes as f64 / 1e9,
+                full_bytes.saturating_sub(pruned_bytes) as f64 / 1e9,
+            );
+            Some(Mistral5PrunePlan {
+                prune_exp,
+                expert_hidden: cfg.expert_hidden_dim,
+                expert_latent: cfg.expert_latent_dim,
+                keep_rows,
+                raw_spans,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             sources: expert_shards(&index, is_mistral5_expert),
             index,
@@ -611,6 +770,7 @@ impl Plan {
             tensors,
             max_lens,
             version: PackVersion::V4Mxfp4,
+            mistral5_prune,
         })
     }
 
@@ -663,52 +823,203 @@ impl Plan {
             self.tensors.len() * TOC_RECORD
         });
         let mut buf = Vec::new();
-        for (key, expert) in self.tensors.iter().enumerate() {
-            let mut record = [0u8; TOC_RECORD];
-            for (p, proj) in expert.iter().enumerate() {
-                for t in std::iter::once(&proj.data).chain(proj.scales.iter()) {
-                    buf.resize(t.bytes as usize, 0);
-                    self.index
-                        .shard_file(t.shard)?
-                        .read_exact_at(&mut buf, t.offset)
-                        .map_err(|e| {
-                            format!(
-                                "cannot read {} ({} bytes at offset {}) from {}: {e}",
-                                t.name,
-                                t.bytes,
-                                t.offset,
-                                self.index.shards[t.shard].display()
-                            )
-                        })?;
-                    w.write_all(&buf)?;
+        let read_span = |span: &ShardSpan, dst: &mut Vec<u8>| -> Result<()> {
+            dst.resize(span.bytes as usize, 0);
+            self.index
+                .shard_file(span.shard)?
+                .read_exact_at(dst, span.offset)
+                .map_err(|e| {
+                    format!(
+                        "cannot read {} ({} bytes at offset {}) from {}: {e}",
+                        span.name,
+                        span.bytes,
+                        span.offset,
+                        self.index.shards[span.shard].display()
+                    )
+                    .into()
+                })
+        };
+
+        if let Some(prune) = &self.mistral5_prune {
+            // Process experts in small batches: sequential disk read + parallel multi-core OCP MXFP4
+            // hole-filled w2 repack + sequential buffered write. Verbatim experts bypass repack.
+            let batch_size = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 16))
+                .unwrap_or(4);
+            let mut total_stats = RepackStats::default();
+            let mut key = 0usize;
+            while key < self.tensors.len() {
+                let batch_end = (key + batch_size).min(self.tensors.len());
+                struct RepackJob<'a> {
+                    key: usize,
+                    w1_w: Vec<u8>,
+                    w1_s: Vec<u8>,
+                    w2_w: Vec<u8>,
+                    w2_s: Vec<u8>,
+                    keep: &'a [u32],
                 }
-                let len = proj.len();
-                let stride = if uniform { strides[p] } else { align4k(len) };
-                w.write_all(&zeros[..(stride - len) as usize])?;
-                // "<QQQIIIIIIIBBB9x": offsets, lengths, aligned lengths, Zipf rank (the key), widths.
-                record[8 * p..8 * p + 8].copy_from_slice(&written.to_le_bytes());
-                record[24 + 4 * p..28 + 4 * p].copy_from_slice(&(len as u32).to_le_bytes());
-                record[36 + 4 * p..40 + 4 * p].copy_from_slice(&(stride as u32).to_le_bytes());
-                record[52 + p] = if self.version == PackVersion::V2MixedZipf {
-                    proj.k2 / 2
+                let mut jobs: Vec<RepackJob<'_>> = Vec::new();
+                for k in key..batch_end {
+                    if let Some(raw) = &prune.raw_spans[k] {
+                        let mut w1_w = Vec::new();
+                        let mut w1_s = Vec::new();
+                        let mut w2_w = Vec::new();
+                        let mut w2_s = Vec::new();
+                        read_span(&raw.w1_w, &mut w1_w)?;
+                        read_span(&raw.w1_s, &mut w1_s)?;
+                        read_span(&raw.w2_w, &mut w2_w)?;
+                        read_span(&raw.w2_s, &mut w2_s)?;
+                        jobs.push(RepackJob {
+                            key: k,
+                            w1_w,
+                            w1_s,
+                            w2_w,
+                            w2_s,
+                            keep: &prune.keep_rows[k],
+                        });
+                    }
+                }
+                let mut repacked_map: Vec<Option<[Vec<u8>; 3]>> = vec![None; batch_end - key];
+                if !jobs.is_empty() {
+                    let results: Vec<(usize, std::result::Result<([Vec<u8>; 3], RepackStats), String>)> =
+                        std::thread::scope(|sc| {
+                            let handles: Vec<_> = jobs
+                                .iter()
+                                .map(|job| {
+                                    let k = job.key;
+                                    let eh = prune.expert_hidden;
+                                    let lat = prune.expert_latent;
+                                    sc.spawn(move || {
+                                        (
+                                            k,
+                                            prune_mistral5_expert(
+                                                &job.w1_w, &job.w1_s, &job.w2_w, &job.w2_s, eh, lat,
+                                                job.keep,
+                                            ),
+                                        )
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().expect("MXFP4 repack worker panicked"))
+                                .collect()
+                        });
+                    for (k, res) in results {
+                        let (comps, st) = res?;
+                        total_stats.add(&st);
+                        repacked_map[k - key] = Some(comps);
+                    }
+                }
+
+                for k in key..batch_end {
+                    let expert = &self.tensors[k];
+                    let mut record = [0u8; TOC_RECORD];
+                    if let Some(comps) = repacked_map[k - key].take() {
+                        for (p, proj) in expert.iter().enumerate() {
+                            let bytes = &comps[p];
+                            let len = proj.len();
+                            if bytes.len() as u64 != len {
+                                return Err(format!(
+                                    "pruned expert {k} component {p} length {} != planned {len}",
+                                    bytes.len()
+                                )
+                                .into());
+                            }
+                            w.write_all(bytes)?;
+                            let stride = align4k(len);
+                            w.write_all(&zeros[..(stride - len) as usize])?;
+                            record[8 * p..8 * p + 8].copy_from_slice(&written.to_le_bytes());
+                            record[24 + 4 * p..28 + 4 * p]
+                                .copy_from_slice(&(len as u32).to_le_bytes());
+                            record[36 + 4 * p..40 + 4 * p]
+                                .copy_from_slice(&(stride as u32).to_le_bytes());
+                            record[52 + p] = proj.k2;
+                            written += stride;
+                        }
+                    } else {
+                        for (p, proj) in expert.iter().enumerate() {
+                            for t in std::iter::once(&proj.data).chain(proj.scales.iter()) {
+                                read_span(t, &mut buf)?;
+                                w.write_all(&buf)?;
+                            }
+                            let len = proj.len();
+                            let stride = align4k(len);
+                            w.write_all(&zeros[..(stride - len) as usize])?;
+                            record[8 * p..8 * p + 8].copy_from_slice(&written.to_le_bytes());
+                            record[24 + 4 * p..28 + 4 * p]
+                                .copy_from_slice(&(len as u32).to_le_bytes());
+                            record[36 + 4 * p..40 + 4 * p]
+                                .copy_from_slice(&(stride as u32).to_le_bytes());
+                            record[52 + p] = proj.k2;
+                            written += stride;
+                        }
+                    }
+                    record[48..52].copy_from_slice(&(k as u32).to_le_bytes());
+                    toc.extend_from_slice(&record);
+                    let layer = (k + 1) / self.experts;
+                    if (k + 1) % self.experts == 0 && (layer % 6 == 0 || layer == self.layers) {
+                        let (gb, secs) = (written as f64 / 1e9, started.elapsed().as_secs_f64());
+                        println!(
+                            "[m3tis pack]   layer {layer}/{} | {gb:.1} of {:.1} GB written in {secs:.1}s ({:.2} GB/s)",
+                            self.layers,
+                            self.total_bytes() as f64 / 1e9,
+                            gb / secs.max(1e-6)
+                        );
+                    }
+                }
+                key = batch_end;
+            }
+            if total_stats.total_elems > 0 {
+                let total_blks = total_stats.verbatim_blocks + total_stats.repacked_blocks;
+                let verb_pct = 100.0 * total_stats.verbatim_blocks as f64 / total_blks.max(1) as f64;
+                let chg_pct = 100.0 * total_stats.changed_elems as f64
+                    / total_stats.total_elems.max(1) as f64;
+                let rel_rms = if total_stats.ref_sq > 0.0 {
+                    (total_stats.err_sq / total_stats.ref_sq).sqrt()
                 } else {
-                    proj.k2
+                    0.0
                 };
-                written += stride;
-            }
-            record[48..52].copy_from_slice(&(key as u32).to_le_bytes());
-            if !uniform {
-                toc.extend_from_slice(&record);
-            }
-            let layer = (key + 1) / self.experts;
-            if (key + 1) % self.experts == 0 && (layer % 6 == 0 || layer == self.layers) {
-                let (gb, secs) = (written as f64 / 1e9, started.elapsed().as_secs_f64());
                 println!(
-                    "[m3tis pack]   layer {layer}/{} | {gb:.1} of {:.1} GB written in {secs:.1}s ({:.2} GB/s)",
-                    self.layers,
-                    self.total_bytes() as f64 / 1e9,
-                    gb / secs.max(1e-6)
+                    "[m3tis pack] w2 repack summary (compacted experts): {verb_pct:.1}% blocks verbatim, {chg_pct:.2}% live w2 elems changed, repacked-block rms rel err {rel_rms:.4}"
                 );
+            }
+        } else {
+            for (key, expert) in self.tensors.iter().enumerate() {
+                let mut record = [0u8; TOC_RECORD];
+                for (p, proj) in expert.iter().enumerate() {
+                    for t in std::iter::once(&proj.data).chain(proj.scales.iter()) {
+                        read_span(t, &mut buf)?;
+                        w.write_all(&buf)?;
+                    }
+                    let len = proj.len();
+                    let stride = if uniform { strides[p] } else { align4k(len) };
+                    w.write_all(&zeros[..(stride - len) as usize])?;
+                    // "<QQQIIIIIIIBBB9x": offsets, lengths, aligned lengths, Zipf rank (the key), widths.
+                    record[8 * p..8 * p + 8].copy_from_slice(&written.to_le_bytes());
+                    record[24 + 4 * p..28 + 4 * p].copy_from_slice(&(len as u32).to_le_bytes());
+                    record[36 + 4 * p..40 + 4 * p].copy_from_slice(&(stride as u32).to_le_bytes());
+                    record[52 + p] = if self.version == PackVersion::V2MixedZipf {
+                        proj.k2 / 2
+                    } else {
+                        proj.k2
+                    };
+                    written += stride;
+                }
+                record[48..52].copy_from_slice(&(key as u32).to_le_bytes());
+                if !uniform {
+                    toc.extend_from_slice(&record);
+                }
+                let layer = (key + 1) / self.experts;
+                if (key + 1) % self.experts == 0 && (layer % 6 == 0 || layer == self.layers) {
+                    let (gb, secs) = (written as f64 / 1e9, started.elapsed().as_secs_f64());
+                    println!(
+                        "[m3tis pack]   layer {layer}/{} | {gb:.1} of {:.1} GB written in {secs:.1}s ({:.2} GB/s)",
+                        self.layers,
+                        self.total_bytes() as f64 / 1e9,
+                        gb / secs.max(1e-6)
+                    );
+                }
             }
         }
         if !uniform {
@@ -779,13 +1090,14 @@ fn ernie_projection(index: &SafetensorsIndex, prefix: &str) -> Result<Projection
 }
 
 /// Split Mistral 5's 2-matrix MXFP4 expert (`w1 [E_h, E_lat/2]`, `w2 [E_lat, E_h/2]`) into
-/// `[w1_lo, w1_hi, w2]` zero-copy shard spans matching M3TISPK4's 3-component slab catalog.
+/// `[w1_lo, w1_hi, w2]` zero-copy shard spans matching M3TISPK4's 3-component slab catalog,
+/// plus the raw spans needed if `--prune-dead` compacts this expert.
 fn mistral5_projections(
     index: &SafetensorsIndex,
     prefix: &str,
     expert_hidden: usize,
     expert_latent: usize,
-) -> Result<[Projection; 3]> {
+) -> Result<([Projection; 3], Mistral5RawSpans)> {
     let half_h = expert_hidden / 2;
     let w1_w_name = format!("{prefix}.w1.weight");
     let w1_s_name = format!("{prefix}.w1.weight_scale");
@@ -823,6 +1135,13 @@ fn mistral5_projections(
     let w1_half_w_bytes = (half_h * (expert_latent / 2)) as u64;
     let w1_half_s_bytes = (half_h * (expert_latent / 32)) as u64;
 
+    let raw = Mistral5RawSpans {
+        w1_w: ShardSpan::new(w1_w_name.clone(), w1_w),
+        w1_s: ShardSpan::new(w1_s_name.clone(), w1_s),
+        w2_w: ShardSpan::new(w2_w_name.clone(), w2_w),
+        w2_s: ShardSpan::new(w2_s_name.clone(), w2_s),
+    };
+
     let w1_lo = Projection {
         data: ShardSpan {
             name: format!("{w1_w_name}[lo]"),
@@ -858,7 +1177,302 @@ fn mistral5_projections(
         scales: Some(ShardSpan::new(w2_s_name, w2_s)),
         k2: 8,
     };
-    Ok([w1_lo, w1_hi, w2])
+    Ok(([w1_lo, w1_hi, w2], raw))
+}
+
+const E2M1_TABLE: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// Select live rows of a Mistral 5 MXFP4 `w1.weight_scale` (`[expert_hidden, n_groups]`) whose
+/// maximum UE8M0 block scale is `>= prune_exp`, padded up to a multiple of `32` (`32..=expert_hidden`)
+/// with the largest-scale dead rows, and arrange them via **densest-block hole-filling**:
+/// keep the `target_h / 32` densest original 32-column blocks in place so intact 32/32 blocks
+/// stay untouched (zero `w2` re-quantization), and fill only dead holes in partial host blocks
+/// using live donor neurons from the discarded sparsest blocks.
+fn select_live_mxfp4_rows(
+    w1_scales: &[u8],
+    expert_hidden: usize,
+    n_groups: usize,
+    prune_exp: u8,
+) -> Vec<u32> {
+    debug_assert_eq!(w1_scales.len(), expert_hidden * n_groups);
+    debug_assert_eq!(expert_hidden % 32, 0);
+    let mut kept = vec![false; expert_hidden];
+    let mut live_cnt = 0usize;
+    let mut dead: Vec<(u8, u32)> = Vec::new();
+    for r in 0..expert_hidden {
+        let row = &w1_scales[r * n_groups..(r + 1) * n_groups];
+        let max_exp = row.iter().copied().max().unwrap_or(0);
+        if max_exp >= prune_exp {
+            kept[r] = true;
+            live_cnt += 1;
+        } else {
+            dead.push((max_exp, r as u32));
+        }
+    }
+    let target_h = live_cnt.next_multiple_of(32).clamp(32, expert_hidden);
+    if target_h >= expert_hidden {
+        return (0..expert_hidden as u32).collect();
+    }
+    let pad = target_h - live_cnt;
+    if pad > 0 {
+        dead.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, r) in dead.iter().take(pad) {
+            kept[r as usize] = true;
+        }
+    }
+
+    let n_blocks = expert_hidden / 32;
+    let t_blocks = target_h / 32;
+    let mut block_order: Vec<(usize, usize)> = (0..n_blocks)
+        .map(|b| {
+            let cnt = kept[b * 32..(b + 1) * 32].iter().filter(|&&x| x).count();
+            (cnt, b)
+        })
+        .collect();
+    // Pick the `t_blocks` densest blocks as in-place hosts (tie-break: lowest block index).
+    block_order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut is_host = vec![false; n_blocks];
+    for &(_, b) in block_order.iter().take(t_blocks) {
+        is_host[b] = true;
+    }
+
+    let mut donors = Vec::new();
+    for b in 0..n_blocks {
+        if !is_host[b] {
+            for j in 0..32 {
+                let r = b * 32 + j;
+                if kept[r] {
+                    donors.push(r as u32);
+                }
+            }
+        }
+    }
+
+    let mut perm = Vec::with_capacity(target_h);
+    let mut d_idx = 0usize;
+    for b in 0..n_blocks {
+        if is_host[b] {
+            for j in 0..32 {
+                let r = b * 32 + j;
+                if kept[r] {
+                    perm.push(r as u32);
+                } else {
+                    perm.push(donors[d_idx]);
+                    d_idx += 1;
+                }
+            }
+        }
+    }
+    debug_assert_eq!(d_idx, donors.len());
+    debug_assert_eq!(perm.len(), target_h);
+    perm
+}
+
+/// Round-to-nearest-even FP4 E2M1 encoding (`0..=15`) of a pre-scaled float `v`.
+#[inline]
+fn quantize_e2m1_rne(v: f32) -> u8 {
+    let a = v.abs();
+    let code: u8 = if a <= 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a <= 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a <= 2.5 {
+        4
+    } else if a < 3.5 {
+        5
+    } else if a <= 5.0 {
+        6
+    } else {
+        7
+    };
+    if v < 0.0 && code != 0 {
+        code | 8
+    } else {
+        code
+    }
+}
+
+/// Quantize a 32-element block of dequantized FP4 values into OCP MXFP4 (`16` nibble bytes + `1`
+/// UE8M0 shared scale byte) using OCP `floor(log2(amax)) - 2`. Because every input is an FP4 E2M1
+/// value scaled by a power of two, `amax / 2^(floor(log2(amax)) - 2)` is always in `[4.0, 6.0]`.
+fn quantize_mxfp4_block(vals: &[f32; 32]) -> std::result::Result<([u8; 16], u8), String> {
+    let mut amax = 0.0f32;
+    for &v in vals {
+        if !v.is_finite() {
+            return Err("non-finite value encountered during MXFP4 block repack".to_owned());
+        }
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    if amax == 0.0 {
+        return Ok(([0u8; 16], 0u8));
+    }
+    let exp_unbiased: i32 = {
+        let bits = amax.to_bits();
+        let raw_exp = ((bits >> 23) & 0xFF) as i32;
+        if raw_exp > 0 {
+            raw_exp - 127
+        } else {
+            let mant = bits & 0x7F_FFFF;
+            let lz = mant.leading_zeros() as i32;
+            (31 - lz) - 149
+        }
+    };
+    let s_exp = (exp_unbiased - 2 + 127).clamp(1, 254) as u8;
+    let sc = f32::from_bits(u32::from(s_exp) << 23);
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let q0 = quantize_e2m1_rne(vals[2 * i] / sc);
+        let q1 = quantize_e2m1_rne(vals[2 * i + 1] / sc);
+        out[i] = q0 | (q1 << 4);
+    }
+    if out.iter().all(|&b| b == 0) {
+        return Ok(([0u8; 16], 0u8));
+    }
+    Ok((out, s_exp))
+}
+
+#[derive(Default, Clone, Copy)]
+struct RepackStats {
+    verbatim_blocks: u64,
+    repacked_blocks: u64,
+    changed_elems: u64,
+    total_elems: u64,
+    err_sq: f64,
+    ref_sq: f64,
+}
+
+impl RepackStats {
+    fn add(&mut self, other: &Self) {
+        self.verbatim_blocks += other.verbatim_blocks;
+        self.repacked_blocks += other.repacked_blocks;
+        self.changed_elems += other.changed_elems;
+        self.total_elems += other.total_elems;
+        self.err_sq += other.err_sq;
+        self.ref_sq += other.ref_sq;
+    }
+}
+
+/// Compact one Mistral 5 MXFP4 expert to the neuron permutation `keep_rows`
+/// (`keep_rows.len() % 32 == 0`):
+/// - `w1_lo`, `w1_hi`: zero-requant bit-exact row gather split evenly into `[0..half]` and `[half..kept]`.
+/// - `w2`: column-sliced OCP MXFP4 repack (`[lat, kept/2]` nibbles + `[lat, kept/32]` UE8M0 scales),
+///   copying intact aligned 32-column blocks verbatim and re-quantizing only hole-filled blocks.
+fn prune_mistral5_expert(
+    w1_w: &[u8],
+    w1_s: &[u8],
+    w2_w: &[u8],
+    w2_s: &[u8],
+    expert_hidden: usize,
+    expert_latent: usize,
+    keep_rows: &[u32],
+) -> std::result::Result<([Vec<u8>; 3], RepackStats), String> {
+    let kept_h = keep_rows.len();
+    debug_assert!(kept_h >= 32 && kept_h <= expert_hidden && kept_h % 32 == 0);
+    let e_half = kept_h / 2;
+    let w1_row_nib = expert_latent / 2;
+    let w1_row_sc = expert_latent / 32;
+
+    // 1. w1_lo and w1_hi: zero re-quantization (exact row copy).
+    let gather_w1_half = |rows: &[u32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows.len() * (w1_row_nib + w1_row_sc));
+        for &r in rows {
+            let r = r as usize;
+            out.extend_from_slice(&w1_w[r * w1_row_nib..(r + 1) * w1_row_nib]);
+        }
+        for &r in rows {
+            let r = r as usize;
+            out.extend_from_slice(&w1_s[r * w1_row_sc..(r + 1) * w1_row_sc]);
+        }
+        out
+    };
+    let w1_lo = gather_w1_half(&keep_rows[..e_half]);
+    let w1_hi = gather_w1_half(&keep_rows[e_half..]);
+
+    // 2. w2: column-slice `[expert_latent, expert_hidden] -> [expert_latent, kept_h]`.
+    let orig_w2_row_nib = expert_hidden / 2;
+    let orig_w2_row_sc = expert_hidden / 32;
+    let new_w2_row_nib = kept_h / 2;
+    let new_w2_row_sc = kept_h / 32;
+    let total_w2_nib = expert_latent * new_w2_row_nib;
+    let mut w2_out = vec![0u8; total_w2_nib + expert_latent * new_w2_row_sc];
+    let (dst_nibs, dst_scs) = w2_out.split_at_mut(total_w2_nib);
+
+    // Every 32-column group whose indices are exact `[og*32 .. og*32+32]` copies verbatim.
+    let aligned_orig_group: Vec<Option<usize>> = (0..new_w2_row_sc)
+        .map(|g| {
+            let first = keep_rows[g * 32] as usize;
+            (first % 32 == 0
+                && (1..32).all(|j| keep_rows[g * 32 + j] as usize == first + j))
+                .then_some(first / 32)
+        })
+        .collect();
+
+    let mut stats = RepackStats::default();
+    let mut vals = [0.0f32; 32];
+    for row in 0..expert_latent {
+        let src_nib_row = &w2_w[row * orig_w2_row_nib..(row + 1) * orig_w2_row_nib];
+        let src_sc_row = &w2_s[row * orig_w2_row_sc..(row + 1) * orig_w2_row_sc];
+        let dst_nib_row = &mut dst_nibs[row * new_w2_row_nib..(row + 1) * new_w2_row_nib];
+        let dst_sc_row = &mut dst_scs[row * new_w2_row_sc..(row + 1) * new_w2_row_sc];
+
+        for g in 0..new_w2_row_sc {
+            stats.total_elems += 32;
+            if let Some(og) = aligned_orig_group[g] {
+                dst_nib_row[g * 16..(g + 1) * 16]
+                    .copy_from_slice(&src_nib_row[og * 16..(og + 1) * 16]);
+                dst_sc_row[g] = src_sc_row[og];
+                stats.verbatim_blocks += 1;
+            } else {
+                for j in 0..32 {
+                    let c = keep_rows[g * 32 + j] as usize;
+                    let sc_b = src_sc_row[c >> 5];
+                    if sc_b == 255 {
+                        return Err(
+                            "non-finite E8M0 scale 255 encountered in Mistral 5 w2".to_owned(),
+                        );
+                    }
+                    let sc = f32::from_bits(u32::from(sc_b) << 23);
+                    let byte = src_nib_row[c >> 1];
+                    let nib = if c & 1 == 0 { byte & 0xF } else { byte >> 4 };
+                    vals[j] = E2M1_TABLE[nib as usize] * sc;
+                }
+                let (packed, sc_out) = quantize_mxfp4_block(&vals)?;
+                dst_nib_row[g * 16..(g + 1) * 16].copy_from_slice(&packed);
+                dst_sc_row[g] = sc_out;
+                stats.repacked_blocks += 1;
+                let out_sc = f32::from_bits(u32::from(sc_out) << 23);
+                for i in 0..16 {
+                    let q0 = packed[i] & 0xF;
+                    let q1 = packed[i] >> 4;
+                    let r0 = E2M1_TABLE[q0 as usize] * out_sc;
+                    let r1 = E2M1_TABLE[q1 as usize] * out_sc;
+                    let v0 = vals[2 * i];
+                    let v1 = vals[2 * i + 1];
+                    if r0 != v0 {
+                        stats.changed_elems += 1;
+                    }
+                    if r1 != v1 {
+                        stats.changed_elems += 1;
+                    }
+                    let d0 = (v0 - r0) as f64;
+                    let d1 = (v1 - r1) as f64;
+                    stats.err_sq += d0 * d0 + d1 * d1;
+                    stats.ref_sq += (v0 as f64) * (v0 as f64) + (v1 as f64) * (v1 as f64);
+                }
+            }
+        }
+    }
+
+    Ok(([w1_lo, w1_hi, w2_out], stats))
 }
 
 /// A shard changed between the stamps taken before a build read it and those taken after.
@@ -1012,10 +1626,22 @@ pub fn pack_path(dir: &Path, out: Option<&str>) -> PathBuf {
     }
 }
 
-/// Build the routed-expert pack of the EXL3 checkpoint in `dir` at `pack` (`m3tis pack`). A
+/// Build the routed-expert pack of the checkpoint in `dir` at `pack` (`m3tis pack`). A
 /// file already at `pack` is replaced only with `force`, and only once the new pack is complete.
 /// For EXL3, `force_indexed` writes `M3TISPK2` even for uniform 3-bit experts.
+#[cfg(test)]
 pub fn build(dir: &Path, pack: &Path, force_indexed: bool, force: bool) -> Result<PathBuf> {
+    build_with_options(dir, pack, force_indexed, force, None)
+}
+
+/// [`build`] with optional Mistral 5 MXFP4 per-expert dead-neuron pruning (`prune_dead_exp`).
+pub fn build_with_options(
+    dir: &Path,
+    pack: &Path,
+    force_indexed: bool,
+    force: bool,
+    prune_dead_exp: Option<u8>,
+) -> Result<PathBuf> {
     let _lock = lock_dir(dir)?;
     if !force && fs::symlink_metadata(pack).is_ok() {
         return Err(format!(
@@ -1024,7 +1650,7 @@ pub fn build(dir: &Path, pack: &Path, force_indexed: bool, force: bool) -> Resul
         )
         .into());
     }
-    build_locked(dir, pack, force_indexed, force, None, &mut || {})
+    build_locked(dir, pack, force_indexed, force, prune_dead_exp, None, &mut || {})
 }
 
 /// Move the finished partial onto `pack`. Without `replace`, a file that appeared at `pack`
@@ -1053,6 +1679,7 @@ fn build_locked(
     pack: &Path,
     force_indexed: bool,
     replace: bool,
+    prune_dead_exp: Option<u8>,
     why: Option<String>,
     mid_build: &mut dyn FnMut(),
 ) -> Result<PathBuf> {
@@ -1063,7 +1690,7 @@ fn build_locked(
     let sources = Shards::scan(dir).sources;
     let stamps = shard_stamps(&sources)?;
     mid_build();
-    let plan = Plan::open(dir, force_indexed)?;
+    let plan = Plan::open(dir, force_indexed, prune_dead_exp)?;
     if plan.sources != sources {
         return Err(shards_changed(dir));
     }
@@ -1144,6 +1771,7 @@ fn build_locked(
             "pack": identity,
             "source_dir": canonical_dir(dir),
             "force_indexed": force_indexed && plan.version != PackVersion::V4Mxfp4,
+            "prune_dead_exp": plan.mistral5_prune.as_ref().map(|p| p.prune_exp),
             "shards": stamps,
         });
         if let Err(e) = write_sources(pack, &record) {
@@ -1363,16 +1991,25 @@ fn newer_shards(pack: &Path, sources: &[PathBuf]) -> Result<usize> {
 /// The command that rebuilds `pack` from the shards in `dir` over the file there, in the same
 /// format: `--v2` keeps an indexed pack indexed even when the experts are uniform.
 fn rebuild_command(dir: &Path, pack: &Path) -> String {
+    let sources = read_sources(pack);
     let indexed = match PackCatalog::open(pack) {
         Ok(c) => matches!(c.version, PackVersion::V2MixedZipf | PackVersion::V3HalfBit),
-        Err(_) => read_sources(pack).is_some_and(|r| r["force_indexed"] == true),
+        Err(_) => sources.as_ref().is_some_and(|r| r["force_indexed"] == true),
     };
     let v2 = if indexed { " --v2" } else { "" };
+    let prune = match sources
+        .as_ref()
+        .and_then(|r| r["prune_dead_exp"].as_u64())
+    {
+        Some(exp) if exp == DEFAULT_PRUNE_DEAD_EXP as u64 => " --prune-dead".to_owned(),
+        Some(exp) => format!(" --prune-dead-exp {exp}"),
+        None => String::new(),
+    };
     if pack == dir.join(PACK_NAME) {
-        format!("m3tis pack {}{v2} --force", dir.display())
+        format!("m3tis pack {}{v2}{prune} --force", dir.display())
     } else {
         format!(
-            "m3tis pack {} {}{v2} --force",
+            "m3tis pack {} {}{v2}{prune} --force",
             dir.display(),
             pack.display()
         )
@@ -1444,6 +2081,7 @@ fn check_or_build(dir: &Path, build: bool) -> Result<Option<PathBuf>> {
                 &dir.join(PACK_NAME),
                 false,
                 false,
+                None,
                 Some(why),
                 &mut || {},
             )
@@ -1783,7 +2421,7 @@ mod tests {
         let inode = fs::metadata(&pack).unwrap().ino();
         let sources = fs::read(sources_path(&pack)).unwrap();
         let _lock = lock_dir(dir).unwrap();
-        let err = build_locked(dir, &pack, false, true, None, &mut || {
+        let err = build_locked(dir, &pack, false, true, None, None, &mut || {
             OpenOptions::new()
                 .append(true)
                 .open(dir.join("scales.safetensors"))
@@ -2157,7 +2795,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pack = dir.path().join(PACK_NAME);
         checkpoint(dir.path(), 2, 7);
-        let e = build_locked(dir.path(), &pack, false, false, None, &mut || {
+        let e = build_locked(dir.path(), &pack, false, false, None, None, &mut || {
             std::thread::sleep(Duration::from_millis(20));
             checkpoint(dir.path(), 2, 9);
         })
@@ -2169,7 +2807,7 @@ mod tests {
         // A shard replaced after the stamps but before its header is read: the plan takes the
         // new layout, the stamps the old file, and the build is discarded.
         let first = dir.path().join("model-00001-of-00002.safetensors");
-        let e = build_locked(dir.path(), &pack, false, false, None, &mut || {
+        let e = build_locked(dir.path(), &pack, false, false, None, None, &mut || {
             let names: Vec<String> = (0..2)
                 .flat_map(|e| PROJS.map(|p| format!("model.layers.0.mlp.experts.{e}.{p}.trellis")))
                 .collect();
@@ -2190,7 +2828,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pack = dir.path().join(PACK_NAME);
         checkpoint(dir.path(), 1, 7);
-        let e = build_locked(dir.path(), &pack, false, false, None, &mut || {
+        let e = build_locked(dir.path(), &pack, false, false, None, None, &mut || {
             fs::write(&pack, b"theirs").unwrap();
             fs::write(sources_path(&pack), b"their record").unwrap();
         })
@@ -2614,5 +3252,308 @@ mod tests {
         let out = dir.path().join("elsewhere/deeper").join(PACK_NAME);
         build(dir.path(), &out, false, false).unwrap();
         assert!(PackCatalog::open(&out).is_ok());
+    }
+
+    #[test]
+    fn mxfp4_repack_block_identity_and_rne_midpoints() {
+        // 1. Verify every exact FP4 E2M1 tie-to-even midpoint.
+        assert_eq!(quantize_e2m1_rne(0.25), 0);
+        assert_eq!(quantize_e2m1_rne(0.2501), 1);
+        assert_eq!(quantize_e2m1_rne(0.75), 2);
+        assert_eq!(quantize_e2m1_rne(0.7499), 1);
+        assert_eq!(quantize_e2m1_rne(1.25), 2);
+        assert_eq!(quantize_e2m1_rne(1.2501), 3);
+        assert_eq!(quantize_e2m1_rne(1.75), 4);
+        assert_eq!(quantize_e2m1_rne(2.5), 4);
+        assert_eq!(quantize_e2m1_rne(3.5), 6);
+        assert_eq!(quantize_e2m1_rne(5.0), 6);
+        assert_eq!(quantize_e2m1_rne(5.001), 7);
+        assert_eq!(quantize_e2m1_rne(-3.0), 5 | 8);
+        assert_eq!(quantize_e2m1_rne(-0.1), 0);
+
+        // 2. Identity on any representable MXFP4 block (zero reconstruction error).
+        for sc_exp in [115u8, 123, 127, 132] {
+            let sc = f32::from_bits(u32::from(sc_exp) << 23);
+            let mut vals = [0.0f32; 32];
+            for (i, v) in vals.iter_mut().enumerate() {
+                *v = E2M1_TABLE[i % 16] * sc;
+            }
+            let (packed, out_exp) = quantize_mxfp4_block(&vals).unwrap();
+            let out_sc = f32::from_bits(u32::from(out_exp) << 23);
+            for i in 0..32 {
+                let nib = if i & 1 == 0 {
+                    packed[i / 2] & 0xF
+                } else {
+                    packed[i / 2] >> 4
+                };
+                let got = E2M1_TABLE[nib as usize] * out_sc;
+                assert_eq!(got, vals[i], "identity mismatch at sc_exp={sc_exp} idx={i}");
+            }
+        }
+
+        // 3. All-zero block encodes to scale 0, nibbles 0.
+        let (z_out, z_exp) = quantize_mxfp4_block(&[0.0; 32]).unwrap();
+        assert_eq!(z_out, [0u8; 16]);
+        assert_eq!(z_exp, 0);
+    }
+
+    #[test]
+    fn mistral5_prune_expert_arbitrary_dead_positions_preserves_matmul() {
+        let eh = 128usize;
+        let lat = 64usize;
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+
+        let mut w1_w = vec![0u8; eh * (lat / 2)];
+        let mut w1_s = vec![123u8; eh * (lat / 32)];
+        let mut w2_w = vec![0u8; lat * (eh / 2)];
+        let w2_s = vec![123u8; lat * (eh / 32)];
+        for b in &mut w1_w {
+            *b = next_u8();
+        }
+        for b in &mut w2_w {
+            *b = next_u8();
+        }
+        // Scatter 64 dead rows across EVERY odd index so every output 32-col block of w2
+        // crosses original 32-col block boundaries!
+        for r in (1..eh).step_by(2) {
+            for g in 0..(lat / 32) {
+                w1_s[r * (lat / 32) + g] = 100; // 2^-27 (dead)
+            }
+        }
+        let keep = select_live_mxfp4_rows(&w1_s, eh, lat / 32, DEFAULT_PRUNE_DEAD_EXP);
+        assert_eq!(keep.len(), 64);
+        let mut sorted_keep = keep.clone();
+        sorted_keep.sort_unstable();
+        assert!(sorted_keep.iter().enumerate().all(|(i, &r)| r == (2 * i) as u32));
+
+        let ([w1_lo, w1_hi, w2_p], _stats) =
+            prune_mistral5_expert(&w1_w, &w1_s, &w2_w, &w2_s, eh, lat, &keep).unwrap();
+        assert_eq!(w1_lo.len(), 32 * (lat / 2 + lat / 32));
+        assert_eq!(w1_hi.len(), 32 * (lat / 2 + lat / 32));
+        assert_eq!(w2_p.len(), lat * (64 / 2 + 64 / 32));
+
+        // Compare full MLP `w2 @ clamped_relu2(w1 @ x)` unpruned vs pruned.
+        let deq_mat = |nibs: &[u8], scs: &[u8], rows: usize, cols: usize| -> Vec<f64> {
+            let mut out = vec![0.0f64; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let b = nibs[r * (cols / 2) + (c / 2)];
+                    let nib = if c & 1 == 0 { b & 0xF } else { b >> 4 };
+                    let sc = f32::from_bits(u32::from(scs[r * (cols / 32) + (c / 32)]) << 23) as f64;
+                    out[r * cols + c] = (E2M1_TABLE[nib as usize] as f64) * sc;
+                }
+            }
+            out
+        };
+        let run_mlp = |w1: &[f64], w2: &[f64], h: usize, x: &[f64]| -> Vec<f64> {
+            let mut mid = vec![0.0f64; h];
+            for r in 0..h {
+                let dot: f64 = (0..lat).map(|c| w1[r * lat + c] * x[c]).sum();
+                let cl = 16.0 * (dot / 16.0).tanh();
+                mid[r] = cl.max(0.0).powi(2);
+            }
+            (0..lat)
+                .map(|r| (0..h).map(|c| w2[r * h + c] * mid[c]).sum())
+                .collect()
+        };
+
+        let w1_full = deq_mat(&w1_w, &w1_s, eh, lat);
+        let w2_full = deq_mat(&w2_w, &w2_s, lat, eh);
+        let half_nib = 32 * (lat / 2);
+        let mut w1_p_nibs = Vec::new();
+        w1_p_nibs.extend_from_slice(&w1_lo[..half_nib]);
+        w1_p_nibs.extend_from_slice(&w1_hi[..half_nib]);
+        let mut w1_p_scs = Vec::new();
+        w1_p_scs.extend_from_slice(&w1_lo[half_nib..]);
+        w1_p_scs.extend_from_slice(&w1_hi[half_nib..]);
+        let w1_pruned = deq_mat(&w1_p_nibs, &w1_p_scs, 64, lat);
+        let w2_pruned = deq_mat(&w2_p[..lat * 32], &w2_p[lat * 32..], lat, 64);
+
+        let x: Vec<f64> = (0..lat)
+            .map(|i| ((i as f64 * 0.37).sin()) * 0.6)
+            .collect();
+        let y_full = run_mlp(&w1_full, &w2_full, eh, &x);
+        let y_pruned = run_mlp(&w1_pruned, &w2_pruned, 64, &x);
+        let max_err = y_full
+            .iter()
+            .zip(&y_pruned)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err < 1e-6,
+            "uniform-scale cross-boundary w2 repack must be exact (got max_err={max_err})"
+        );
+    }
+
+    #[test]
+    fn mistral5_prune_expert_mixed_w2_scales_hole_filling_beats_shift_left() {
+        // Realistic mixed-scale w2 (4 distinct exponents 120..=126 across 16 blocks = 512 cols)
+        // with 32 dead neurons (6.25% dead) concentrated in 4 partial blocks while 12 blocks are 32/32 intact.
+        let eh = 512usize;
+        let lat = 64usize;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+        let mut w1_w = vec![0u8; eh * (lat / 2)];
+        let mut w1_s = vec![124u8; eh * (lat / 32)];
+        let mut w2_w = vec![0u8; lat * (eh / 2)];
+        let mut w2_s = vec![0u8; lat * (eh / 32)];
+        for b in &mut w1_w {
+            *b = next_u8();
+        }
+        for b in &mut w2_w {
+            *b = next_u8();
+        }
+        for row in 0..lat {
+            for g in 0..(eh / 32) {
+                w2_s[row * (eh / 32) + g] = 120 + (((row * 7 + g * 3) % 7) as u8);
+            }
+        }
+        // Put dead rows in blocks 0 (4 dead), 1 (4 dead), 2 (4 dead), and 15 (20 dead) -> 32 dead total.
+        // Blocks 3..14 (12 blocks) are 100% intact 32/32!
+        let mut dead_rows = Vec::new();
+        for b in [0usize, 1, 2] {
+            for j in [1usize, 7, 15, 29] {
+                dead_rows.push(b * 32 + j);
+            }
+        }
+        for j in 0..20 {
+            dead_rows.push(15 * 32 + j);
+        }
+        for &r in &dead_rows {
+            for g in 0..(lat / 32) {
+                w1_s[r * (lat / 32) + g] = 95;
+            }
+        }
+
+        let keep_hole = select_live_mxfp4_rows(&w1_s, eh, lat / 32, DEFAULT_PRUNE_DEAD_EXP);
+        assert_eq!(keep_hole.len(), eh - 32);
+        // Naive ascending shift-left over the exact same kept set.
+        let mut keep_shift = keep_hole.clone();
+        keep_shift.sort_unstable();
+        // Verify keep_hole is a bijection of keep_shift (no duplicates, no dropped live rows).
+        assert_eq!(keep_shift.len(), eh - 32);
+        for w in keep_shift.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+
+        let (_, stats_hole) =
+            prune_mistral5_expert(&w1_w, &w1_s, &w2_w, &w2_s, eh, lat, &keep_hole).unwrap();
+        let (_, stats_shift) =
+            prune_mistral5_expert(&w1_w, &w1_s, &w2_w, &w2_s, eh, lat, &keep_shift).unwrap();
+
+        // All 12 intact blocks (12 * 64 = 768 blocks) MUST stay 100% verbatim under hole-filling,
+        // whereas shift-left shifts block 1..14 and destroys every single block!
+        assert_eq!(stats_hole.verbatim_blocks, 12 * lat as u64);
+        assert_eq!(stats_shift.verbatim_blocks, 0);
+        assert!(
+            stats_hole.changed_elems * 4 < stats_shift.changed_elems,
+            "hole-filling changed {} elems vs shift-left {} elems",
+            stats_hole.changed_elems,
+            stats_shift.changed_elems
+        );
+        assert!(
+            stats_hole.err_sq < stats_shift.err_sq * 0.25,
+            "hole-filling err_sq {} not dramatically below shift-left {}",
+            stats_hole.err_sq,
+            stats_shift.err_sq
+        );
+    }
+
+    #[test]
+    fn mistral5_pack_prune_dead_roundtrip_and_rejects_non_mistral5() {
+        // 1. Non-Mistral5 checkpoint rejects --prune-dead cleanly.
+        let qwen_dir = tempfile::tempdir().unwrap();
+        checkpoint(qwen_dir.path(), 1, 7);
+        let qwen_out = qwen_dir.path().join(PACK_NAME);
+        let err_msg = build_with_options(
+            qwen_dir.path(),
+            &qwen_out,
+            false,
+            false,
+            Some(DEFAULT_PRUNE_DEAD_EXP),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_msg.contains("Mistral 5"), "{err_msg}");
+
+        // 2. Synthetic Mistral 5 checkpoint with mixed live/dead experts packs cleanly with --prune-dead,
+        //    shrinks on disk, passes Mistral5Engine::preflight_cpu, and records prune_dead_exp in .src.
+        let dir = tempfile::tempdir().unwrap();
+        let params = r#"{
+  "dim": 256, "n_layers": 2, "head_dim": 256, "hidden_dim": 512,
+  "n_heads": 2, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 256,
+  "hybrid_layer_pattern": "ME",
+  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+  "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+  "dsa": {"topk": 4, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6, "fp8_indexer": true, "fp8_kv_cache": true},
+  "moe": {"num_experts": 4, "num_experts_per_tok": 2, "routed_scale": 2.0, "expert_hidden_dim": 256, "expert_latent_dim": 256, "num_shared_experts": 1, "router_bias_space": "score"}
+}"#;
+        fs::write(dir.path().join("params.json"), params).unwrap();
+
+        let (eh, lat) = (256usize, 256usize);
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        let mut add = |name: String, dtype: &str, shape: [usize; 2], bytes: &[u8]| {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            header.insert(
+                name,
+                json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
+            );
+        };
+        // Expert 0: 0 dead (verbatim fast path), 1: 64 dead, 2: 128 dead, 3: 224 dead (min 32 kept).
+        let dead_counts = [0usize, 64, 128, 224];
+        for (e, &dead_n) in dead_counts.iter().enumerate() {
+            let w1_w = vec![0x34u8; eh * (lat / 2)];
+            let mut w1_s = vec![124u8; eh * (lat / 32)];
+            for r in (eh - dead_n)..eh {
+                for g in 0..(lat / 32) {
+                    w1_s[r * (lat / 32) + g] = 95;
+                }
+            }
+            let w2_w = vec![0x21u8; lat * (eh / 2)];
+            let w2_s = vec![123u8; lat * (eh / 32)];
+            add(format!("layers.0.experts.{e}.w1.weight"), "U8", [eh, lat / 2], &w1_w);
+            add(format!("layers.0.experts.{e}.w1.weight_scale"), "F8_E8M0", [eh, lat / 32], &w1_s);
+            add(format!("layers.0.experts.{e}.w2.weight"), "U8", [lat, eh / 2], &w2_w);
+            add(format!("layers.0.experts.{e}.w2.weight_scale"), "F8_E8M0", [lat, eh / 32], &w2_s);
+        }
+        let hdr_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+        let mut st = (hdr_bytes.len() as u64).to_le_bytes().to_vec();
+        st.extend_from_slice(&hdr_bytes);
+        st.extend_from_slice(&data);
+        fs::write(dir.path().join("consolidated.safetensors"), st).unwrap();
+
+        let pack_full = dir.path().join("full.m3tis");
+        let pack_pruned = dir.path().join("pruned.m3tis");
+        build_with_options(dir.path(), &pack_full, false, false, None).unwrap();
+        build_with_options(
+            dir.path(),
+            &pack_pruned,
+            false,
+            false,
+            Some(DEFAULT_PRUNE_DEAD_EXP),
+        )
+        .unwrap();
+
+        assert!(
+            fs::metadata(&pack_pruned).unwrap().len() < fs::metadata(&pack_full).unwrap().len()
+        );
+        m3tis_models::mistral5::Mistral5Engine::preflight_cpu(dir.path(), &pack_pruned).unwrap();
+        let cat = PackCatalog::open(&pack_pruned).unwrap();
+        let expected_kept = [256usize, 192, 128, 32];
+        for (e, &kh) in expected_kept.iter().enumerate() {
+            assert_eq!(cat.entries[e].components[0].len, (kh / 2) * (lat / 2 + lat / 32));
+            assert_eq!(cat.entries[e].components[1].len, (kh / 2) * (lat / 2 + lat / 32));
+            assert_eq!(cat.entries[e].components[2].len, lat * (kh / 2 + kh / 32));
+        }
+        assert!(rebuild_command(dir.path(), &pack_pruned).contains("--prune-dead"));
     }
 }

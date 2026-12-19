@@ -66,6 +66,7 @@ pub struct Mistral5Engine {
     pub(crate) weights: Mistral5Weights,
     pub(crate) state: Mistral5State,
     pub(crate) pool: TieredExpertPool,
+    pub(crate) expert_half_ns: Vec<i32>,
     scratch: Scratch,
     route_io: RouteIo,
     decode_graphs: decode_graph::DecodeGraphs,
@@ -83,7 +84,8 @@ impl Mistral5Engine {
         let raw = std::fs::read(ckpt_dir.join("params.json"))?;
         let cfg = Mistral5Config::parse(&raw)?;
         let catalog = PackCatalog::open(pack_path)?;
-        validate_pack_catalog(&cfg, &catalog)
+        validate_pack_catalog(&cfg, &catalog)?;
+        Ok(())
     }
 
     pub fn load(
@@ -92,6 +94,22 @@ impl Mistral5Engine {
         pack_path: &Path,
         opts: &LoadOptions,
     ) -> Result<Self> {
+        Self::load_inner(
+            ctx,
+            ckpt_dir,
+            pack_path,
+            opts,
+            weights::select_prune_dense_exp(),
+        )
+    }
+
+    fn load_inner(
+        ctx: &Arc<CudaContext>,
+        ckpt_dir: &Path,
+        pack_path: &Path,
+        opts: &LoadOptions,
+        prune_dense_exp: u8,
+    ) -> Result<Self> {
         let start = Instant::now();
         let params_raw = std::fs::read(ckpt_dir.join("params.json"))?;
         let cfg = Mistral5Config::parse(&params_raw)?;
@@ -99,7 +117,28 @@ impl Mistral5Engine {
             .then(|| std::fs::metadata(pack_path))
             .transpose()?;
         let catalog = PackCatalog::open(pack_path)?;
-        validate_pack_catalog(&cfg, &catalog)?;
+        let expert_half_ns = validate_pack_catalog(&cfg, &catalog)?;
+        let max_half_n = (cfg.expert_hidden_dim / 2) as i32;
+        let pruned_cnt = expert_half_ns.iter().filter(|&&h| h < max_half_n).count();
+        if pruned_cnt > 0 {
+            let full_bytes_per_exp = cfg.pack_component_lens().iter().sum::<usize>() as f64;
+            let full_total = full_bytes_per_exp * expert_half_ns.len() as f64;
+            let kept_total: f64 = catalog
+                .entries
+                .iter()
+                .map(|e| e.components.iter().map(|c| c.len).sum::<usize>() as f64)
+                .sum();
+            let mean_pct = 100.0
+                * expert_half_ns.iter().map(|&h| h as f64).sum::<f64>()
+                / (expert_half_ns.len() as f64 * max_half_n as f64);
+            eprintln!(
+                "[mistral5] pruned MXFP4 pack: {pruned_cnt}/{} experts compacted, mean width {mean_pct:.1}% ({:.2}/{:.2} GiB, -{:.2} GiB)",
+                expert_half_ns.len(),
+                kept_total / GIB,
+                full_total / GIB,
+                (full_total - kept_total) / GIB,
+            );
+        }
 
         let load_mtp = !opts.disable_drafter
             && std::env::var("M3TIS_MISTRAL5_NO_MTP").as_deref() != Ok("1")
@@ -122,6 +161,7 @@ impl Mistral5Engine {
             &cfg,
             opts,
             load_mtp,
+            prune_dense_exp,
         )?;
         let (before_state, _) = ctx.mem_info()?;
 
@@ -212,6 +252,7 @@ impl Mistral5Engine {
             weights,
             state,
             pool,
+            expert_half_ns,
             scratch,
             route_io,
             decode_graphs: decode_graph::DecodeGraphs::new(cfg.blocks.len()),
@@ -399,16 +440,29 @@ impl Mistral5Engine {
     }
 }
 
-fn validate_pack_catalog(cfg: &Mistral5Config, catalog: &PackCatalog) -> Result<()> {
-    let want_lens = cfg.pack_component_lens();
+/// Validate a Mistral 5 `M3TISPK4` catalog (uniform or per-expert dead-neuron pruned) and derive
+/// each expert's half-hidden width `e_half_n` (`16 <= e_half_n <= expert_hidden_dim/2`, mult of 16).
+pub(crate) fn validate_pack_catalog(cfg: &Mistral5Config, catalog: &PackCatalog) -> Result<Vec<i32>> {
+    if cfg.expert_latent_dim == 0
+        || cfg.expert_latent_dim % 32 != 0
+        || cfg.expert_hidden_dim < 32
+        || cfg.expert_hidden_dim % 32 != 0
+    {
+        return Err(format!(
+            "unsupported Mistral 5 MoE dims: latent={}, hidden={}",
+            cfg.expert_latent_dim, cfg.expert_hidden_dim
+        )
+        .into());
+    }
     let want_strides = cfg.pack_component_strides();
     if catalog.version != PackVersion::V4Mxfp4
         || catalog.layers < cfg.num_moe_layers
         || catalog.experts_per_layer != cfg.num_experts
-        || catalog.max_strides != want_strides
+        || catalog.max_strides[0] != catalog.max_strides[1]
+        || (0..3).any(|c| catalog.max_strides[c] == 0 || catalog.max_strides[c] > want_strides[c])
     {
         return Err(format!(
-            "Mistral 5 requires an M3TISPK4 MXFP4 pack with at least {} layers x {} experts and strides {:?} (found {:?}, {}x{}, strides {:?})",
+            "Mistral 5 requires an M3TISPK4 MXFP4 pack with at least {} layers x {} experts and max_strides <= {:?} (found {:?}, {}x{}, strides {:?})",
             cfg.num_moe_layers,
             cfg.num_experts,
             want_strides,
@@ -419,18 +473,41 @@ fn validate_pack_catalog(cfg: &Mistral5Config, catalog: &PackCatalog) -> Result<
         )
         .into());
     }
+    let max_half_n = cfg.expert_hidden_dim / 2;
+    let lat = cfg.expert_latent_dim;
+    let w1_row_bytes = lat / 2 + lat / 32;
+    let mut half_ns = Vec::with_capacity(catalog.entries.len());
     for (idx, entry) in catalog.entries.iter().enumerate() {
-        for c in 0..3 {
-            if entry.components[c].len != want_lens[c] {
-                return Err(format!(
-                    "Mistral 5 pack entry {idx} component {c} len {} != expected {}",
-                    entry.components[c].len, want_lens[c]
-                )
-                .into());
-            }
+        let l0 = entry.components[0].len;
+        let l1 = entry.components[1].len;
+        let l2 = entry.components[2].len;
+        if l0 != l1
+            || entry.components[0].aligned_len != entry.components[1].aligned_len
+            || l0 == 0
+            || l0 % w1_row_bytes != 0
+        {
+            return Err(format!(
+                "Mistral 5 pack entry {idx} invalid w1_lo/w1_hi lengths ({l0}, {l1}) for w1_row_bytes={w1_row_bytes}"
+            )
+            .into());
         }
+        let e_half_n = l0 / w1_row_bytes;
+        if e_half_n < 16 || e_half_n > max_half_n || e_half_n % 16 != 0 {
+            return Err(format!(
+                "Mistral 5 pack entry {idx} derived half_n={e_half_n} out of valid range 16..={max_half_n} (mult of 16)"
+            )
+            .into());
+        }
+        let want_w2 = lat * e_half_n + lat * (e_half_n / 16);
+        if l2 != want_w2 {
+            return Err(format!(
+                "Mistral 5 pack entry {idx} w2 len {l2} != expected {want_w2} for half_n={e_half_n}"
+            )
+            .into());
+        }
+        half_ns.push(e_half_n as i32);
     }
-    Ok(())
+    Ok(half_ns)
 }
 
 impl InferenceEngine for Mistral5Engine {
@@ -1371,5 +1448,341 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn mistral5_pruned_variable_width_and_dense_ffn_matches_unpruned_and_caches() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let dir = temp_dir("pruned");
+        let wgt_dir = dir.join("wgt");
+        let pfx_dir = dir.join("pfx");
+        let (ckpt, _orig_pack) = write_synthetic_mistral5(&dir, false);
+
+        // Rewrite consolidated.safetensors so:
+        // - layers.1.ffn.ffn.w1.weight [512, 256] has rows 128..384 set to 0.0 (50% dead -> kept_h=256)
+        // - layers.2.shared_experts.w1.weight [256, 256] has rows 128..256 set to 2^-20 (50% dead -> kept_h=128)
+        // - mtp_layers.0.shared_experts.w1.weight [256, 256] has rows 64..192 set to 0.0 (50% dead -> kept_h=128)
+        let st_path = ckpt.join("consolidated.safetensors");
+        let st_idx = m3tis_format::safetensors::SafetensorsIndex::open_dir(&ckpt).unwrap();
+        let mut st_mod = std::fs::read(&st_path).unwrap();
+        let tiny_bf16 = weights::f32_to_bf16(2.0f32.powi(-20)).to_le_bytes();
+        let zero_range = |buf: &mut [u8], name: &str, row_start: usize, row_end: usize, d: usize, val: [u8; 2]| {
+            let loc = st_idx.get(name).unwrap();
+            let base = loc.file_offset as usize;
+            for r in row_start..row_end {
+                for c in 0..d {
+                    let off = base + (r * d + c) * 2;
+                    buf[off] = val[0];
+                    buf[off + 1] = val[1];
+                }
+            }
+        };
+        zero_range(&mut st_mod, "layers.1.ffn.ffn.w1.weight", 128, 384, 256, [0, 0]);
+        zero_range(&mut st_mod, "layers.2.shared_experts.w1.weight", 128, 256, 256, tiny_bf16);
+        zero_range(&mut st_mod, "mtp_layers.0.shared_experts.w1.weight", 64, 192, 256, [0, 0]);
+        std::fs::write(&st_path, &st_mod).unwrap();
+
+        // Build paired unpruned (uniform half_n=128) and per-expert pruned (half_n in {128, 80, 48, 16})
+        // M3TISPK4 packs over the exact same live MXFP4 weights. Putting dead rows at `[2*kept_hn..256]`
+        // (all multiples of 32) keeps every live w2 32-element block identical so unpruned vs pruned is
+        // numerically identical up to dead 2^-27 residual!
+        let layers = 2usize;
+        let num_exp = 8usize;
+        let lat = 256usize;
+        let full_h = 256usize;
+        let full_hn = full_h / 2;
+        let mut rng = Lcg(0xDEAD_B33F_CAFE_0001);
+
+        let kept_hns: Vec<usize> = (0..(layers * num_exp))
+            .map(|k| match k % 4 {
+                0 => 128, // full hot
+                1 => 80,  // partial hot
+                2 => 48,  // cold max
+                _ => 16,  // tiny cold
+            })
+            .collect();
+
+        // Generate raw per-expert full w1 (256 x 256) and w2 (256 x 256) with dead rows `[2*khn..256]`
+        // having E8M0 scale = 100 (2^-27).
+        struct ExpRaw {
+            w1_nib: Vec<u8>,
+            w1_sc: Vec<u8>,
+            w2_nib: Vec<u8>,
+            w2_sc: Vec<u8>,
+        }
+        let mut exps = Vec::with_capacity(layers * num_exp);
+        for &khn in &kept_hns {
+            let kh = 2 * khn;
+            let mut w1_nib = vec![0u8; full_h * (lat / 2)];
+            let mut w1_sc = vec![122u8; full_h * (lat / 32)];
+            let mut w2_nib = vec![0u8; lat * (full_h / 2)];
+            let w2_sc = vec![122u8; lat * (full_h / 32)];
+            for b in &mut w1_nib {
+                rng.0 = rng.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (rng.0 >> 56) as u8;
+            }
+            for b in &mut w2_nib {
+                rng.0 = rng.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (rng.0 >> 56) as u8;
+            }
+            // Mark dead rows in w1 with scale=100 (2^-27 -> squared relu ~ 1e-16).
+            for r in kh..full_h {
+                for g in 0..(lat / 32) {
+                    w1_sc[r * (lat / 32) + g] = 100;
+                }
+            }
+            exps.push(ExpRaw {
+                w1_nib,
+                w1_sc,
+                w2_nib,
+                w2_sc,
+            });
+        }
+
+        let write_pack = |path: &Path, pruned: bool| {
+            use std::io::{Seek, SeekFrom};
+            let align4k = |n: u64| (n + 4095) & !4095;
+            let zeros = [0u8; 4096];
+            let mut pf = std::fs::File::create(path).unwrap();
+            pf.write_all(&zeros).unwrap();
+            let mut written = 4096u64;
+            let mut toc = Vec::with_capacity(layers * num_exp * 64);
+            let mut max_strides = [0u64; 3];
+            for (k, exp) in exps.iter().enumerate() {
+                let hn = if pruned { kept_hns[k] } else { full_hn };
+                let kh = 2 * hn;
+                let w1_row_nib = lat / 2;
+                let w1_row_sc = lat / 32;
+                let mut w1_lo = Vec::with_capacity(hn * (w1_row_nib + w1_row_sc));
+                w1_lo.extend_from_slice(&exp.w1_nib[..hn * w1_row_nib]);
+                w1_lo.extend_from_slice(&exp.w1_sc[..hn * w1_row_sc]);
+                let mut w1_hi = Vec::with_capacity(hn * (w1_row_nib + w1_row_sc));
+                w1_hi.extend_from_slice(&exp.w1_nib[hn * w1_row_nib..kh * w1_row_nib]);
+                w1_hi.extend_from_slice(&exp.w1_sc[hn * w1_row_sc..kh * w1_row_sc]);
+                let mut w2 = Vec::with_capacity(lat * (kh / 2 + kh / 32));
+                for r in 0..lat {
+                    let s = r * (full_h / 2);
+                    w2.extend_from_slice(&exp.w2_nib[s..s + kh / 2]);
+                }
+                for r in 0..lat {
+                    let s = r * (full_h / 32);
+                    w2.extend_from_slice(&exp.w2_sc[s..s + kh / 32]);
+                }
+                let comps = [&w1_lo, &w1_hi, &w2];
+                let mut rec = [0u8; 64];
+                for p in 0..3 {
+                    let len = comps[p].len() as u64;
+                    let stride = align4k(len);
+                    max_strides[p] = max_strides[p].max(stride);
+                    pf.write_all(comps[p]).unwrap();
+                    pf.write_all(&zeros[..(stride - len) as usize]).unwrap();
+                    rec[8 * p..8 * p + 8].copy_from_slice(&written.to_le_bytes());
+                    rec[24 + 4 * p..28 + 4 * p].copy_from_slice(&(len as u32).to_le_bytes());
+                    rec[36 + 4 * p..40 + 4 * p].copy_from_slice(&(stride as u32).to_le_bytes());
+                    rec[52 + p] = 8;
+                    written += stride;
+                }
+                rec[48..52].copy_from_slice(&(k as u32).to_le_bytes());
+                toc.extend_from_slice(&rec);
+            }
+            let toc_offset = written;
+            pf.write_all(&toc).unwrap();
+            let mut header = [0u8; 56];
+            header[..8].copy_from_slice(b"M3TISPK4");
+            header[8..12].copy_from_slice(&(layers as u32).to_le_bytes());
+            header[12..16].copy_from_slice(&(num_exp as u32).to_le_bytes());
+            for (i, v) in [toc_offset, toc.len() as u64]
+                .iter()
+                .chain(&max_strides)
+                .enumerate()
+            {
+                header[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());
+            }
+            pf.seek(SeekFrom::Start(0)).unwrap();
+            pf.write_all(&header).unwrap();
+            pf.flush().unwrap();
+        };
+
+        let unpruned_pack = dir.join("unpruned.m3tis");
+        let pruned_pack = dir.join("pruned.m3tis");
+        write_pack(&unpruned_pack, false);
+        write_pack(&pruned_pack, true);
+        assert!(
+            std::fs::metadata(&pruned_pack).unwrap().len()
+                < std::fs::metadata(&unpruned_pack).unwrap().len()
+        );
+
+        let base_opts = LoadOptions {
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            max_ctx: 64,
+            prefill_batch: 16,
+            ram_gib: 0.0,
+            vram_gib: Some(0.5),
+            prewarm_vram: false,
+            prewarm_ram: false,
+            weight_cache_dir: Some(wgt_dir.clone()),
+            weight_cache_max_gib: 1.0,
+            prefix_cache_dir: Some(pfx_dir.clone()),
+            prefix_cache_max_gib: 0.1,
+            ..LoadOptions::default()
+        };
+
+        let prompt = [
+            1i32, 17, 42, 99, 13, 200, 77, 5, 31, 88, 120, 64, 9, 155, 211, 3, 44, 190,
+        ];
+        let req = GenerateRequest {
+            prompt_tokens: &prompt,
+            vision_spans: &[],
+            max_tokens: 10,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 7,
+            max_drafts: 0,
+            conf_threshold: 0.0,
+            fwd_opts: ForwardOpts {
+                spec_prefetch_p: 0,
+                ..Default::default()
+            },
+        };
+
+        // 1. Baseline: unpruned pack + unpruned dense/shared FFNs (prune_dense_exp = 0).
+        let mut eng_base =
+            Mistral5Engine::load_inner(&ctx, &ckpt, &unpruned_pack, &base_opts, 0).unwrap();
+        let dense_w1_base = match &eng_base.weights.blocks[0].ffn {
+            weights::BlockFfnWeights::Dense { ffn, .. } => ffn.w1.n(),
+            _ => panic!("expected dense block 0"),
+        };
+        assert_eq!(dense_w1_base, 512);
+        let out_base = eng_base.generate_stream(&req, &mut |_| true).unwrap();
+        let mut logits_base = vec![0f32; eng_base.cfg.vocab_size];
+        unsafe {
+            eng_base
+                .stream
+                .dtoh_async(
+                    logits_base.as_mut_ptr() as *mut u8,
+                    eng_base.state.last_logits.ptr(),
+                    logits_base.len() * 4,
+                )
+                .unwrap();
+        }
+        eng_base.stream.synchronize().unwrap();
+
+        // 2. Pruned: variable-width split-slab MXFP4 pack + pruned dense/shared FFNs (exp = 112).
+        let mut eng_pruned = Mistral5Engine::load_inner(
+            &ctx,
+            &ckpt,
+            &pruned_pack,
+            &base_opts,
+            weights::DEFAULT_PRUNE_DENSE_EXP,
+        )
+        .unwrap();
+        let (vhot, vcold) = eng_pruned.pool.vram_hot_cold_slots();
+        assert!(vhot > 0 && vcold > 0, "expected split hot/cold VRAM slabs, got ({vhot}, {vcold})");
+        let dense_w1_pruned = match &eng_pruned.weights.blocks[0].ffn {
+            weights::BlockFfnWeights::Dense { ffn, .. } => ffn.w1.n(),
+            _ => panic!("expected dense block 0"),
+        };
+        let shared_w1_pruned = match &eng_pruned.weights.blocks[1].ffn {
+            weights::BlockFfnWeights::Moe { moe, .. } => moe.shared_w1.n(),
+            _ => panic!("expected moe block 1"),
+        };
+        let mtp_shared_w1_pruned = eng_pruned
+            .weights
+            .mtp
+            .as_ref()
+            .unwrap()
+            .layers[0]
+            .moe
+            .as_ref()
+            .unwrap()
+            .shared_w1
+            .n();
+        assert_eq!(dense_w1_pruned, 256, "dense FFN should prune 50% dead rows -> 256");
+        assert_eq!(shared_w1_pruned, 128, "trunk shared FFN should prune 50% dead rows -> 128");
+        assert_eq!(mtp_shared_w1_pruned, 128, "MTP shared FFN should prune 50% dead rows -> 128");
+
+        let out_pruned = eng_pruned.generate_stream(&req, &mut |_| true).unwrap();
+        let mut logits_pruned = vec![0f32; eng_pruned.cfg.vocab_size];
+        unsafe {
+            eng_pruned
+                .stream
+                .dtoh_async(
+                    logits_pruned.as_mut_ptr() as *mut u8,
+                    eng_pruned.state.last_logits.ptr(),
+                    logits_pruned.len() * 4,
+                )
+                .unwrap();
+        }
+        eng_pruned.stream.synchronize().unwrap();
+        let max_logit_diff = logits_base
+            .iter()
+            .zip(&logits_pruned)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            out_pruned.generated_tokens, out_base.generated_tokens,
+            "pruned variable-width + dense/shared tokens must match unpruned baseline"
+        );
+        assert!(
+            max_logit_diff < 1e-3,
+            "pruned vs unpruned logit drift too large: {max_logit_diff}"
+        );
+
+        // 3. Depth=3 MTP on pruned engine must match serial greedy bit-for-bit.
+        let req_mtp = GenerateRequest {
+            max_drafts: 3,
+            ..req
+        };
+        let out_mtp = eng_pruned.generate_stream(&req_mtp, &mut |_| true).unwrap();
+        assert_eq!(out_mtp.generated_tokens, out_pruned.generated_tokens);
+
+        // 4. Reload pruned engine from M3TISWGT weight cache + M3TISPFX disk prefix cache (and Q4 dense!).
+        let mut eng_cached = Mistral5Engine::load_inner(
+            &ctx,
+            &ckpt,
+            &pruned_pack,
+            &base_opts,
+            weights::DEFAULT_PRUNE_DENSE_EXP,
+        )
+        .unwrap();
+        let cached_dense_w1 = match &eng_cached.weights.blocks[0].ffn {
+            weights::BlockFfnWeights::Dense { ffn, .. } => ffn.w1.n(),
+            _ => panic!("expected dense block 0"),
+        };
+        assert_eq!(cached_dense_w1, 256, "weight cache hit must restore pruned dense width");
+        let out_cached = eng_cached.generate_stream(&req_mtp, &mut |_| true).unwrap();
+        assert_eq!(out_cached.prefix_cached_tokens, prompt.len());
+        assert!(out_cached.prefix_from_disk);
+        assert_eq!(out_cached.generated_tokens, out_pruned.generated_tokens);
+
+        // 5. Q4 dense mode with pruned dense/shared FFNs + weight-cache roundtrip!
+        let q4_opts = LoadOptions {
+            pack_dense_q4: true,
+            pack_head_q4: true,
+            ..base_opts.clone()
+        };
+        let mut eng_q4_1 = Mistral5Engine::load_inner(
+            &ctx,
+            &ckpt,
+            &pruned_pack,
+            &q4_opts,
+            weights::DEFAULT_PRUNE_DENSE_EXP,
+        )
+        .unwrap();
+        let out_q4_1 = eng_q4_1.generate_stream(&req_mtp, &mut |_| true).unwrap();
+        let mut eng_q4_2 = Mistral5Engine::load_inner(
+            &ctx,
+            &ckpt,
+            &pruned_pack,
+            &q4_opts,
+            weights::DEFAULT_PRUNE_DENSE_EXP,
+        )
+        .unwrap();
+        let out_q4_2 = eng_q4_2.generate_stream(&req_mtp, &mut |_| true).unwrap();
+        assert_eq!(out_q4_1.generated_tokens, out_q4_2.generated_tokens);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

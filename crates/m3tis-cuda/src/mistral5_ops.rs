@@ -417,40 +417,47 @@ impl Mistral5Ops {
         mut w1_lo: CuDevicePtr,
         mut w1_hi: CuDevicePtr,
         mut slots: CuDevicePtr,
+        mut route_half_ns: CuDevicePtr,
         mut mid: CuDevicePtr,
         t_count: usize,
-        half_n: usize,
+        max_half_n: usize,
         k: usize,
         topk: usize,
         capacity: usize,
-        mut stride: usize,
+        hot_slots: usize,
+        mut hot_stride: usize,
+        mut cold_stride: usize,
         mut clamp_scale: f32,
     ) -> Result<()> {
         let routes = t_count * topk;
         if routes == 0 {
             return Ok(());
         }
-        assert!(half_n % 4 == 0 && k % 32 == 0);
-        let mut hn_i = half_n as i32;
+        assert!(max_half_n % 4 == 0 && k % 32 == 0);
+        let mut hn_i = max_half_n as i32;
         let mut k_i = k as i32;
         let mut tk_i = topk as i32;
         let mut cap_i = capacity as i32;
-        let mut args: [*mut c_void; 11] = [
+        let mut hot_i = hot_slots as i32;
+        let mut args: [*mut c_void; 14] = [
             &mut x as *mut _ as *mut c_void,
             &mut w1_lo as *mut _ as *mut c_void,
             &mut w1_hi as *mut _ as *mut c_void,
             &mut slots as *mut _ as *mut c_void,
+            &mut route_half_ns as *mut _ as *mut c_void,
             &mut mid as *mut _ as *mut c_void,
             &mut hn_i as *mut _ as *mut c_void,
             &mut k_i as *mut _ as *mut c_void,
             &mut tk_i as *mut _ as *mut c_void,
             &mut cap_i as *mut _ as *mut c_void,
-            &mut stride as *mut _ as *mut c_void,
+            &mut hot_i as *mut _ as *mut c_void,
+            &mut hot_stride as *mut _ as *mut c_void,
+            &mut cold_stride as *mut _ as *mut c_void,
             &mut clamp_scale as *mut _ as *mut c_void,
         ];
         unsafe {
             self.mxfp4_w1_act.launch(
-                ((half_n / 4) as u32, routes as u32, 2),
+                ((max_half_n / 4) as u32, routes as u32, 2),
                 (128, 1, 1),
                 0,
                 s,
@@ -466,34 +473,41 @@ impl Mistral5Ops {
         mut mid: CuDevicePtr,
         mut w2: CuDevicePtr,
         mut slots: CuDevicePtr,
+        mut route_half_ns: CuDevicePtr,
         mut weights: CuDevicePtr,
         mut out: CuDevicePtr,
         t_count: usize,
         n: usize,
-        k: usize,
+        max_k: usize,
         topk: usize,
         capacity: usize,
-        mut stride: usize,
+        hot_slots: usize,
+        mut hot_stride: usize,
+        mut cold_stride: usize,
     ) -> Result<()> {
         if t_count == 0 {
             return Ok(());
         }
-        assert!(n % 4 == 0 && k % 32 == 0);
+        assert!(n % 4 == 0 && max_k % 32 == 0);
         let mut n_i = n as i32;
-        let mut k_i = k as i32;
+        let mut k_i = max_k as i32;
         let mut tk_i = topk as i32;
         let mut cap_i = capacity as i32;
-        let mut args: [*mut c_void; 10] = [
+        let mut hot_i = hot_slots as i32;
+        let mut args: [*mut c_void; 13] = [
             &mut mid as *mut _ as *mut c_void,
             &mut w2 as *mut _ as *mut c_void,
             &mut slots as *mut _ as *mut c_void,
+            &mut route_half_ns as *mut _ as *mut c_void,
             &mut weights as *mut _ as *mut c_void,
             &mut out as *mut _ as *mut c_void,
             &mut n_i as *mut _ as *mut c_void,
             &mut k_i as *mut _ as *mut c_void,
             &mut tk_i as *mut _ as *mut c_void,
             &mut cap_i as *mut _ as *mut c_void,
-            &mut stride as *mut _ as *mut c_void,
+            &mut hot_i as *mut _ as *mut c_void,
+            &mut hot_stride as *mut _ as *mut c_void,
+            &mut cold_stride as *mut _ as *mut c_void,
         ];
         unsafe {
             self.mxfp4_w2_reduce.launch(
@@ -514,6 +528,7 @@ impl Mistral5Ops {
         mut w1_lo: CuDevicePtr,
         mut w1_hi: CuDevicePtr,
         mut slots: CuDevicePtr,
+        mut group_half_ns: CuDevicePtr,
         mut offsets: CuDevicePtr,
         mut active: CuDevicePtr,
         mut tokens: CuDevicePtr,
@@ -521,26 +536,30 @@ impl Mistral5Ops {
         t_count: usize,
         routes: usize,
         max_groups: usize,
-        half_n: usize,
+        max_half_n: usize,
         k: usize,
         capacity: usize,
-        mut stride: usize,
+        hot_slots: usize,
+        mut hot_stride: usize,
+        mut cold_stride: usize,
         mut clamp_scale: f32,
     ) -> Result<()> {
         if routes == 0 || max_groups == 0 {
             return Ok(());
         }
-        assert!(half_n % 16 == 0 && k % 32 == 0);
+        assert!(max_half_n % 16 == 0 && k % 32 == 0);
         let mut t_i = t_count as i32;
         let mut r_i = routes as i32;
-        let mut hn_i = half_n as i32;
+        let mut hn_i = max_half_n as i32;
         let mut k_i = k as i32;
         let mut cap_i = capacity as i32;
-        let mut args: [*mut c_void; 15] = [
+        let mut hot_i = hot_slots as i32;
+        let mut args: [*mut c_void; 18] = [
             &mut x as *mut _ as *mut c_void,
             &mut w1_lo as *mut _ as *mut c_void,
             &mut w1_hi as *mut _ as *mut c_void,
             &mut slots as *mut _ as *mut c_void,
+            &mut group_half_ns as *mut _ as *mut c_void,
             &mut offsets as *mut _ as *mut c_void,
             &mut active as *mut _ as *mut c_void,
             &mut tokens as *mut _ as *mut c_void,
@@ -550,12 +569,14 @@ impl Mistral5Ops {
             &mut hn_i as *mut _ as *mut c_void,
             &mut k_i as *mut _ as *mut c_void,
             &mut cap_i as *mut _ as *mut c_void,
-            &mut stride as *mut _ as *mut c_void,
+            &mut hot_i as *mut _ as *mut c_void,
+            &mut hot_stride as *mut _ as *mut c_void,
+            &mut cold_stride as *mut _ as *mut c_void,
             &mut clamp_scale as *mut _ as *mut c_void,
         ];
         unsafe {
             self.mxfp4_pf_w1_act.launch(
-                ((half_n / 16) as u32, max_groups as u32, 2),
+                ((max_half_n / 16) as u32, max_groups as u32, 2),
                 (32, 1, 1),
                 0,
                 s,
@@ -571,6 +592,7 @@ impl Mistral5Ops {
         mut mid: CuDevicePtr,
         mut w2: CuDevicePtr,
         mut slots: CuDevicePtr,
+        mut group_half_ns: CuDevicePtr,
         mut offsets: CuDevicePtr,
         mut active: CuDevicePtr,
         mut weights: CuDevicePtr,
@@ -578,22 +600,26 @@ impl Mistral5Ops {
         routes: usize,
         max_groups: usize,
         n: usize,
-        k: usize,
+        max_k: usize,
         capacity: usize,
-        mut stride: usize,
+        hot_slots: usize,
+        mut hot_stride: usize,
+        mut cold_stride: usize,
     ) -> Result<()> {
         if routes == 0 || max_groups == 0 {
             return Ok(());
         }
-        assert!(n % 16 == 0 && k % 32 == 0);
+        assert!(n % 16 == 0 && max_k % 32 == 0);
         let mut r_i = routes as i32;
         let mut n_i = n as i32;
-        let mut k_i = k as i32;
+        let mut k_i = max_k as i32;
         let mut cap_i = capacity as i32;
-        let mut args: [*mut c_void; 12] = [
+        let mut hot_i = hot_slots as i32;
+        let mut args: [*mut c_void; 15] = [
             &mut mid as *mut _ as *mut c_void,
             &mut w2 as *mut _ as *mut c_void,
             &mut slots as *mut _ as *mut c_void,
+            &mut group_half_ns as *mut _ as *mut c_void,
             &mut offsets as *mut _ as *mut c_void,
             &mut active as *mut _ as *mut c_void,
             &mut weights as *mut _ as *mut c_void,
@@ -602,7 +628,9 @@ impl Mistral5Ops {
             &mut n_i as *mut _ as *mut c_void,
             &mut k_i as *mut _ as *mut c_void,
             &mut cap_i as *mut _ as *mut c_void,
-            &mut stride as *mut _ as *mut c_void,
+            &mut hot_i as *mut _ as *mut c_void,
+            &mut hot_stride as *mut _ as *mut c_void,
+            &mut cold_stride as *mut _ as *mut c_void,
         ];
         unsafe {
             self.mxfp4_pf_w2.launch(
@@ -1701,6 +1729,7 @@ mod tests {
         let d_w1_hi = ctx.alloc_device(w1_hi.len()).unwrap();
         let d_w2 = ctx.alloc_device(w2.len()).unwrap();
         let d_slots = ctx.alloc_device(slots.len() * 4).unwrap();
+        let d_route_hns = ctx.alloc_device(slots.len() * 4).unwrap();
         let d_wts = ctx.alloc_device(weights.len() * 4).unwrap();
         let d_mid = ctx.alloc_device(t_cnt * topk * full_n * 2).unwrap();
         let d_out_dec = ctx.alloc_device(t_cnt * latent * 2).unwrap();
@@ -1710,16 +1739,18 @@ mod tests {
         copy_slice_htod(&d_w1_hi, &w1_hi, &s).unwrap();
         copy_slice_htod(&d_w2, &w2, &s).unwrap();
         copy_slice_htod(&d_slots, &slots, &s).unwrap();
+        copy_slice_htod(&d_route_hns, &vec![half_n as i32; slots.len()], &s).unwrap();
         copy_slice_htod(&d_wts, &weights, &s).unwrap();
 
-        ops.mxfp4_w1_act(&s, d_x.ptr(), d_w1_lo.ptr(), d_w1_hi.ptr(), d_slots.ptr(), d_mid.ptr(), t_cnt, half_n, latent, topk, cap, w1_stride, 16.0).unwrap();
-        ops.mxfp4_w2_reduce(&s, d_mid.ptr(), d_w2.ptr(), d_slots.ptr(), d_wts.ptr(), d_out_dec.ptr(), t_cnt, latent, full_n, topk, cap, w2_stride).unwrap();
+        ops.mxfp4_w1_act(&s, d_x.ptr(), d_w1_lo.ptr(), d_w1_hi.ptr(), d_slots.ptr(), d_route_hns.ptr(), d_mid.ptr(), t_cnt, half_n, latent, topk, cap, cap, w1_stride, 0, 16.0).unwrap();
+        ops.mxfp4_w2_reduce(&s, d_mid.ptr(), d_w2.ptr(), d_slots.ptr(), d_route_hns.ptr(), d_wts.ptr(), d_out_dec.ptr(), t_cnt, latent, full_n, topk, cap, cap, w2_stride, 0).unwrap();
         let got_dec: Vec<u16> = copy_slice_dtoh(&d_out_dec, t_cnt * latent, &s).unwrap();
 
         // Now run grouped WMMA Tensor-Core prefill on the exact same routes!
         // Group 0 = slot 0 -> routes (tok=0, w=2.1), (tok=1, w=1.36)
         // Group 1 = slot 1 -> routes (tok=0, w=1.06), (tok=1, w=1.8)
         let pf_slots = vec![0i32, 1];
+        let pf_hns = vec![half_n as i32, half_n as i32];
         let pf_offsets = vec![0i32, 2, 4];
         let pf_active = vec![2i32];
         let pf_tokens = vec![0i32, 1, 0, 1];
@@ -1727,6 +1758,7 @@ mod tests {
         let pf_inv = vec![0i32, 2, 1, 3]; // tok 0 -> sorted 0,2; tok 1 -> sorted 1,3
 
         let d_pf_slots = ctx.alloc_device(8).unwrap();
+        let d_pf_hns = ctx.alloc_device(8).unwrap();
         let d_pf_off = ctx.alloc_device(12).unwrap();
         let d_pf_act = ctx.alloc_device(4).unwrap();
         let d_pf_tok = ctx.alloc_device(16).unwrap();
@@ -1737,14 +1769,15 @@ mod tests {
         let d_out_pf = ctx.alloc_device(t_cnt * latent * 2).unwrap();
 
         copy_slice_htod(&d_pf_slots, &pf_slots, &s).unwrap();
+        copy_slice_htod(&d_pf_hns, &pf_hns, &s).unwrap();
         copy_slice_htod(&d_pf_off, &pf_offsets, &s).unwrap();
         copy_slice_htod(&d_pf_act, &pf_active, &s).unwrap();
         copy_slice_htod(&d_pf_tok, &pf_tokens, &s).unwrap();
         copy_slice_htod(&d_pf_wts, &pf_weights, &s).unwrap();
         copy_slice_htod(&d_pf_inv, &pf_inv, &s).unwrap();
 
-        ops.mxfp4_pf_w1_act(&s, d_x.ptr(), d_w1_lo.ptr(), d_w1_hi.ptr(), d_pf_slots.ptr(), d_pf_off.ptr(), d_pf_act.ptr(), d_pf_tok.ptr(), d_pf_mid.ptr(), t_cnt, 4, 2, half_n, latent, cap, w1_stride, 16.0).unwrap();
-        ops.mxfp4_pf_w2(&s, d_pf_mid.ptr(), d_w2.ptr(), d_pf_slots.ptr(), d_pf_off.ptr(), d_pf_act.ptr(), d_pf_wts.ptr(), d_pf_sorted.ptr(), 4, 2, latent, full_n, cap, w2_stride).unwrap();
+        ops.mxfp4_pf_w1_act(&s, d_x.ptr(), d_w1_lo.ptr(), d_w1_hi.ptr(), d_pf_slots.ptr(), d_pf_hns.ptr(), d_pf_off.ptr(), d_pf_act.ptr(), d_pf_tok.ptr(), d_pf_mid.ptr(), t_cnt, 4, 2, half_n, latent, cap, cap, w1_stride, 0, 16.0).unwrap();
+        ops.mxfp4_pf_w2(&s, d_pf_mid.ptr(), d_w2.ptr(), d_pf_slots.ptr(), d_pf_hns.ptr(), d_pf_off.ptr(), d_pf_act.ptr(), d_pf_wts.ptr(), d_pf_sorted.ptr(), 4, 2, latent, full_n, cap, cap, w2_stride, 0).unwrap();
         ops.moe_scatter_reduce(&s, d_pf_sorted.ptr(), d_pf_inv.ptr(), d_out_pf.ptr(), t_cnt, latent, topk).unwrap();
         let got_pf: Vec<u16> = copy_slice_dtoh(&d_out_pf, t_cnt * latent, &s).unwrap();
 
@@ -1788,6 +1821,293 @@ mod tests {
                 let tol = 0.05 + 0.02 * wd.abs();
                 assert!((gd - wd).abs() <= tol, "decode MXFP4 mismatch ({t},{r}): {gd} vs {wd}");
                 assert!((gp - wd).abs() <= tol, "prefill WMMA MXFP4 mismatch ({t},{r}): {gp} vs {wd}");
+            }
+        }
+    }
+
+    #[test]
+    fn mistral5_mxfp4_variable_width_and_split_slab_decode_and_prefill_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA ctx");
+        let s = ctx.stream().expect("stream");
+        let ops = Mistral5Ops::load(&ctx).expect("load Mistral5Ops");
+
+        let e2m1: [f64; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        // Split hot/cold slab layout:
+        //   hot_slots = 2: slot 0 (half_n=64, full), slot 1 (half_n=48, partial inside hot slab)
+        //   cold_slots = 2: slot 2 (half_n=32, cold max), slot 3 (half_n=16, compact inside cold slab)
+        let (t_cnt, latent, max_half_n, topk) = (4usize, 256usize, 64usize, 3usize);
+        let max_full_n = 2 * max_half_n;
+        let hot_slots = 2usize;
+        let cold_slots = 2usize;
+        let cap = hot_slots + cold_slots;
+        let slot_half_ns = [64usize, 48, 32, 16];
+
+        let w1_bytes_for = |hn: usize| hn * (latent / 2) + hn * (latent / 32);
+        let w2_bytes_for = |hn: usize| latent * hn + latent * ((2 * hn) / 32);
+        let w1_hot_stride = w1_bytes_for(64).next_multiple_of(4096);
+        let w1_cold_stride = w1_bytes_for(32).next_multiple_of(4096);
+        let w2_hot_stride = w2_bytes_for(64).next_multiple_of(4096);
+        let w2_cold_stride = w2_bytes_for(32).next_multiple_of(4096);
+        assert!(w1_cold_stride < w1_hot_stride && w2_cold_stride < w2_hot_stride);
+
+        let slot_off = |sl: usize, hs: usize, cs: usize| -> usize {
+            if sl < hot_slots {
+                sl * hs
+            } else {
+                hot_slots * hs + (sl - hot_slots) * cs
+            }
+        };
+
+        let build_split_slab = |is_w2: bool, hs: usize, cs: usize, seed0: usize| -> Vec<u8> {
+            // Fill slack/padding with 0xFF (E8M0 NaN scale 255 + -6.0 nibbles) so any out-of-bounds
+            // read past a pruned expert's width immediately poisons the output with NaN!
+            let mut slab = vec![0xFFu8; hot_slots * hs + cold_slots * cs];
+            for (sl, &hn) in slot_half_ns.iter().enumerate() {
+                let base = slot_off(sl, hs, cs);
+                let (rows, cols) = if is_w2 { (latent, 2 * hn) } else { (hn, latent) };
+                let nib_bytes = rows * (cols / 2);
+                for i in 0..nib_bytes {
+                    let lo = ((seed0 + sl * 131 + i * 29) % 16) as u8;
+                    let hi = ((seed0 + sl * 131 + i * 29 + 5) % 16) as u8;
+                    slab[base + i] = lo | (hi << 4);
+                }
+                for g in 0..(rows * (cols / 32)) {
+                    slab[base + nib_bytes + g] = 123 + ((seed0 + sl * 19 + g) % 4) as u8;
+                }
+            }
+            slab
+        };
+
+        let w1_lo = build_split_slab(false, w1_hot_stride, w1_cold_stride, 17);
+        let w1_hi = build_split_slab(false, w1_hot_stride, w1_cold_stride, 89);
+        let w2 = build_split_slab(true, w2_hot_stride, w2_cold_stride, 223);
+
+        let x: Vec<u16> = (0..t_cnt * latent)
+            .map(|i| f32_to_bf16(det_val(i + 41) * 0.4))
+            .collect();
+        // Mix hot, partial-hot, cold, and tiny-cold slots across tokens.
+        let routes_slots = vec![
+            0i32, 2, 3, // tok 0
+            3, 1, 0, // tok 1
+            2, 3, 1, // tok 2
+            1, 0, 2, // tok 3
+        ];
+        let routes = t_cnt * topk;
+        let route_hns: Vec<i32> = routes_slots
+            .iter()
+            .map(|&sl| slot_half_ns[sl as usize] as i32)
+            .collect();
+        let weights: Vec<f32> = (0..routes)
+            .map(|i| 0.5 + 0.17 * ((i % 5) as f32))
+            .collect();
+
+        let d_x = ctx.alloc_device(x.len() * 2).unwrap();
+        let d_w1_lo = ctx.alloc_device(w1_lo.len()).unwrap();
+        let d_w1_hi = ctx.alloc_device(w1_hi.len()).unwrap();
+        let d_w2 = ctx.alloc_device(w2.len()).unwrap();
+        let d_slots = ctx.alloc_device(routes * 4).unwrap();
+        let d_route_hns = ctx.alloc_device(routes * 4).unwrap();
+        let d_wts = ctx.alloc_device(routes * 4).unwrap();
+        let d_mid = ctx.alloc_device(routes * max_full_n * 2).unwrap();
+        let d_out_dec = ctx.alloc_device(t_cnt * latent * 2).unwrap();
+
+        copy_slice_htod(&d_x, &x, &s).unwrap();
+        copy_slice_htod(&d_w1_lo, &w1_lo, &s).unwrap();
+        copy_slice_htod(&d_w1_hi, &w1_hi, &s).unwrap();
+        copy_slice_htod(&d_w2, &w2, &s).unwrap();
+        copy_slice_htod(&d_slots, &routes_slots, &s).unwrap();
+        copy_slice_htod(&d_route_hns, &route_hns, &s).unwrap();
+        copy_slice_htod(&d_wts, &weights, &s).unwrap();
+        // Poison entire `mid` with BF16 NaN (0x7FC0) so any W2 read past `2 * e_half_n` fails!
+        let nan_mid = vec![0x7FC0u16; routes * max_full_n];
+        copy_slice_htod(&d_mid, &nan_mid, &s).unwrap();
+
+        ops.mxfp4_w1_act(
+            &s,
+            d_x.ptr(),
+            d_w1_lo.ptr(),
+            d_w1_hi.ptr(),
+            d_slots.ptr(),
+            d_route_hns.ptr(),
+            d_mid.ptr(),
+            t_cnt,
+            max_half_n,
+            latent,
+            topk,
+            cap,
+            hot_slots,
+            w1_hot_stride,
+            w1_cold_stride,
+            16.0,
+        )
+        .unwrap();
+        ops.mxfp4_w2_reduce(
+            &s,
+            d_mid.ptr(),
+            d_w2.ptr(),
+            d_slots.ptr(),
+            d_route_hns.ptr(),
+            d_wts.ptr(),
+            d_out_dec.ptr(),
+            t_cnt,
+            latent,
+            max_full_n,
+            topk,
+            cap,
+            hot_slots,
+            w2_hot_stride,
+            w2_cold_stride,
+        )
+        .unwrap();
+        let got_dec: Vec<u16> = copy_slice_dtoh(&d_out_dec, t_cnt * latent, &s).unwrap();
+
+        // Build grouped WMMA prefill plan over the exact same routes & split slabs.
+        let mut by_slot = vec![Vec::new(); cap];
+        for (r, &sl) in routes_slots.iter().enumerate() {
+            by_slot[sl as usize].push(r);
+        }
+        let pf_slots: Vec<i32> = (0..cap as i32).collect();
+        let pf_hns: Vec<i32> = slot_half_ns.iter().map(|&h| h as i32).collect();
+        let mut pf_offsets = Vec::with_capacity(cap + 1);
+        let mut pf_tokens = Vec::with_capacity(routes);
+        let mut pf_weights = Vec::with_capacity(routes);
+        let mut pf_inv = vec![-1i32; routes];
+        for sl in 0..cap {
+            pf_offsets.push(pf_tokens.len() as i32);
+            for &r in &by_slot[sl] {
+                pf_inv[r] = pf_tokens.len() as i32;
+                pf_tokens.push((r / topk) as i32);
+                pf_weights.push(weights[r]);
+            }
+        }
+        pf_offsets.push(pf_tokens.len() as i32);
+        let pf_active = vec![cap as i32];
+
+        let d_pf_slots = ctx.alloc_device(cap * 4).unwrap();
+        let d_pf_hns = ctx.alloc_device(cap * 4).unwrap();
+        let d_pf_off = ctx.alloc_device((cap + 1) * 4).unwrap();
+        let d_pf_act = ctx.alloc_device(4).unwrap();
+        let d_pf_tok = ctx.alloc_device(routes * 4).unwrap();
+        let d_pf_wts = ctx.alloc_device(routes * 4).unwrap();
+        let d_pf_inv = ctx.alloc_device(routes * 4).unwrap();
+        let d_pf_mid = ctx.alloc_device(routes * max_full_n * 2).unwrap();
+        let d_pf_sorted = ctx.alloc_device(routes * latent * 2).unwrap();
+        let d_out_pf = ctx.alloc_device(t_cnt * latent * 2).unwrap();
+
+        copy_slice_htod(&d_pf_slots, &pf_slots, &s).unwrap();
+        copy_slice_htod(&d_pf_hns, &pf_hns, &s).unwrap();
+        copy_slice_htod(&d_pf_off, &pf_offsets, &s).unwrap();
+        copy_slice_htod(&d_pf_act, &pf_active, &s).unwrap();
+        copy_slice_htod(&d_pf_tok, &pf_tokens, &s).unwrap();
+        copy_slice_htod(&d_pf_wts, &pf_weights, &s).unwrap();
+        copy_slice_htod(&d_pf_inv, &pf_inv, &s).unwrap();
+        copy_slice_htod(&d_pf_mid, &nan_mid, &s).unwrap();
+
+        ops.mxfp4_pf_w1_act(
+            &s,
+            d_x.ptr(),
+            d_w1_lo.ptr(),
+            d_w1_hi.ptr(),
+            d_pf_slots.ptr(),
+            d_pf_hns.ptr(),
+            d_pf_off.ptr(),
+            d_pf_act.ptr(),
+            d_pf_tok.ptr(),
+            d_pf_mid.ptr(),
+            t_cnt,
+            routes,
+            cap,
+            max_half_n,
+            latent,
+            cap,
+            hot_slots,
+            w1_hot_stride,
+            w1_cold_stride,
+            16.0,
+        )
+        .unwrap();
+        ops.mxfp4_pf_w2(
+            &s,
+            d_pf_mid.ptr(),
+            d_w2.ptr(),
+            d_pf_slots.ptr(),
+            d_pf_hns.ptr(),
+            d_pf_off.ptr(),
+            d_pf_act.ptr(),
+            d_pf_wts.ptr(),
+            d_pf_sorted.ptr(),
+            routes,
+            cap,
+            latent,
+            max_full_n,
+            cap,
+            hot_slots,
+            w2_hot_stride,
+            w2_cold_stride,
+        )
+        .unwrap();
+        ops.moe_scatter_reduce(
+            &s,
+            d_pf_sorted.ptr(),
+            d_pf_inv.ptr(),
+            d_out_pf.ptr(),
+            t_cnt,
+            latent,
+            topk,
+        )
+        .unwrap();
+        let got_pf: Vec<u16> = copy_slice_dtoh(&d_out_pf, t_cnt * latent, &s).unwrap();
+
+        let mx_dot_cpu = |xin: &[f64], slab: &[u8], base: usize, rows: usize, cols: usize, r: usize| -> f64 {
+            let nib_bytes = rows * (cols / 2);
+            let mut sum = 0.0f64;
+            for c in 0..cols {
+                let b = slab[base + (r * cols + c) / 2];
+                let nib = if c & 1 == 0 { b & 15 } else { b >> 4 };
+                let sc = f32::from_bits((slab[base + nib_bytes + r * (cols / 32) + c / 32] as u32) << 23) as f64;
+                sum += xin[c] * e2m1[nib as usize] * sc;
+            }
+            sum
+        };
+
+        for t in 0..t_cnt {
+            let xin: Vec<f64> = (0..latent)
+                .map(|c| bf16_to_f32(x[t * latent + c]) as f64)
+                .collect();
+            let mut want = vec![0.0f64; latent];
+            for j in 0..topk {
+                let r_idx = t * topk + j;
+                let sl = routes_slots[r_idx] as usize;
+                let hn = slot_half_ns[sl];
+                let wt = weights[r_idx] as f64;
+                let w1_base = slot_off(sl, w1_hot_stride, w1_cold_stride);
+                let w2_base = slot_off(sl, w2_hot_stride, w2_cold_stride);
+                let mut mid_cpu = vec![0.0f64; 2 * hn];
+                for r in 0..hn {
+                    let v0 = mx_dot_cpu(&xin, &w1_lo, w1_base, hn, latent, r);
+                    let c0 = bf16_to_f32(f32_to_bf16((16.0 * (v0 / 16.0).tanh()) as f32)) as f64;
+                    mid_cpu[r] = bf16_to_f32(f32_to_bf16((c0.max(0.0).powi(2)) as f32)) as f64;
+
+                    let v1 = mx_dot_cpu(&xin, &w1_hi, w1_base, hn, latent, r);
+                    let c1 = bf16_to_f32(f32_to_bf16((16.0 * (v1 / 16.0).tanh()) as f32)) as f64;
+                    mid_cpu[hn + r] = bf16_to_f32(f32_to_bf16((c1.max(0.0).powi(2)) as f32)) as f64;
+                }
+                for r in 0..latent {
+                    want[r] += wt * mx_dot_cpu(&mid_cpu, &w2, w2_base, latent, 2 * hn, r);
+                }
+            }
+            for r in 0..latent {
+                let wd = want[r] as f32;
+                let gd = bf16_to_f32(got_dec[t * latent + r]);
+                let gp = bf16_to_f32(got_pf[t * latent + r]);
+                assert!(gd.is_finite(), "decode NaN/Inf at ({t},{r})");
+                assert!(gp.is_finite(), "prefill NaN/Inf at ({t},{r})");
+                let tol = 0.05 + 0.02 * wd.abs();
+                assert!((gd - wd).abs() <= tol, "variable-width decode mismatch ({t},{r}): {gd} vs {wd}");
+                assert!((gp - wd).abs() <= tol, "variable-width prefill mismatch ({t},{r}): {gp} vs {wd}");
             }
         }
     }

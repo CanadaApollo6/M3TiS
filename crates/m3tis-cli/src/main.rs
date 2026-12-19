@@ -127,8 +127,8 @@ fn print_usage() {
     eprintln!("  m3tis acp [stop|status] [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>] [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
     eprintln!("  m3tis tool [list|search|schema|call] ...  (MCP control-plane CLI used inside `m3tis acp` sessions)");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
-    eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force]");
-    eprintln!("      (build an expert pack for a supported EXL3 checkpoint or ERNIE-5.5 MXFP4)");
+    eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force] [--prune-dead] [--prune-dead-exp <1..=254>]");
+    eprintln!("      (build an expert pack for EXL3, ERNIE-5.5 MXFP4, or Mistral 5 MXFP4 with optional per-expert dead-neuron pruning)");
     eprintln!("  m3tis info <pack.m3tis>");
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
@@ -2253,28 +2253,51 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-/// Milestone 3C `.m3tis` v2 Mixed-Bitwidth (`3b` hot / `2b` cold) Zipf Packer.
+/// Build an expert pack (`experts.m3tis`) from safetensors shards (`m3tis pack`).
 fn cmd_pack(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let usage = "usage: m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force]";
-    let flags = ["--v2", "--force"];
-    let mut paths = args.iter().filter(|a| !flags.contains(&a.as_str()));
-    if let Some(bad) = args
-        .iter()
-        .find(|a| a.starts_with('-') && !flags.contains(&a.as_str()))
-    {
-        return Err(format!("unexpected pack argument: {bad}\n{usage}").into());
+    let usage = "usage: m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force] [--prune-dead] [--prune-dead-exp <1..=254>]";
+    let mut force_indexed = false;
+    let mut force = false;
+    let mut prune_dead = false;
+    let mut prune_dead_exp: Option<u8> = None;
+    let mut paths: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--v2" => force_indexed = true,
+            "--force" => force = true,
+            "--prune-dead" => prune_dead = true,
+            "--prune-dead-exp" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("missing value for --prune-dead-exp\n{usage}"))?;
+                let v: u8 = raw.parse().map_err(|_| {
+                    format!("invalid --prune-dead-exp '{raw}': expected integer 1..=254\n{usage}")
+                })?;
+                if !(1..=254).contains(&v) {
+                    return Err(format!(
+                        "invalid --prune-dead-exp {v}: expected integer 1..=254 (default {})\n{usage}",
+                        exl3_pack::DEFAULT_PRUNE_DEAD_EXP
+                    )
+                    .into());
+                }
+                prune_dead_exp = Some(v);
+                i += 1;
+            }
+            a if a.starts_with('-') => {
+                return Err(format!("unexpected pack argument: {a}\n{usage}").into());
+            }
+            p => paths.push(p),
+        }
+        i += 1;
     }
-    let dir = PathBuf::from(paths.next().ok_or(usage)?);
-    let out = exl3_pack::pack_path(&dir, paths.next().map(String::as_str));
-    if let Some(extra) = paths.next() {
-        return Err(format!("unexpected pack argument: {extra}\n{usage}").into());
+    let dir = PathBuf::from(*paths.first().ok_or(usage)?);
+    if paths.len() > 2 {
+        return Err(format!("unexpected pack argument: {}\n{usage}", paths[2]).into());
     }
-    exl3_pack::build(
-        &dir,
-        &out,
-        has_flag(args, "--v2"),
-        has_flag(args, "--force"),
-    )?;
+    let out = exl3_pack::pack_path(&dir, paths.get(1).copied());
+    let eff_prune = prune_dead_exp.or_else(|| prune_dead.then_some(exl3_pack::DEFAULT_PRUNE_DEAD_EXP));
+    exl3_pack::build_with_options(&dir, &out, force_indexed, force, eff_prune)?;
     Ok(())
 }
 
