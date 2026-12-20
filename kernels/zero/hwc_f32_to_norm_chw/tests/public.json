@@ -1,0 +1,62 @@
+{
+  "cases": [
+    {
+      "name": "zero_pixels",
+      "n_pixels": 0,
+      "note": "Reference vector; bit-exact differential tests execute in crates/m3tis-format/src/zero_kernels.rs"
+    },
+    {
+      "name": "five_pixels_exact_div",
+      "n_pixels": 5,
+      "rescale": 0.5,
+      "mean": [
+        1.0,
+        2.0,
+        3.0
+      ],
+      "std": [
+        2.0,
+        4.0,
+        0.5
+      ],
+      "src_f32": [
+        2.0,
+        4.0,
+        6.0,
+        6.0,
+        12.0,
+        8.0,
+        10.0,
+        20.0,
+        10.0,
+        14.0,
+        28.0,
+        12.0,
+        18.0,
+        36.0,
+        14.0
+      ],
+      "expected_dst_r": [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0
+      ],
+      "expected_dst_g": [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0
+      ],
+      "expected_dst_b": [
+        0.0,
+        2.0,
+        4.0,
+        6.0,
+        8.0
+      ]
+    }
+  ]
+}

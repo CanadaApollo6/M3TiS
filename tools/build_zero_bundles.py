@@ -434,6 +434,243 @@ m3tis_zero_rgba_to_rgb:
     ret
 """
 
+    # -------------------------------------------------------------------------
+    # 5. hwc_f32_to_norm_chw (baseline SSE2, 4 pixels/iter AoS3 -> SoA3 + norm)
+    #    rdi = src_hwc (src_bytes = n_pixels * 12 bytes, align 4)
+    #    rsi = src_bytes (0..=3072)
+    #    rdx = dst_r (n_pixels * 4 bytes, align 4)
+    #    rcx = dst_g (n_pixels * 4 bytes, align 4)
+    #    r8  = dst_b (n_pixels * 4 bytes, align 4)
+    #    r9  = n_pixels (0..=256)
+    #    xmm0..xmm6 = rescale, m0, m1, m2, s0, s1, s2 (divides by std[c])
+    # -------------------------------------------------------------------------
+    hwc_f32_to_norm_chw_asm = r"""
+.intel_syntax noprefix
+.text
+.globl m3tis_zero_hwc_f32_to_norm_chw
+m3tis_zero_hwc_f32_to_norm_chw:
+    push rbx
+    xor eax, eax
+    xor r10d, r10d
+    test r9, r9
+    jz .Ldone
+    movdqa xmm8, xmm0
+    shufps xmm8, xmm8, 0x00
+    movdqa xmm9, xmm1
+    shufps xmm9, xmm9, 0x00
+    movdqa xmm10, xmm2
+    shufps xmm10, xmm10, 0x00
+    movdqa xmm11, xmm3
+    shufps xmm11, xmm11, 0x00
+    movdqa xmm12, xmm4
+    shufps xmm12, xmm12, 0x00
+    movdqa xmm13, xmm5
+    shufps xmm13, xmm13, 0x00
+    movdqa xmm14, xmm6
+    shufps xmm14, xmm14, 0x00
+    cmp r9, 4
+    jb .Ltail_check
+    cmp rsi, 48
+    jb .Ltail_check
+    lea r11, [r9 - 4]
+    lea rbx, [rsi - 48]
+# ALIGN16
+.Lsimd:
+    cmp rax, r11
+    ja .Ltail_check
+    cmp r10, rbx
+    ja .Ltail_check
+    movups xmm0, [rdi + r10]
+    movups xmm1, [rdi + r10 + 16]
+    movups xmm2, [rdi + r10 + 32]
+    movdqa xmm3, xmm1
+    shufps xmm3, xmm2, 0x5a
+    movdqa xmm4, xmm0
+    shufps xmm4, xmm3, 0x8c
+    movdqa xmm5, xmm0
+    shufps xmm5, xmm1, 0x05
+    movdqa xmm6, xmm1
+    shufps xmm6, xmm2, 0xaf
+    shufps xmm5, xmm6, 0x88
+    movdqa xmm6, xmm0
+    shufps xmm6, xmm1, 0x5a
+    shufps xmm6, xmm2, 0xc8
+    mulps xmm4, xmm8
+    mulps xmm5, xmm8
+    mulps xmm6, xmm8
+    subps xmm4, xmm9
+    subps xmm5, xmm10
+    subps xmm6, xmm11
+    divps xmm4, xmm12
+    divps xmm5, xmm13
+    divps xmm6, xmm14
+    movups [rdx + rax*4], xmm4
+    movups [rcx + rax*4], xmm5
+    movups [r8 + rax*4], xmm6
+    add rax, 4
+    add r10, 48
+    jmp .Lsimd
+.Ltail_check:
+    cmp rax, r9
+    jae .Ldone
+    cmp rsi, 12
+    jb .Ldone
+    lea rbx, [rsi - 12]
+# ALIGN16
+.Ltail:
+    cmp r10, rbx
+    ja .Ldone
+    movss xmm0, dword ptr [rdi + r10]
+    movss xmm1, dword ptr [rdi + r10 + 4]
+    movss xmm2, dword ptr [rdi + r10 + 8]
+    mulps xmm0, xmm8
+    mulps xmm1, xmm8
+    mulps xmm2, xmm8
+    subps xmm0, xmm9
+    subps xmm1, xmm10
+    subps xmm2, xmm11
+    divps xmm0, xmm12
+    divps xmm1, xmm13
+    divps xmm2, xmm14
+    movss dword ptr [rdx + rax*4], xmm0
+    movss dword ptr [rcx + rax*4], xmm1
+    movss dword ptr [r8 + rax*4], xmm2
+    inc rax
+    add r10, 12
+    cmp rax, r9
+    jb .Ltail
+.Ldone:
+    pop rbx
+    ret
+"""
+
+    # -------------------------------------------------------------------------
+    # 6. rgb_u8_to_norm_chw_f32 (SSSE3 pshufb + SSE2 cvtdq2ps + mulps/subps)
+    #    rdi = src_rgb (src_bytes = n_pixels * 3 bytes, align 1)
+    #    rsi = src_bytes (0..=3072)
+    #    rdx = dst_r (n_pixels * 4 bytes, align 4)
+    #    rcx = dst_g (n_pixels * 4 bytes, align 4)
+    #    r8  = dst_b (n_pixels * 4 bytes, align 4)
+    #    r9  = n_pixels (0..=1024)
+    #    xmm0..xmm6 = rescale, m0, m1, m2, is0, is1, is2
+    # -------------------------------------------------------------------------
+    rgb_u8_to_norm_chw_f32_asm = r"""
+.intel_syntax noprefix
+.text
+.globl m3tis_zero_rgb_u8_to_norm_chw_f32
+m3tis_zero_rgb_u8_to_norm_chw_f32:
+    push rbx
+    xor eax, eax
+    xor r10d, r10d
+    test r9, r9
+    jz .Ldone
+    movdqa xmm8, xmm0
+    shufps xmm8, xmm8, 0x00
+    movdqa xmm9, xmm1
+    shufps xmm9, xmm9, 0x00
+    movdqa xmm10, xmm2
+    shufps xmm10, xmm10, 0x00
+    movdqa xmm11, xmm3
+    shufps xmm11, xmm11, 0x00
+    movdqa xmm12, xmm4
+    shufps xmm12, xmm12, 0x00
+    movdqa xmm13, xmm5
+    shufps xmm13, xmm13, 0x00
+    movdqa xmm14, xmm6
+    shufps xmm14, xmm14, 0x00
+    cmp r9, 4
+    jb .Ltail_check
+    cmp rsi, 12
+    jb .Ltail_check
+    movabs r11, 0x8080800380808000
+    movq xmm5, r11
+    movabs r11, 0x8080800980808006
+    movq xmm3, r11
+    movlhps xmm5, xmm3
+    movabs r11, 0x8080800480808001
+    movq xmm6, r11
+    movabs r11, 0x8080800a80808007
+    movq xmm3, r11
+    movlhps xmm6, xmm3
+    movabs r11, 0x8080800580808002
+    movq xmm7, r11
+    movabs r11, 0x8080800b80808008
+    movq xmm3, r11
+    movlhps xmm7, xmm3
+    lea r11, [r9 - 4]
+    lea rbx, [rsi - 12]
+# ALIGN16
+.Lsimd:
+    cmp rax, r11
+    ja .Ltail_check
+    cmp r10, rbx
+    ja .Ltail_check
+    movq xmm0, qword ptr [rdi + r10]
+    movd xmm3, dword ptr [rdi + r10 + 8]
+    movlhps xmm0, xmm3
+    movdqa xmm1, xmm0
+    movdqa xmm2, xmm0
+    pshufb xmm0, xmm5
+    pshufb xmm1, xmm6
+    pshufb xmm2, xmm7
+    cvtdq2ps xmm0, xmm0
+    cvtdq2ps xmm1, xmm1
+    cvtdq2ps xmm2, xmm2
+    mulps xmm0, xmm8
+    mulps xmm1, xmm8
+    mulps xmm2, xmm8
+    subps xmm0, xmm9
+    subps xmm1, xmm10
+    subps xmm2, xmm11
+    mulps xmm0, xmm12
+    mulps xmm1, xmm13
+    mulps xmm2, xmm14
+    movups [rdx + rax*4], xmm0
+    movups [rcx + rax*4], xmm1
+    movups [r8 + rax*4], xmm2
+    add rax, 4
+    add r10, 12
+    jmp .Lsimd
+.Ltail_check:
+    cmp rax, r9
+    jae .Ldone
+    cmp rsi, 3
+    jb .Ldone
+    lea rbx, [rsi - 3]
+# ALIGN16
+.Ltail:
+    cmp r10, rbx
+    ja .Ldone
+    movzx r11d, byte ptr [rdi + r10]
+    movd xmm0, r11d
+    movzx r11d, byte ptr [rdi + r10 + 1]
+    movd xmm1, r11d
+    movzx r11d, byte ptr [rdi + r10 + 2]
+    movd xmm2, r11d
+    cvtdq2ps xmm0, xmm0
+    cvtdq2ps xmm1, xmm1
+    cvtdq2ps xmm2, xmm2
+    mulps xmm0, xmm8
+    mulps xmm1, xmm8
+    mulps xmm2, xmm8
+    subps xmm0, xmm9
+    subps xmm1, xmm10
+    subps xmm2, xmm11
+    mulps xmm0, xmm12
+    mulps xmm1, xmm13
+    mulps xmm2, xmm14
+    movss dword ptr [rdx + rax*4], xmm0
+    movss dword ptr [rcx + rax*4], xmm1
+    movss dword ptr [r8 + rax*4], xmm2
+    inc rax
+    add r10, 3
+    cmp rax, r9
+    jb .Ltail
+.Ldone:
+    pop rbx
+    ret
+"""
+
     return [
         {
             "dir": "json_scan_str",
@@ -665,6 +902,210 @@ m3tis_zero_rgba_to_rgb:
             "cases": [
                 {"name": "zero_pixels", "n_pixels": 0},
                 {"name": "five_pixels", "n_pixels": 5, "src_hex": "010203ff040506fe070809fd0a0b0cfc0d0e0ffb", "expected_dst_hex": "0102030405060708090a0b0c0d0e0f"},
+            ],
+        },
+        {
+            "dir": "hwc_f32_to_norm_chw",
+            "id": "m3tis/hwc_f32_to_norm_chw",
+            "symbol": "m3tis_zero_hwc_f32_to_norm_chw",
+            "isa_profile": "zerolang-simd-v1",
+            "schema": "zerolang-contract-v2",
+            "simd": True,
+            "asm": hwc_f32_to_norm_chw_asm,
+            "intent": (
+                "# m3tis/hwc_f32_to_norm_chw\n\n"
+                "Deinterleave `n_pixels` (`<= 256`) HWC `f32` RGB pixels into 3 planar CHW `f32`\n"
+                "buffers (`dst_r`, `dst_g`, `dst_b`) while applying exact channelwise normalization\n"
+                "`(x * rescale - mean[c]) / std[c]` via baseline SSE2 3x4 `shufps` transpose.\n"
+            ),
+            "convention": (
+                "# x86-64 SysV ABI\n\n"
+                "- `rdi`: `src_hwc: *const f32` (read, `src_bytes` bytes, align 4)\n"
+                "- `rsi`: `src_bytes: u64` (`0..=3072`, `>= n_pixels * 12`)\n"
+                "- `rdx`: `dst_r: *mut f32` (write, `n_pixels * 4` bytes, align 4)\n"
+                "- `rcx`: `dst_g: *mut f32` (write, `n_pixels * 4` bytes, align 4)\n"
+                "- `r8`:  `dst_b: *mut f32` (write, `n_pixels * 4` bytes, align 4)\n"
+                "- `r9`:  `n_pixels: u64` (`0..=256`)\n"
+                "- `xmm0..xmm6`: `rescale, m0, m1, m2, s0, s1, s2` (`f32`, finite; `s* != 0.0`)\n"
+                "- Saves/restores `rbx` (8 bytes stack); baseline SSE2 only.\n"
+            ),
+            "params": [
+                {
+                    "reg": "rdi", "name": "src_hwc", "kind": "ptr", "access": "read",
+                    "regions": ["buf", "rodata", "scratch", "arena", "framebuf", "stack"],
+                    "span_bytes": {"op": "param", "reg": "rsi"},
+                    "align": 4, "nullable": False,
+                },
+                {
+                    "reg": "rsi", "name": "src_bytes", "kind": "int", "width": 64, "signed": False,
+                    "min": 0, "max": 3072,
+                },
+                {
+                    "reg": "rdx", "name": "dst_r", "kind": "ptr", "access": "write",
+                    "regions": ["scratch", "arena", "framebuf", "stack"],
+                    "span_bytes": {"op": "mul", "a": {"op": "param", "reg": "r9"}, "b": {"op": "const", "value": 4}},
+                    "align": 4, "nullable": False,
+                },
+                {
+                    "reg": "rcx", "name": "dst_g", "kind": "ptr", "access": "write",
+                    "regions": ["scratch", "arena", "framebuf", "stack"],
+                    "span_bytes": {"op": "mul", "a": {"op": "param", "reg": "r9"}, "b": {"op": "const", "value": 4}},
+                    "align": 4, "nullable": False,
+                },
+                {
+                    "reg": "r8", "name": "dst_b", "kind": "ptr", "access": "write",
+                    "regions": ["scratch", "arena", "framebuf", "stack"],
+                    "span_bytes": {"op": "mul", "a": {"op": "param", "reg": "r9"}, "b": {"op": "const", "value": 4}},
+                    "align": 4, "nullable": False,
+                },
+                {
+                    "reg": "r9", "name": "n_pixels", "kind": "int", "width": 64, "signed": False,
+                    "min": 0, "max": 256,
+                },
+                {"reg": "xmm0", "name": "rescale", "kind": "f32", "finite_only": True},
+                {"reg": "xmm1", "name": "m0", "kind": "f32", "finite_only": True},
+                {"reg": "xmm2", "name": "m1", "kind": "f32", "finite_only": True},
+                {"reg": "xmm3", "name": "m2", "kind": "f32", "finite_only": True},
+                {"reg": "xmm4", "name": "s0", "kind": "f32", "finite_only": True},
+                {"reg": "xmm5", "name": "s1", "kind": "f32", "finite_only": True},
+                {"reg": "xmm6", "name": "s2", "kind": "f32", "finite_only": True},
+            ],
+            "returns": [],
+            "clobbers": [
+                "rax", "r10", "r11", "flags",
+                "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6",
+                "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
+            ],
+            "stack_bytes": 8,
+            "memory": {
+                "side_effect_class": "mem_write",
+                "disjoint_pairs": [
+                    ["rdx", "rdi"], ["rdx", "rcx"], ["rdx", "r8"],
+                    ["rcx", "rdi"], ["rcx", "r8"],
+                    ["r8", "rdi"],
+                ],
+                "writes_only_declared_params": True,
+            },
+            "termination": {"kind": "bounded_loop", "max_iterations": {"op": "param", "reg": "r9"}},
+            "cases": [
+                {
+                    "name": "zero_pixels",
+                    "n_pixels": 0,
+                    "note": "Reference vector; bit-exact differential tests execute in crates/m3tis-format/src/zero_kernels.rs",
+                },
+                {
+                    "name": "five_pixels_exact_div",
+                    "n_pixels": 5,
+                    "rescale": 0.5,
+                    "mean": [1.0, 2.0, 3.0],
+                    "std": [2.0, 4.0, 0.5],
+                    "src_f32": [2.0, 4.0, 6.0, 6.0, 12.0, 8.0, 10.0, 20.0, 10.0, 14.0, 28.0, 12.0, 18.0, 36.0, 14.0],
+                    "expected_dst_r": [0.0, 1.0, 2.0, 3.0, 4.0],
+                    "expected_dst_g": [0.0, 1.0, 2.0, 3.0, 4.0],
+                    "expected_dst_b": [0.0, 2.0, 4.0, 6.0, 8.0],
+                },
+            ],
+        },
+        {
+            "dir": "rgb_u8_to_norm_chw_f32",
+            "id": "m3tis/rgb_u8_to_norm_chw_f32",
+            "symbol": "m3tis_zero_rgb_u8_to_norm_chw_f32",
+            "isa_profile": "zerolang-simd-v1",
+            "schema": "zerolang-contract-v2",
+            "simd": True,
+            "asm": rgb_u8_to_norm_chw_f32_asm,
+            "intent": (
+                "# m3tis/rgb_u8_to_norm_chw_f32\n\n"
+                "Deinterleave `n_pixels` (`<= 1024`) packed RGB8 pixels into 3 planar CHW `f32`\n"
+                "buffers (`dst_r`, `dst_g`, `dst_b`) while applying exact channelwise normalization\n"
+                "`(x * rescale - mean[c]) * inv_std[c]` via SSSE3 `pshufb` + SSE2 `cvtdq2ps`.\n"
+            ),
+            "convention": (
+                "# x86-64 SysV ABI\n\n"
+                "- `rdi`: `src_rgb: *const u8` (read, `src_bytes` bytes, align 1)\n"
+                "- `rsi`: `src_bytes: u64` (`0..=3072`, `>= n_pixels * 3`)\n"
+                "- `rdx`: `dst_r: *mut f32` (write, `n_pixels * 4` bytes, align 4)\n"
+                "- `rcx`: `dst_g: *mut f32` (write, `n_pixels * 4` bytes, align 4)\n"
+                "- `r8`:  `dst_b: *mut f32` (write, `n_pixels * 4` bytes, align 4)\n"
+                "- `r9`:  `n_pixels: u64` (`0..=1024`)\n"
+                "- `xmm0..xmm6`: `rescale, m0, m1, m2, is0, is1, is2` (`f32`)\n"
+                "- Saves/restores `rbx` (8 bytes stack); requires SSSE3 (`pshufb`).\n"
+            ),
+            "params": [
+                {
+                    "reg": "rdi", "name": "src_rgb", "kind": "ptr", "access": "read",
+                    "regions": ["buf", "rodata", "scratch", "arena", "framebuf", "stack"],
+                    "span_bytes": {"op": "param", "reg": "rsi"},
+                    "align": 1, "nullable": False,
+                },
+                {
+                    "reg": "rsi", "name": "src_bytes", "kind": "int", "width": 64, "signed": False,
+                    "min": 0, "max": 3072,
+                },
+                {
+                    "reg": "rdx", "name": "dst_r", "kind": "ptr", "access": "write",
+                    "regions": ["scratch", "arena", "framebuf", "stack"],
+                    "span_bytes": {"op": "mul", "a": {"op": "param", "reg": "r9"}, "b": {"op": "const", "value": 4}},
+                    "align": 4, "nullable": False,
+                },
+                {
+                    "reg": "rcx", "name": "dst_g", "kind": "ptr", "access": "write",
+                    "regions": ["scratch", "arena", "framebuf", "stack"],
+                    "span_bytes": {"op": "mul", "a": {"op": "param", "reg": "r9"}, "b": {"op": "const", "value": 4}},
+                    "align": 4, "nullable": False,
+                },
+                {
+                    "reg": "r8", "name": "dst_b", "kind": "ptr", "access": "write",
+                    "regions": ["scratch", "arena", "framebuf", "stack"],
+                    "span_bytes": {"op": "mul", "a": {"op": "param", "reg": "r9"}, "b": {"op": "const", "value": 4}},
+                    "align": 4, "nullable": False,
+                },
+                {
+                    "reg": "r9", "name": "n_pixels", "kind": "int", "width": 64, "signed": False,
+                    "min": 0, "max": 1024,
+                },
+                {"reg": "xmm0", "name": "rescale", "kind": "f32", "finite_only": True},
+                {"reg": "xmm1", "name": "m0", "kind": "f32", "finite_only": True},
+                {"reg": "xmm2", "name": "m1", "kind": "f32", "finite_only": True},
+                {"reg": "xmm3", "name": "m2", "kind": "f32", "finite_only": True},
+                {"reg": "xmm4", "name": "is0", "kind": "f32", "finite_only": True},
+                {"reg": "xmm5", "name": "is1", "kind": "f32", "finite_only": True},
+                {"reg": "xmm6", "name": "is2", "kind": "f32", "finite_only": True},
+            ],
+            "returns": [],
+            "clobbers": [
+                "rax", "r10", "r11", "flags",
+                "xmm0", "xmm1", "xmm2", "xmm3", "xmm5", "xmm6", "xmm7",
+                "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
+            ],
+            "stack_bytes": 8,
+            "memory": {
+                "side_effect_class": "mem_write",
+                "disjoint_pairs": [
+                    ["rdx", "rdi"], ["rdx", "rcx"], ["rdx", "r8"],
+                    ["rcx", "rdi"], ["rcx", "r8"],
+                    ["r8", "rdi"],
+                ],
+                "writes_only_declared_params": True,
+            },
+            "termination": {"kind": "bounded_loop", "max_iterations": {"op": "param", "reg": "r9"}},
+            "cases": [
+                {
+                    "name": "zero_pixels",
+                    "n_pixels": 0,
+                    "note": "Reference vector; bit-exact differential tests execute in crates/m3tis-format/src/zero_kernels.rs",
+                },
+                {
+                    "name": "five_pixels_exact_mul",
+                    "n_pixels": 5,
+                    "rescale": 0.5,
+                    "mean": [1.0, 2.0, 3.0],
+                    "inv_std": [2.0, 0.5, 4.0],
+                    "src_hex": "02040604080a060c0e0810120a1416",
+                    "expected_dst_r": [0.0, 2.0, 4.0, 6.0, 8.0],
+                    "expected_dst_g": [0.0, 1.0, 2.0, 3.0, 4.0],
+                    "expected_dst_b": [0.0, 8.0, 16.0, 24.0, 32.0],
+                },
             ],
         },
     ]

@@ -549,29 +549,64 @@ fn resize_rgb_pil(
         return tmp;
     }
 
-    // Vertical pass: [sh, dw, 3] -> [dh, dw, 3] (RGB8)
+    // Vertical pass: [sh, dw, 3] -> [dh, dw, 3] (RGB8), row-major for cache locality.
+    // Use 32-bit signed accumulators whenever the exact quantized weights provably stay within i32.
     let hy = build_pil_axis(sh, dh, support_radius, weight_fn);
     let init_y = if hy.precision_bits > 0 { 1i64 << (hy.precision_bits - 1) } else { 0 };
-    let mut out = vec![0u8; dh * dw * 3];
-    for y in 0..dh {
-        let (ymin, cnt) = hy.bounds[y];
-        let wts = &hy.weights[y * hy.ksize..y * hy.ksize + cnt];
-        let orow = &mut out[y * dw * 3..(y + 1) * dw * 3];
-        for x in 0..dw {
-            let mut r = init_y;
-            let mut g = init_y;
-            let mut b = init_y;
-            let ox = x * 3;
+    let max_row_abs: i64 = (0..dh)
+        .map(|y| {
+            let (_, cnt) = hy.bounds[y];
+            hy.weights[y * hy.ksize..y * hy.ksize + cnt]
+                .iter()
+                .map(|w| w.abs())
+                .sum::<i64>()
+        })
+        .max()
+        .unwrap_or(0);
+    let fits_i32 = max_row_abs
+        .checked_mul(255)
+        .and_then(|v| v.checked_add(init_y))
+        .is_some_and(|v| v <= i32::MAX as i64);
+
+    let row_len = dw * 3;
+    let mut out = vec![0u8; dh * row_len];
+    if fits_i32 {
+        let init_i32 = init_y as i32;
+        let shift = hy.precision_bits;
+        let mut acc = vec![0i32; row_len];
+        for y in 0..dh {
+            let (ymin, cnt) = hy.bounds[y];
+            let wts = &hy.weights[y * hy.ksize..y * hy.ksize + cnt];
+            acc.fill(init_i32);
+            for k in 0..cnt {
+                let w = wts[k] as i32;
+                let srow = &tmp[(ymin + k) * row_len..(ymin + k + 1) * row_len];
+                for (a, &s) in acc.iter_mut().zip(srow.iter()) {
+                    *a += (s as i32) * w;
+                }
+            }
+            let orow = &mut out[y * row_len..(y + 1) * row_len];
+            for (o, &a) in orow.iter_mut().zip(acc.iter()) {
+                *o = (a >> shift).clamp(0, 255) as u8;
+            }
+        }
+    } else {
+        let mut acc = vec![0i64; row_len];
+        for y in 0..dh {
+            let (ymin, cnt) = hy.bounds[y];
+            let wts = &hy.weights[y * hy.ksize..y * hy.ksize + cnt];
+            acc.fill(init_y);
             for k in 0..cnt {
                 let w = wts[k];
-                let idx = ((ymin + k) * dw + x) * 3;
-                r += (tmp[idx] as i64) * w;
-                g += (tmp[idx + 1] as i64) * w;
-                b += (tmp[idx + 2] as i64) * w;
+                let srow = &tmp[(ymin + k) * row_len..(ymin + k + 1) * row_len];
+                for (a, &s) in acc.iter_mut().zip(srow.iter()) {
+                    *a += (s as i64) * w;
+                }
             }
-            orow[ox] = (r >> hy.precision_bits).clamp(0, 255) as u8;
-            orow[ox + 1] = (g >> hy.precision_bits).clamp(0, 255) as u8;
-            orow[ox + 2] = (b >> hy.precision_bits).clamp(0, 255) as u8;
+            let orow = &mut out[y * row_len..(y + 1) * row_len];
+            for (o, &a) in orow.iter_mut().zip(acc.iter()) {
+                *o = (a >> hy.precision_bits).clamp(0, 255) as u8;
+            }
         }
     }
     out
@@ -761,24 +796,27 @@ pub fn preprocess_muse_glimmer_image(
 
     let inv_std = [1.0f32 / std[0], 1.0f32 / std[1], 1.0f32 / std[2]];
     let mut patches = vec![0.0f32; n_patches * patch_dim];
+    let plane_len = ps * ps;
     for gh in 0..grid_h {
         let y0 = gh * ps;
         for gw in 0..grid_w {
             let x0 = gw * ps;
             let row_base = (gh * grid_w + gw) * patch_dim;
-            // Fill temporal slice 0 in `[channel, py, px]` order, then replicate across `1..tp`.
-            for c in 0..3usize {
-                let m = mean[c];
-                let is = inv_std[c];
-                let c_off = row_base + c * ps * ps;
-                for py in 0..ps {
-                    let src_row = (y0 + py) * dst_w + x0;
-                    let dst_row = c_off + py * ps;
-                    for px in 0..ps {
-                        let v = resized[(src_row + px) * 3 + c] as f32;
-                        patches[dst_row + px] = (v * rescale_factor - m) * is;
-                    }
-                }
+            // Fill temporal slice 0 in `[channel, py, px]` order via ZeroLang SIMD, then replicate across `1..tp`.
+            let (ch0, rest) = patches[row_base..row_base + single_frame_dim].split_at_mut(plane_len);
+            let (ch1, ch2) = rest.split_at_mut(plane_len);
+            for py in 0..ps {
+                let src_row = (y0 + py) * dst_w + x0;
+                let dst_row = py * ps;
+                crate::zero_kernels::rgb_u8_to_norm_chw_f32(
+                    &resized[src_row * 3..(src_row + ps) * 3],
+                    &mut ch0[dst_row..dst_row + ps],
+                    &mut ch1[dst_row..dst_row + ps],
+                    &mut ch2[dst_row..dst_row + ps],
+                    rescale_factor,
+                    mean,
+                    inv_std,
+                );
             }
             for t in 1..tp {
                 let src_start = row_base;
@@ -1059,17 +1097,30 @@ pub fn preprocess_pixtral_image(
     let dst_h = height_tokens * step;
 
     let rgb = img.to_rgb_on_white();
-    let resized_hwc = resize_rgb_area_f32(&rgb, img.width() as usize, img.height() as usize, dst_w, dst_h);
     let hw = dst_h * dst_w;
     let mut chw = vec![0.0f32; 3 * hw];
     let inv255 = 1.0f32 / 255.0f32;
-    for idx in 0..hw {
-        let p = idx * 3;
-        chw[idx] = (resized_hwc[p] * inv255 - PIXTRAL_DATASET_MEAN[0]) / PIXTRAL_DATASET_STD[0];
-        chw[hw + idx] =
-            (resized_hwc[p + 1] * inv255 - PIXTRAL_DATASET_MEAN[1]) / PIXTRAL_DATASET_STD[1];
-        chw[2 * hw + idx] =
-            (resized_hwc[p + 2] * inv255 - PIXTRAL_DATASET_MEAN[2]) / PIXTRAL_DATASET_STD[2];
+    let (dst_r, rest) = chw.split_at_mut(hw);
+    let (dst_g, dst_b) = rest.split_at_mut(hw);
+    if img.width() as usize == dst_w && img.height() as usize == dst_h {
+        // Direct zero-alloc u8 -> CHW f32 division (bit-exact with `(px as f32 * inv255 - mean) / std`).
+        for (i, px) in rgb.chunks_exact(3).enumerate() {
+            dst_r[i] = (px[0] as f32 * inv255 - PIXTRAL_DATASET_MEAN[0]) / PIXTRAL_DATASET_STD[0];
+            dst_g[i] = (px[1] as f32 * inv255 - PIXTRAL_DATASET_MEAN[1]) / PIXTRAL_DATASET_STD[1];
+            dst_b[i] = (px[2] as f32 * inv255 - PIXTRAL_DATASET_MEAN[2]) / PIXTRAL_DATASET_STD[2];
+        }
+    } else {
+        let resized_hwc =
+            resize_rgb_area_f32(&rgb, img.width() as usize, img.height() as usize, dst_w, dst_h);
+        crate::zero_kernels::hwc_f32_to_norm_chw(
+            &resized_hwc,
+            dst_r,
+            dst_g,
+            dst_b,
+            inv255,
+            PIXTRAL_DATASET_MEAN,
+            PIXTRAL_DATASET_STD,
+        );
     }
     Ok(PixtralPreprocessedImage {
         width_tokens,

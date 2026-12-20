@@ -548,6 +548,14 @@ impl Mistral5Ops {
             return Ok(());
         }
         assert!(max_half_n % 16 == 0 && k % 32 == 0);
+        assert!(
+            x % 16 == 0
+                && w1_lo % 4 == 0
+                && w1_hi % 4 == 0
+                && hot_stride % 4 == 0
+                && cold_stride % 4 == 0,
+            "mxfp4_pf_w1_act requires 16-byte x and 4-byte weight alignment"
+        );
         let mut t_i = t_count as i32;
         let mut r_i = routes as i32;
         let mut hn_i = max_half_n as i32;
@@ -610,6 +618,10 @@ impl Mistral5Ops {
             return Ok(());
         }
         assert!(n % 16 == 0 && max_k % 32 == 0);
+        assert!(
+            mid % 16 == 0 && w2 % 4 == 0 && hot_stride % 4 == 0 && cold_stride % 4 == 0,
+            "mxfp4_pf_w2 requires 16-byte mid and 4-byte weight alignment"
+        );
         let mut r_i = routes as i32;
         let mut n_i = n as i32;
         let mut k_i = max_k as i32;
@@ -2173,5 +2185,24 @@ mod tests {
             assert!((bf16_to_f32(got_q_rot[off]) - w0).abs() < 1e-2);
             assert!((bf16_to_f32(got_q_rot[off + 1]) - w1).abs() < 1e-2);
         }
+    }
+
+    #[test]
+    fn mistral5_mxfp4_prefill_rejects_misaligned_inputs() {
+        let ctx = CudaContext::new(0).expect("CUDA ctx");
+        let s = ctx.stream().expect("stream");
+        let ops = Mistral5Ops::load(&ctx).expect("load Mistral5Ops");
+        let bad_w1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ops.mxfp4_pf_w1_act(
+                &s, 2, 16, 16, 16, 16, 16, 16, 16, 16, 1, 1, 1, 16, 32, 1, 1, 272, 272, 7.0,
+            );
+        }));
+        assert!(bad_w1.is_err(), "mxfp4_pf_w1_act must reject 2-byte misaligned x");
+        let bad_w2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ops.mxfp4_pf_w2(
+                &s, 2, 16, 16, 16, 16, 16, 16, 16, 1, 1, 16, 32, 1, 1, 272, 272,
+            );
+        }));
+        assert!(bad_w2.is_err(), "mxfp4_pf_w2 must reject 2-byte misaligned mid");
     }
 }

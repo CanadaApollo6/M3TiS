@@ -1,0 +1,15 @@
+{
+  "schema": "zerolang-manifest-v1",
+  "id": "m3tis/hwc_f32_to_norm_chw",
+  "version": "0.1.0",
+  "files": {
+    "contract.json": "sha256:2520d38089a190c34bab78e0bde50ef2fec38443509762dd1da7dc9068d3bc60",
+    "intent.md": "sha256:99bfdeec2f8524e62125465b68749bc4687f7236ec37e46f7e54cb2fb1d33d5d",
+    "tests/public.json": "sha256:f1c7c897bed35a85fae22901f1ef6a94708677098fc8a1563e42e3d7b607174c",
+    "x86_64/code.bin": "sha256:61486547875d461efed78ea67c3b3709c0b42795d657225638f95211f492c05b",
+    "x86_64/code.hex": "sha256:fb78919800799a280efb5c1f7767600c3554d834b46f6798c9f1d6e936c698a9",
+    "x86_64/convention.md": "sha256:d701beef1e8b5a5471976f839cb27e1b61aa3837351d4acdafe48b4280a2810c",
+    "x86_64/proof-card.md": "sha256:081919d3f5f8875d4646b9aa7589fdac60fa6af344c9beba10ee48d18337ead9"
+  },
+  "bundle_digest": "sha256:30d1d37c43e5432c6bd01327c6c213c80534848c88f81c1f29a92b24c1796c48"
+}

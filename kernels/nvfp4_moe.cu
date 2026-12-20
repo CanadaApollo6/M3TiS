@@ -61,12 +61,23 @@ __device__ __forceinline__ float subwarp8_sum_f32(float v, unsigned mask) {
     return v;
 }
 
-__device__ __forceinline__ void init_fp4_fp8_luts(float2* __restrict__ sh_fp4, float* __restrict__ sh_fp8, int tid) {
-#pragma unroll
-    for (int i = tid; i < 256; i += 128) {
-        sh_fp4[i] = make_float2(fp4_e2m1_to_f32((uint32_t)(i & 0xF)), fp4_e2m1_to_f32((uint32_t)((i >> 4) & 0xF)));
-        sh_fp8[i] = fp8_e4m3_to_f32((uint32_t)i);
-    }
+__device__ __forceinline__ uint32_t nvfp4_lop3_ea(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+// Pure-register FP4 E2M1 -> 2 x half2 (4 values) via PRMT + LOP3.LUT (0 SMEM, 0 bank conflicts).
+__device__ __forceinline__ void nvfp4_e2m1_unpack4_half2(uint32_t nib4, __half2& h01, __half2& h23) {
+    const uint32_t mag4 = __byte_perm(0x3E3C3800u, 0x46444240u, nib4 & 0x7777u);
+    uint32_t u01 = __byte_perm(mag4, 0u, 0x1404u);
+    uint32_t u23 = __byte_perm(mag4, 0u, 0x3424u);
+    u01 = nvfp4_lop3_ea(nib4 << 12, 0x00008000u, u01);
+    u01 = nvfp4_lop3_ea(nib4 << 24, 0x80000000u, u01);
+    u23 = nvfp4_lop3_ea(nib4 << 4, 0x00008000u, u23);
+    u23 = nvfp4_lop3_ea(nib4 << 16, 0x80000000u, u23);
+    h01 = *reinterpret_cast<const __half2*>(&u01);
+    h23 = *reinterpret_cast<const __half2*>(&u23);
 }
 
 __device__ __forceinline__ void init_fp8_lut(float* __restrict__ sh_fp8, int tid) {
@@ -76,26 +87,41 @@ __device__ __forceinline__ void init_fp8_lut(float* __restrict__ sh_fp8, int tid
     }
 }
 
-// Accumulate dot product of 16 BF16 inputs (2 uint4 loads) against 16 packed FP4 nibbles (2 uint32 words) via SMEM LUT.
-__device__ __forceinline__ float dot16_bf16_fp4_lut(
-    const float2* __restrict__ sh_fp4,
+// Accumulate dot product of 16 BF16 inputs (2 uint4 loads) against 16 packed FP4 nibbles (2 uint32 words)
+// via pure-register PRMT + LOP3.LUT decoding (zero SMEM LUT, zero bank conflicts).
+__device__ __forceinline__ float dot16_bf16_fp4(
     uint4 x_lo, uint4 x_hi,
     uint32_t w_lo, uint32_t w_hi
 ) {
-    float acc = 0.0f;
-    const uint32_t xv[8] = {x_lo.x, x_lo.y, x_lo.z, x_lo.w, x_hi.x, x_hi.y, x_hi.z, x_hi.w};
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 w2 = sh_fp4[(w_lo >> (i * 8)) & 0xFFu];
-        acc = fmaf(__uint_as_float(xv[i] << 16), w2.x, acc);
-        acc = fmaf(__uint_as_float(xv[i] & 0xFFFF0000u), w2.y, acc);
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 w2 = sh_fp4[(w_hi >> (i * 8)) & 0xFFu];
-        acc = fmaf(__uint_as_float(xv[4 + i] << 16), w2.x, acc);
-        acc = fmaf(__uint_as_float(xv[4 + i] & 0xFFFF0000u), w2.y, acc);
-    }
+    __half2 h0, h1, h2, h3, h4, h5, h6, h7;
+    nvfp4_e2m1_unpack4_half2(w_lo, h0, h1);
+    nvfp4_e2m1_unpack4_half2(w_lo >> 16, h2, h3);
+    nvfp4_e2m1_unpack4_half2(w_hi, h4, h5);
+    nvfp4_e2m1_unpack4_half2(w_hi >> 16, h6, h7);
+    const float2 p0 = __half22float2(h0);
+    const float2 p1 = __half22float2(h1);
+    const float2 p2 = __half22float2(h2);
+    const float2 p3 = __half22float2(h3);
+    const float2 p4 = __half22float2(h4);
+    const float2 p5 = __half22float2(h5);
+    const float2 p6 = __half22float2(h6);
+    const float2 p7 = __half22float2(h7);
+    float acc = __uint_as_float(x_lo.x << 16) * p0.x;
+    acc = fmaf(__uint_as_float(x_lo.x & 0xFFFF0000u), p0.y, acc);
+    acc = fmaf(__uint_as_float(x_lo.y << 16), p1.x, acc);
+    acc = fmaf(__uint_as_float(x_lo.y & 0xFFFF0000u), p1.y, acc);
+    acc = fmaf(__uint_as_float(x_lo.z << 16), p2.x, acc);
+    acc = fmaf(__uint_as_float(x_lo.z & 0xFFFF0000u), p2.y, acc);
+    acc = fmaf(__uint_as_float(x_lo.w << 16), p3.x, acc);
+    acc = fmaf(__uint_as_float(x_lo.w & 0xFFFF0000u), p3.y, acc);
+    acc = fmaf(__uint_as_float(x_hi.x << 16), p4.x, acc);
+    acc = fmaf(__uint_as_float(x_hi.x & 0xFFFF0000u), p4.y, acc);
+    acc = fmaf(__uint_as_float(x_hi.y << 16), p5.x, acc);
+    acc = fmaf(__uint_as_float(x_hi.y & 0xFFFF0000u), p5.y, acc);
+    acc = fmaf(__uint_as_float(x_hi.z << 16), p6.x, acc);
+    acc = fmaf(__uint_as_float(x_hi.z & 0xFFFF0000u), p6.y, acc);
+    acc = fmaf(__uint_as_float(x_hi.w << 16), p7.x, acc);
+    acc = fmaf(__uint_as_float(x_hi.w & 0xFFFF0000u), p7.y, acc);
     return acc;
 }
 
@@ -123,29 +149,6 @@ __device__ __forceinline__ float situ_act(float g, float u, float gate_cap, floa
     const float gc = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
     const float uc = (up_cap > 0.0f) ? (up_cap * tanhf(u / up_cap)) : u;
     return (gc * sig) * uc;
-}
-
-// Accumulate dot product of 16 BF16 inputs (in 2 uint4 loads) against 16 packed FP4 nibbles (in 2 uint32 words).
-__device__ __forceinline__ float dot16_bf16_fp4(uint4 x_lo, uint4 x_hi, uint32_t w_lo, uint32_t w_hi) {
-    float acc = 0.0f;
-    const uint32_t xv[8] = {x_lo.x, x_lo.y, x_lo.z, x_lo.w, x_hi.x, x_hi.y, x_hi.z, x_hi.w};
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t byte = (w_lo >> (i * 8)) & 0xFFu;
-        const float f0 = __uint_as_float(xv[i] << 16);
-        const float f1 = __uint_as_float(xv[i] & 0xFFFF0000u);
-        acc = fmaf(f0, fp4_e2m1_to_f32(byte & 0xFu), acc);
-        acc = fmaf(f1, fp4_e2m1_to_f32((byte >> 4) & 0xFu), acc);
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t byte = (w_hi >> (i * 8)) & 0xFFu;
-        const float f0 = __uint_as_float(xv[4 + i] << 16);
-        const float f1 = __uint_as_float(xv[4 + i] & 0xFFFF0000u);
-        acc = fmaf(f0, fp4_e2m1_to_f32(byte & 0xFu), acc);
-        acc = fmaf(f1, fp4_e2m1_to_f32((byte >> 4) & 0xFu), acc);
-    }
-    return acc;
 }
 
 // Accumulate dot product of 8 BF16 inputs (1 uint4) against 8 FP8 E4M3 weights (1 uint2).
@@ -278,10 +281,9 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_gate_up_situ(
 ) {
     const int rs = blockIdx.y;
     if (rs >= rows * top_k) return;
-    __shared__ float2 sh_fp4[256];
     __shared__ float sh_fp8[256];
     const int tid = threadIdx.x;
-    init_fp4_fp8_luts(sh_fp4, sh_fp8, tid);
+    init_fp8_lut(sh_fp8, tid);
     __syncthreads();
 
     const int sub_warp = tid >> 3;     // 0..15
@@ -323,10 +325,10 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_gate_up_situ(
         const float sg1 = sh_fp8[sg_p >> 8];
         const float su0 = sh_fp8[su_p & 0xFFu];
         const float su1 = sh_fp8[su_p >> 8];
-        acc_g = fmaf(dot16_bf16_fp4_lut(sh_fp4, x0, x1, wg.x, wg.y), sg0, acc_g);
-        acc_g = fmaf(dot16_bf16_fp4_lut(sh_fp4, x2, x3, wg.z, wg.w), sg1, acc_g);
-        acc_u = fmaf(dot16_bf16_fp4_lut(sh_fp4, x0, x1, wu.x, wu.y), su0, acc_u);
-        acc_u = fmaf(dot16_bf16_fp4_lut(sh_fp4, x2, x3, wu.z, wu.w), su1, acc_u);
+        acc_g = fmaf(dot16_bf16_fp4(x0, x1, wg.x, wg.y), sg0, acc_g);
+        acc_g = fmaf(dot16_bf16_fp4(x2, x3, wg.z, wg.w), sg1, acc_g);
+        acc_u = fmaf(dot16_bf16_fp4(x0, x1, wu.x, wu.y), su0, acc_u);
+        acc_u = fmaf(dot16_bf16_fp4(x2, x3, wu.z, wu.w), su1, acc_u);
     }
 
     acc_g = subwarp8_sum_f32(acc_g, sub_mask) * gs;
@@ -361,11 +363,10 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_down_reduce(
 ) {
     const int row = blockIdx.y;
     if (row >= rows) return;
-    __shared__ float2 sh_fp4[256];
     __shared__ float sh_fp8[256];
     __shared__ float sh_slot[4][16];
     const int tid = threadIdx.x;
-    init_fp4_fp8_luts(sh_fp4, sh_fp8, tid);
+    init_fp8_lut(sh_fp8, tid);
     __syncthreads();
 
     const int warp = tid >> 5;
@@ -401,8 +402,8 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_down_reduce(
                 const uint4 x3 = __ldg(xr + b2 * 4 + 3);
                 const uint4 wb = __ldg(wp4 + b2);
                 const uint32_t sp = (uint32_t)__ldg(sp2 + b2);
-                acc = fmaf(dot16_bf16_fp4_lut(sh_fp4, x0, x1, wb.x, wb.y), sh_fp8[sp & 0xFFu], acc);
-                acc = fmaf(dot16_bf16_fp4_lut(sh_fp4, x2, x3, wb.z, wb.w), sh_fp8[sp >> 8], acc);
+                acc = fmaf(dot16_bf16_fp4(x0, x1, wb.x, wb.y), sh_fp8[sp & 0xFFu], acc);
+                acc = fmaf(dot16_bf16_fp4(x2, x3, wb.z, wb.w), sh_fp8[sp >> 8], acc);
             }
             const float y = subwarp8_sum_f32(acc, sub_mask) * gs;
             if (sl == 0) {
@@ -781,12 +782,15 @@ __device__ __forceinline__ float dot8_bf16_f2(uint4 x8, const float2 w[4]) {
 }
 
 __device__ __forceinline__ void decode8_fp4(
-    const float2* __restrict__ sh_fp4, uint32_t w32, float2 out[4]
+    uint32_t w32, float2 out[4]
 ) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        out[i] = sh_fp4[(w32 >> (i * 8)) & 0xFFu];
-    }
+    __half2 h0, h1, h2, h3;
+    nvfp4_e2m1_unpack4_half2(w32, h0, h1);
+    nvfp4_e2m1_unpack4_half2(w32 >> 16, h2, h3);
+    out[0] = __half22float2(h0);
+    out[1] = __half22float2(h1);
+    out[2] = __half22float2(h2);
+    out[3] = __half22float2(h3);
 }
 
 __device__ __forceinline__ void decode8_fp8(
@@ -819,10 +823,9 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_gate_up_situ_batched(
 ) {
     const int act = blockIdx.y;
     if (act >= num_active_ptr[0]) return;
-    __shared__ float2 sh_fp4[256];
     __shared__ float sh_fp8[256];
     const int tid = threadIdx.x;
-    init_fp4_fp8_luts(sh_fp4, sh_fp8, tid);
+    init_fp8_lut(sh_fp8, tid);
     __syncthreads();
 
     const int sub_warp = tid >> 3;
@@ -861,10 +864,10 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_gate_up_situ_batched(
             const uint4 wu = __ldg(wu4 + b2);
             const uint32_t sg_p = (uint32_t)__ldg(sg2 + b2);
             const uint32_t su_p = (uint32_t)__ldg(su2 + b2);
-            acc_g = fmaf(dot16_bf16_fp4_lut(sh_fp4, x0, x1, wg.x, wg.y), sh_fp8[sg_p & 0xFFu], acc_g);
-            acc_g = fmaf(dot16_bf16_fp4_lut(sh_fp4, x2, x3, wg.z, wg.w), sh_fp8[sg_p >> 8], acc_g);
-            acc_u = fmaf(dot16_bf16_fp4_lut(sh_fp4, x0, x1, wu.x, wu.y), sh_fp8[su_p & 0xFFu], acc_u);
-            acc_u = fmaf(dot16_bf16_fp4_lut(sh_fp4, x2, x3, wu.z, wu.w), sh_fp8[su_p >> 8], acc_u);
+            acc_g = fmaf(dot16_bf16_fp4(x0, x1, wg.x, wg.y), sh_fp8[sg_p & 0xFFu], acc_g);
+            acc_g = fmaf(dot16_bf16_fp4(x2, x3, wg.z, wg.w), sh_fp8[sg_p >> 8], acc_g);
+            acc_u = fmaf(dot16_bf16_fp4(x0, x1, wu.x, wu.y), sh_fp8[su_p & 0xFFu], acc_u);
+            acc_u = fmaf(dot16_bf16_fp4(x2, x3, wu.z, wu.w), sh_fp8[su_p >> 8], acc_u);
         }
         const float g = subwarp8_sum_f32(acc_g, sub_mask) * gs;
         const float u = subwarp8_sum_f32(acc_u, sub_mask) * gs;
@@ -898,10 +901,10 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_gate_up_situ_batched(
 #pragma unroll
             for (int blk = 0; blk < 2; ++blk) {
                 float2 dg0[4], dg1[4], du0[4], du1[4];
-                decode8_fp4(sh_fp4, wg_arr[blk * 2], dg0);
-                decode8_fp4(sh_fp4, wg_arr[blk * 2 + 1], dg1);
-                decode8_fp4(sh_fp4, wu_arr[blk * 2], du0);
-                decode8_fp4(sh_fp4, wu_arr[blk * 2 + 1], du1);
+                decode8_fp4(wg_arr[blk * 2], dg0);
+                decode8_fp4(wg_arr[blk * 2 + 1], dg1);
+                decode8_fp4(wu_arr[blk * 2], du0);
+                decode8_fp4(wu_arr[blk * 2 + 1], du1);
                 for (int r = 0; r < nr; ++r) {
                     const uint4 x_lo = __ldg(xptrs[r] + b2 * 4 + blk * 2);
                     const uint4 x_hi = __ldg(xptrs[r] + b2 * 4 + blk * 2 + 1);
@@ -957,10 +960,9 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_down_batched(
 ) {
     const int act = blockIdx.y;
     if (act >= num_active_ptr[0]) return;
-    __shared__ float2 sh_fp4[256];
     __shared__ float sh_fp8[256];
     const int tid = threadIdx.x;
-    init_fp4_fp8_luts(sh_fp4, sh_fp8, tid);
+    init_fp8_lut(sh_fp8, tid);
     __syncthreads();
 
     const int sub_warp = tid >> 3;
@@ -995,8 +997,8 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_down_batched(
             const uint4 x3 = __ldg(xr + b2 * 4 + 3);
             const uint4 w = __ldg(wp4 + b2);
             const uint32_t sp = (uint32_t)__ldg(sp2 + b2);
-            acc = fmaf(dot16_bf16_fp4_lut(sh_fp4, x0, x1, w.x, w.y), sh_fp8[sp & 0xFFu], acc);
-            acc = fmaf(dot16_bf16_fp4_lut(sh_fp4, x2, x3, w.z, w.w), sh_fp8[sp >> 8], acc);
+            acc = fmaf(dot16_bf16_fp4(x0, x1, w.x, w.y), sh_fp8[sp & 0xFFu], acc);
+            acc = fmaf(dot16_bf16_fp4(x2, x3, w.z, w.w), sh_fp8[sp >> 8], acc);
         }
         const float y = subwarp8_sum_f32(acc, sub_mask) * gs;
         if (sl == 0) {
@@ -1017,8 +1019,8 @@ __global__ void __launch_bounds__(128, 6) m3tis_nvfp4_moe_down_batched(
 #pragma unroll
             for (int blk = 0; blk < 2; ++blk) {
                 float2 dw0[4], dw1[4];
-                decode8_fp4(sh_fp4, w_arr[blk * 2], dw0);
-                decode8_fp4(sh_fp4, w_arr[blk * 2 + 1], dw1);
+                decode8_fp4(w_arr[blk * 2], dw0);
+                decode8_fp4(w_arr[blk * 2 + 1], dw1);
                 for (int r = 0; r < nr; ++r) {
                     const uint4* xr = reinterpret_cast<const uint4*>(
                         sorted_mid + (size_t)(beg + m0 + r) * (size_t)I

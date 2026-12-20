@@ -1,5 +1,6 @@
 // Ampere ERNIE-5.5 kernels. All dynamic routing, positions and cache state stay on device.
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
 #include <cub/block/block_radix_sort.cuh>
@@ -174,50 +175,84 @@ KERNEL m3tis_linear_fp8_scalar(const bf *x, const byte *w, const float *scale, b
     }
 }
 
-static __device__ __constant__ float e2m1[16] = {0,    .5,  1,  1.5,  2,  3,  4,  6,
-                                                 -0.f, -.5, -1, -1.5, -2, -3, -4, -6};
+static __device__ __forceinline__ uint32_t e55_lop3_ea(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
 
-static __device__ float mx_scale(const byte *w, int n, int k, int row, int group) {
-    return __uint_as_float(unsigned(w[size_t(n) * (k / 2) + size_t(row) * (k / 32) + group]) << 23);
+// Pure-register FP4 E2M1 -> 2 x half2 (4 values) via PRMT + LOP3.LUT (0 SMEM, 0 __constant__).
+static __device__ __forceinline__ void e55_e2m1_unpack4_half2(uint32_t nib4, __half2 &h01,
+                                                              __half2 &h23) {
+    const uint32_t mag4 = __byte_perm(0x3E3C3800u, 0x46444240u, nib4 & 0x7777u);
+    uint32_t u01 = __byte_perm(mag4, 0u, 0x1404u);
+    uint32_t u23 = __byte_perm(mag4, 0u, 0x3424u);
+    u01 = e55_lop3_ea(nib4 << 12, 0x00008000u, u01);
+    u01 = e55_lop3_ea(nib4 << 24, 0x80000000u, u01);
+    u23 = e55_lop3_ea(nib4 << 4, 0x00008000u, u23);
+    u23 = e55_lop3_ea(nib4 << 16, 0x80000000u, u23);
+    h01 = *reinterpret_cast<const __half2 *>(&u01);
+    h23 = *reinterpret_cast<const __half2 *>(&u23);
+}
+
+static __device__ __forceinline__ uint4 e55_e2m1_unpack8_bf16x8(uint32_t packed, float sc) {
+    __half2 h0, h1, h2, h3;
+    e55_e2m1_unpack4_half2(packed, h0, h1);
+    e55_e2m1_unpack4_half2(packed >> 16, h2, h3);
+    float2 p0 = __half22float2(h0);
+    float2 p1 = __half22float2(h1);
+    float2 p2 = __half22float2(h2);
+    float2 p3 = __half22float2(h3);
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(p0.x * sc, p0.y * sc);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(p1.x * sc, p1.y * sc);
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(p2.x * sc, p2.y * sc);
+    __nv_bfloat162 b3 = __floats2bfloat162_rn(p3.x * sc, p3.y * sc);
+    return make_uint4(
+        *reinterpret_cast<const uint32_t *>(&b0),
+        *reinterpret_cast<const uint32_t *>(&b1),
+        *reinterpret_cast<const uint32_t *>(&b2),
+        *reinterpret_cast<const uint32_t *>(&b3)
+    );
 }
 
 // Each lane reads a uint4 of activations and four bytes (eight weights) from a row.
-static __device__ float mx_dot(const bf *x, const byte *w, int n, int k, int row, const float2 *lut) {
+static __device__ __forceinline__ float mx_dot(const bf *x, const byte *w, int n, int k, int row) {
     float sum = 0;
+    const byte *w_row = w + (size_t(row) * k >> 1);
+    const byte *s_row = w + size_t(n) * (k >> 1) + size_t(row) * (k >> 5);
     for (int col = (threadIdx.x % 32) * 8; col < k; col += 256) {
         uint4 v = *reinterpret_cast<const uint4 *>(x + col);
-        unsigned packed = *reinterpret_cast<const unsigned *>(w + (size_t(row) * k + col) / 2);
-        unsigned pairs[4] = {v.x, v.y, v.z, v.w};
-        float chunk = 0;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float2 pair = lut[(packed >> (8 * i)) & 255];
-            chunk += __uint_as_float(pairs[i] << 16) * pair.x;
-            chunk += __uint_as_float(pairs[i] & 0xffff0000u) * pair.y;
-        }
-        sum += chunk * mx_scale(w, n, k, row, col / 32);
+        uint32_t packed = *reinterpret_cast<const uint32_t *>(w_row + (col >> 1));
+        __half2 h0, h1, h2, h3;
+        e55_e2m1_unpack4_half2(packed, h0, h1);
+        e55_e2m1_unpack4_half2(packed >> 16, h2, h3);
+        float2 p0 = __half22float2(h0);
+        float2 p1 = __half22float2(h1);
+        float2 p2 = __half22float2(h2);
+        float2 p3 = __half22float2(h3);
+        float chunk = __uint_as_float(v.x << 16) * p0.x;
+        chunk = fmaf(__uint_as_float(v.x & 0xffff0000u), p0.y, chunk);
+        chunk = fmaf(__uint_as_float(v.y << 16), p1.x, chunk);
+        chunk = fmaf(__uint_as_float(v.y & 0xffff0000u), p1.y, chunk);
+        chunk = fmaf(__uint_as_float(v.z << 16), p2.x, chunk);
+        chunk = fmaf(__uint_as_float(v.z & 0xffff0000u), p2.y, chunk);
+        chunk = fmaf(__uint_as_float(v.w << 16), p3.x, chunk);
+        chunk = fmaf(__uint_as_float(v.w & 0xffff0000u), p3.y, chunk);
+        sum = fmaf(chunk, __uint_as_float(unsigned(s_row[col >> 5]) << 23), sum);
     }
     return warp_sum(sum);
 }
 
-static __device__ void init_lut(float2 *lut) {
-    for (int i = threadIdx.x; i < 256; i += blockDim.x)
-        lut[i] = make_float2(e2m1[i & 15], e2m1[i >> 4]);
-    __syncthreads();
-}
-
 static __device__ void gate_up(const bf *x, const byte *gate, const byte *up, const int *slots,
                                bf *mid, int n, int k, int topk, int capacity, size_t stride) {
-    __shared__ float2 lut[256];
-    init_lut(lut);
     int row = blockIdx.x * 4 + threadIdx.x / 32, route = blockIdx.y, slot = slots[route];
     if (row >= n)
         return;
     float y = 0;
     if (unsigned(slot) < unsigned(capacity)) {
         x += size_t(route / topk) * k;
-        float g = mx_dot(x, gate + size_t(slot) * stride, n, k, row, lut);
-        float u = mx_dot(x, up + size_t(slot) * stride, n, k, row, lut);
+        float g = mx_dot(x, gate + size_t(slot) * stride, n, k, row);
+        float u = mx_dot(x, up + size_t(slot) * stride, n, k, row);
         y = situ(g, u, 4, 25);
     }
     if (threadIdx.x % 32 == 0)
@@ -227,8 +262,6 @@ static __device__ void gate_up(const bf *x, const byte *gate, const byte *up, co
 static __device__ void down_reduce(const bf *mid, const byte *down, const int *slots,
                                    const float *weights, bf *out, int n, int k, int topk,
                                    int capacity, size_t stride) {
-    __shared__ float2 lut[256];
-    init_lut(lut);
     int row = blockIdx.x * 4 + threadIdx.x / 32, token = blockIdx.y;
     if (row >= n)
         return;
@@ -237,7 +270,7 @@ static __device__ void down_reduce(const bf *mid, const byte *down, const int *s
         int route = token * topk + j, slot = slots[route];
         if (unsigned(slot) < unsigned(capacity))
             sum += weights[route] *
-                   mx_dot(mid + size_t(route) * k, down + size_t(slot) * stride, n, k, row, lut);
+                   mx_dot(mid + size_t(route) * k, down + size_t(slot) * stride, n, k, row);
     }
     if (threadIdx.x % 32 == 0)
         out[size_t(token) * n + row] = sum;
@@ -292,21 +325,34 @@ static __device__ void grouped(const bf *x, const byte *w, const byte *up, const
     using Acc = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
     wmma::fragment<wmma::matrix_a, 16, 16, 16, bf, wmma::row_major> af;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, bf, wmma::col_major> bf_frag;
+    const int lane = threadIdx.x;
+    const int row = lane >> 1;
+    const int col_half = (lane & 1) << 3;
+    const int wr = blockIdx.x * 16 + row;
+    const byte *w_row = hit ? (w + (size_t(wr) * k >> 1)) : nullptr;
+    const byte *s_row = hit ? (w + size_t(n) * (k >> 1) + size_t(wr) * (k >> 5)) : nullptr;
+    const byte *up_row = (hit && Gate) ? (up + (size_t(wr) * k >> 1)) : nullptr;
+    const byte *sup_row = (hit && Gate) ? (up + size_t(n) * (k >> 1) + size_t(wr) * (k >> 5)) : nullptr;
     for (int m = beg + 16 * blockIdx.z; m < end; m += 16 * gridDim.z) {
         Acc g, u;
         wmma::fill_fragment(g, 0.f);
         wmma::fill_fragment(u, 0.f);
+        const int token = m + row < end ? (Gate ? tokens[m + row] : m + row) : -1;
+        const bool tok_ok = unsigned(token) < unsigned(Gate ? t : routes);
+        const bf *x_row = tok_ok ? (x + size_t(token) * k) : nullptr;
         for (int kk = 0; hit && kk < k; kk += 16) {
-            for (int i = threadIdx.x; i < 256; i += 32) {
-                int row = i / 16, col = kk + i % 16, wr = blockIdx.x * 16 + row;
-                int token = m + row < end ? (Gate ? tokens[m + row] : m + row) : -1;
-                a[i] = unsigned(token) < unsigned(Gate ? t : routes) ? x[size_t(token) * k + col]
-                                                                     : bf(0.f);
-                size_t wi = (size_t(wr) * k + col) / 2;
-                int shift = (col % 2) * 4;
-                b[i] = e2m1[(w[wi] >> shift) & 15] * mx_scale(w, n, k, wr, col / 32);
-                if (Gate)
-                    b_up[i] = e2m1[(up[wi] >> shift) & 15] * mx_scale(up, n, k, wr, col / 32);
+            *reinterpret_cast<uint4 *>(a + row * 16 + col_half) =
+                tok_ok ? *reinterpret_cast<const uint4 *>(x_row + kk + col_half)
+                       : make_uint4(0u, 0u, 0u, 0u);
+            uint32_t packed = *reinterpret_cast<const uint32_t *>(w_row + ((kk + col_half) >> 1));
+            float sc = __uint_as_float(unsigned(s_row[kk >> 5]) << 23);
+            *reinterpret_cast<uint4 *>(b + row * 16 + col_half) = e55_e2m1_unpack8_bf16x8(packed, sc);
+            if (Gate) {
+                uint32_t up_packed =
+                    *reinterpret_cast<const uint32_t *>(up_row + ((kk + col_half) >> 1));
+                float up_sc = __uint_as_float(unsigned(sup_row[kk >> 5]) << 23);
+                *reinterpret_cast<uint4 *>(b_up + row * 16 + col_half) =
+                    e55_e2m1_unpack8_bf16x8(up_packed, up_sc);
             }
             __syncwarp();
             wmma::load_matrix_sync(af, a, 16);

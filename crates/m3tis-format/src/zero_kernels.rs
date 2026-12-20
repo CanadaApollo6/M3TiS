@@ -24,6 +24,36 @@ unsafe extern "C" {
         lut: *const u32,
     ) -> usize;
     fn m3tis_zero_rgba_to_rgb(dst: *mut u8, dst_len: usize, src: *const u8, n_pixels: usize);
+    fn m3tis_zero_hwc_f32_to_norm_chw(
+        src_hwc: *const f32,
+        src_bytes: usize,
+        dst_r: *mut f32,
+        dst_g: *mut f32,
+        dst_b: *mut f32,
+        n_pixels: usize,
+        rescale: f32,
+        m0: f32,
+        m1: f32,
+        m2: f32,
+        s0: f32,
+        s1: f32,
+        s2: f32,
+    );
+    fn m3tis_zero_rgb_u8_to_norm_chw_f32(
+        src_rgb: *const u8,
+        src_bytes: usize,
+        dst_r: *mut f32,
+        dst_g: *mut f32,
+        dst_b: *mut f32,
+        n_pixels: usize,
+        rescale: f32,
+        m0: f32,
+        m1: f32,
+        m2: f32,
+        is0: f32,
+        is1: f32,
+        is2: f32,
+    );
 }
 
 /// Verified contract domain maxima (must stay `<=` the `max` declared in each `contract.json`).
@@ -33,6 +63,10 @@ const JSON_SCAN_MAX_LEN: usize = 4096;
 const B64_MAX_QUADS: usize = 1024;
 #[cfg(m3tis_zero_x86_64)]
 const RGBA_MAX_PIXELS: usize = 1024;
+#[cfg(m3tis_zero_x86_64)]
+const HWC_F32_MAX_PIXELS: usize = 256;
+#[cfg(m3tis_zero_x86_64)]
+const RGB_U8_MAX_PIXELS: usize = 1024;
 
 /// 256-byte RFC 4648 (standard + URL-safe) decode table: `0..=63` for valid base64 bytes,
 /// `0xFF` for whitespace, `=`, and invalid bytes.
@@ -253,6 +287,120 @@ pub(crate) fn rgba_to_rgb_vec(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Deinterleave HWC `f32` RGB pixels into 3 planar CHW `f32` slices while applying
+/// exact IEEE-754 `(x * rescale - mean[c]) / std[c]`.
+#[inline]
+pub(crate) fn hwc_f32_to_norm_chw(
+    src_hwc: &[f32],
+    dst_r: &mut [f32],
+    dst_g: &mut [f32],
+    dst_b: &mut [f32],
+    rescale: f32,
+    mean: [f32; 3],
+    std: [f32; 3],
+) {
+    let n_pixels = dst_r.len();
+    assert_eq!(dst_g.len(), n_pixels, "dst_g length mismatch");
+    assert_eq!(dst_b.len(), n_pixels, "dst_b length mismatch");
+    assert!(src_hwc.len() >= n_pixels * 3, "src_hwc shorter than 3 * n_pixels");
+    if n_pixels == 0 {
+        return;
+    }
+    #[cfg(m3tis_zero_x86_64)]
+    {
+        let valid = rescale.is_finite()
+            && mean.iter().all(|v| v.is_finite())
+            && std.iter().all(|v| v.is_finite() && *v != 0.0);
+        if valid {
+            let mut done = 0usize;
+            while done < n_pixels {
+                let chunk_px = (n_pixels - done).min(HWC_F32_MAX_PIXELS);
+                // SAFETY: `chunk_px <= 256` (`src_bytes <= 3072`) and finite `f32` parameters
+                // (`std[c] != 0.0`) satisfy the contract statically verified by ZeroLang
+                // (`m3tis/hwc_f32_to_norm_chw`, baseline SSE2): reads
+                // `src_hwc[done*3..(done+chunk_px)*3]` and writes the 3 disjoint slices cleanly.
+                unsafe {
+                    m3tis_zero_hwc_f32_to_norm_chw(
+                        src_hwc.as_ptr().add(done * 3),
+                        chunk_px * 12,
+                        dst_r.as_mut_ptr().add(done),
+                        dst_g.as_mut_ptr().add(done),
+                        dst_b.as_mut_ptr().add(done),
+                        chunk_px,
+                        rescale,
+                        mean[0],
+                        mean[1],
+                        mean[2],
+                        std[0],
+                        std[1],
+                        std[2],
+                    );
+                }
+                done += chunk_px;
+            }
+            return;
+        }
+    }
+    reference::hwc_f32_to_norm_chw(src_hwc, dst_r, dst_g, dst_b, rescale, mean, std);
+}
+
+/// Deinterleave packed RGB8 pixels into 3 planar CHW `f32` slices while applying
+/// `(x as f32 * rescale - mean[c]) * inv_std[c]`.
+#[inline]
+pub(crate) fn rgb_u8_to_norm_chw_f32(
+    src_rgb: &[u8],
+    dst_r: &mut [f32],
+    dst_g: &mut [f32],
+    dst_b: &mut [f32],
+    rescale: f32,
+    mean: [f32; 3],
+    inv_std: [f32; 3],
+) {
+    let n_pixels = dst_r.len();
+    assert_eq!(dst_g.len(), n_pixels, "dst_g length mismatch");
+    assert_eq!(dst_b.len(), n_pixels, "dst_b length mismatch");
+    assert!(src_rgb.len() >= n_pixels * 3, "src_rgb shorter than 3 * n_pixels");
+    if n_pixels == 0 {
+        return;
+    }
+    #[cfg(m3tis_zero_x86_64)]
+    {
+        let finite = rescale.is_finite()
+            && mean.iter().all(|v| v.is_finite())
+            && inv_std.iter().all(|v| v.is_finite());
+        if finite && std::is_x86_feature_detected!("ssse3") {
+            let mut done = 0usize;
+            while done < n_pixels {
+                let chunk_px = (n_pixels - done).min(RGB_U8_MAX_PIXELS);
+                // SAFETY: SSSE3 (`pshufb`) availability was verified at runtime, and
+                // `chunk_px <= 1024` (`src_bytes <= 3072`) with finite `f32` parameters satisfy
+                // the contract statically verified by ZeroLang (`m3tis/rgb_u8_to_norm_chw_f32`):
+                // reads `src_rgb[done*3..(done+chunk_px)*3]` and writes the 3 disjoint slices.
+                unsafe {
+                    m3tis_zero_rgb_u8_to_norm_chw_f32(
+                        src_rgb.as_ptr().add(done * 3),
+                        chunk_px * 3,
+                        dst_r.as_mut_ptr().add(done),
+                        dst_g.as_mut_ptr().add(done),
+                        dst_b.as_mut_ptr().add(done),
+                        chunk_px,
+                        rescale,
+                        mean[0],
+                        mean[1],
+                        mean[2],
+                        inv_std[0],
+                        inv_std[1],
+                        inv_std[2],
+                    );
+                }
+                done += chunk_px;
+            }
+            return;
+        }
+    }
+    reference::rgb_u8_to_norm_chw_f32(src_rgb, dst_r, dst_g, dst_b, rescale, mean, inv_std);
+}
+
 /// Pure-Rust reference implementations (portable fallback + differential test oracle).
 pub(crate) mod reference {
     use super::B64_LUT;
@@ -308,6 +456,42 @@ pub(crate) mod reference {
             out.push(px[0]);
             out.push(px[1]);
             out.push(px[2]);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn hwc_f32_to_norm_chw(
+        src_hwc: &[f32],
+        dst_r: &mut [f32],
+        dst_g: &mut [f32],
+        dst_b: &mut [f32],
+        rescale: f32,
+        mean: [f32; 3],
+        std: [f32; 3],
+    ) {
+        for i in 0..dst_r.len() {
+            let p = i * 3;
+            dst_r[i] = (src_hwc[p] * rescale - mean[0]) / std[0];
+            dst_g[i] = (src_hwc[p + 1] * rescale - mean[1]) / std[1];
+            dst_b[i] = (src_hwc[p + 2] * rescale - mean[2]) / std[2];
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn rgb_u8_to_norm_chw_f32(
+        src_rgb: &[u8],
+        dst_r: &mut [f32],
+        dst_g: &mut [f32],
+        dst_b: &mut [f32],
+        rescale: f32,
+        mean: [f32; 3],
+        inv_std: [f32; 3],
+    ) {
+        for i in 0..dst_r.len() {
+            let p = i * 3;
+            dst_r[i] = (src_rgb[p] as f32 * rescale - mean[0]) * inv_std[0];
+            dst_g[i] = (src_rgb[p + 1] as f32 * rescale - mean[1]) * inv_std[1];
+            dst_b[i] = (src_rgb[p + 2] as f32 * rescale - mean[2]) * inv_std[2];
         }
     }
 }
@@ -784,6 +968,8 @@ mod tests {
             "json_scan_escape",
             "b64_decode_fast",
             "rgba_to_rgb",
+            "hwc_f32_to_norm_chw",
+            "rgb_u8_to_norm_chw_f32",
         ] {
             let bdir = root.join(name);
             let hex = bdir.join("x86_64/code.hex");
@@ -801,6 +987,82 @@ mod tests {
                     "zero {label} failed for {name}:\n{}",
                     String::from_utf8_lossy(&out.stdout)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn hwc_f32_and_rgb_u8_norm_chw_match_reference_bit_exact() {
+        use crate::image::{
+            preprocess_pixtral_image, DecodedImage, PIXTRAL_DATASET_MEAN, PIXTRAL_DATASET_STD,
+        };
+        let rescale = 1.0f32 / 255.0f32;
+        let mean = PIXTRAL_DATASET_MEAN;
+        let std = PIXTRAL_DATASET_STD;
+        let inv_std = [1.0f32 / std[0], 1.0 / std[1], 1.0 / std[2]];
+        for &n in &[0usize, 1, 2, 3, 4, 5, 7, 14, 15, 16, 255, 256, 257, 513, 1023, 1024, 1025, 2049] {
+            let mut src_u8 = vec![0u8; n * 3];
+            let mut src_f32 = vec![0.0f32; n * 3];
+            for i in 0..n * 3 {
+                let v = ((i * 73 + 19) % 256) as u8;
+                src_u8[i] = v;
+                src_f32[i] = v as f32 + ((i % 7) as f32) * 0.125;
+            }
+
+            let (mut gr, mut gg, mut gb) = (vec![-9.0f32; n], vec![-9.0f32; n], vec![-9.0f32; n]);
+            let (mut rr, mut rg, mut rb) = (vec![-9.0f32; n], vec![-9.0f32; n], vec![-9.0f32; n]);
+            hwc_f32_to_norm_chw(&src_f32, &mut gr, &mut gg, &mut gb, rescale, mean, std);
+            reference::hwc_f32_to_norm_chw(&src_f32, &mut rr, &mut rg, &mut rb, rescale, mean, std);
+            for i in 0..n {
+                assert_eq!(gr[i].to_bits(), rr[i].to_bits(), "hwc_f32 R mismatch n={n} i={i}");
+                assert_eq!(gg[i].to_bits(), rg[i].to_bits(), "hwc_f32 G mismatch n={n} i={i}");
+                assert_eq!(gb[i].to_bits(), rb[i].to_bits(), "hwc_f32 B mismatch n={n} i={i}");
+            }
+
+            let (mut ur, mut ug, mut ub) = (vec![-9.0f32; n], vec![-9.0f32; n], vec![-9.0f32; n]);
+            let (mut wr, mut wg, mut wb) = (vec![-9.0f32; n], vec![-9.0f32; n], vec![-9.0f32; n]);
+            rgb_u8_to_norm_chw_f32(&src_u8, &mut ur, &mut ug, &mut ub, rescale, mean, inv_std);
+            reference::rgb_u8_to_norm_chw_f32(&src_u8, &mut wr, &mut wg, &mut wb, rescale, mean, inv_std);
+            for i in 0..n {
+                assert_eq!(ur[i].to_bits(), wr[i].to_bits(), "rgb_u8 R mismatch n={n} i={i}");
+                assert_eq!(ug[i].to_bits(), wg[i].to_bits(), "rgb_u8 G mismatch n={n} i={i}");
+                assert_eq!(ub[i].to_bits(), wb[i].to_bits(), "rgb_u8 B mismatch n={n} i={i}");
+            }
+        }
+
+        // Zero-std fallback safety (must not enter ZeroLang leaf or panic).
+        let src_z = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let (mut zr, mut zg, mut zb) = ([0.0f32; 2], [0.0f32; 2], [0.0f32; 2]);
+        let (mut ezr, mut ezg, mut ezb) = ([0.0f32; 2], [0.0f32; 2], [0.0f32; 2]);
+        hwc_f32_to_norm_chw(&src_z, &mut zr, &mut zg, &mut zb, 1.0, [0.0; 3], [0.0, 1.0, 2.0]);
+        reference::hwc_f32_to_norm_chw(&src_z, &mut ezr, &mut ezg, &mut ezb, 1.0, [0.0; 3], [0.0, 1.0, 2.0]);
+        assert_eq!(zr.map(f32::to_bits), ezr.map(f32::to_bits));
+        assert_eq!(zg.map(f32::to_bits), ezg.map(f32::to_bits));
+        assert_eq!(zb.map(f32::to_bits), ezb.map(f32::to_bits));
+
+        // Exact bit-for-bit Pixtral parity against division formula on both same-size (28x28)
+        // covering all 256 u8 values and resized (37x29 -> 56x56) inputs.
+        for (w, h) in [(28u32, 28u32), (37, 29)] {
+            let mut rgba = vec![255u8; (w * h * 4) as usize];
+            for i in 0..(w * h) as usize {
+                rgba[i * 4] = (i % 256) as u8;
+                rgba[i * 4 + 1] = ((i * 3 + 7) % 256) as u8;
+                rgba[i * 4 + 2] = ((i * 11 + 23) % 256) as u8;
+            }
+            let img = DecodedImage::from_rgba(w, h, rgba, false).unwrap();
+            let got = preprocess_pixtral_image(&img, 14, 2, 1540).unwrap();
+            let rgb = img.to_rgb_on_white();
+            let resized = resize_rgb_area_f32(&rgb, w as usize, h as usize, got.width, got.height);
+            let hw = got.width * got.height;
+            for idx in 0..hw {
+                for c in 0..3 {
+                    let want = (resized[idx * 3 + c] * rescale - mean[c]) / std[c];
+                    assert_eq!(
+                        got.pixel_values_chw[c * hw + idx].to_bits(),
+                        want.to_bits(),
+                        "pixtral {w}x{h} bit mismatch at c={c} idx={idx}"
+                    );
+                }
             }
         }
     }

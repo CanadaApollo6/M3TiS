@@ -1,0 +1,250 @@
+{
+  "schema": "zerolang-contract-v2",
+  "id": "m3tis/rgb_u8_to_norm_chw_f32",
+  "version": "0.1.0",
+  "target": "linux-x86_64",
+  "isa_profile": "zerolang-simd-v1",
+  "verification_mode": "self_verified",
+  "code_sha256": "sha256:506a6f4793222a3af1a315123310adc9ac5778c63e9fd7cd6455a133a4333764",
+  "code_bytes": 480,
+  "rodata": null,
+  "allowed_entry_offsets": [
+    0
+  ],
+  "abi": {
+    "params": [
+      {
+        "reg": "rdi",
+        "name": "src_rgb",
+        "kind": "ptr",
+        "access": "read",
+        "regions": [
+          "buf",
+          "rodata",
+          "scratch",
+          "arena",
+          "framebuf",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "param",
+          "reg": "rsi"
+        },
+        "align": 1,
+        "nullable": false
+      },
+      {
+        "reg": "rsi",
+        "name": "src_bytes",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 3072
+      },
+      {
+        "reg": "rdx",
+        "name": "dst_r",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "scratch",
+          "arena",
+          "framebuf",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "mul",
+          "a": {
+            "op": "param",
+            "reg": "r9"
+          },
+          "b": {
+            "op": "const",
+            "value": 4
+          }
+        },
+        "align": 4,
+        "nullable": false
+      },
+      {
+        "reg": "rcx",
+        "name": "dst_g",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "scratch",
+          "arena",
+          "framebuf",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "mul",
+          "a": {
+            "op": "param",
+            "reg": "r9"
+          },
+          "b": {
+            "op": "const",
+            "value": 4
+          }
+        },
+        "align": 4,
+        "nullable": false
+      },
+      {
+        "reg": "r8",
+        "name": "dst_b",
+        "kind": "ptr",
+        "access": "write",
+        "regions": [
+          "scratch",
+          "arena",
+          "framebuf",
+          "stack"
+        ],
+        "span_bytes": {
+          "op": "mul",
+          "a": {
+            "op": "param",
+            "reg": "r9"
+          },
+          "b": {
+            "op": "const",
+            "value": 4
+          }
+        },
+        "align": 4,
+        "nullable": false
+      },
+      {
+        "reg": "r9",
+        "name": "n_pixels",
+        "kind": "int",
+        "width": 64,
+        "signed": false,
+        "min": 0,
+        "max": 1024
+      },
+      {
+        "reg": "xmm0",
+        "name": "rescale",
+        "kind": "f32",
+        "finite_only": true
+      },
+      {
+        "reg": "xmm1",
+        "name": "m0",
+        "kind": "f32",
+        "finite_only": true
+      },
+      {
+        "reg": "xmm2",
+        "name": "m1",
+        "kind": "f32",
+        "finite_only": true
+      },
+      {
+        "reg": "xmm3",
+        "name": "m2",
+        "kind": "f32",
+        "finite_only": true
+      },
+      {
+        "reg": "xmm4",
+        "name": "is0",
+        "kind": "f32",
+        "finite_only": true
+      },
+      {
+        "reg": "xmm5",
+        "name": "is1",
+        "kind": "f32",
+        "finite_only": true
+      },
+      {
+        "reg": "xmm6",
+        "name": "is2",
+        "kind": "f32",
+        "finite_only": true
+      }
+    ],
+    "returns": [],
+    "clobbers": [
+      "rax",
+      "r10",
+      "r11",
+      "flags",
+      "xmm0",
+      "xmm1",
+      "xmm2",
+      "xmm3",
+      "xmm5",
+      "xmm6",
+      "xmm7",
+      "xmm8",
+      "xmm9",
+      "xmm10",
+      "xmm11",
+      "xmm12",
+      "xmm13",
+      "xmm14"
+    ],
+    "preserves": [
+      "rbx",
+      "rcx",
+      "rdx",
+      "rsi",
+      "rdi",
+      "rbp",
+      "rsp",
+      "r8",
+      "r9",
+      "r12",
+      "r13",
+      "r14",
+      "r15",
+      "xmm4",
+      "xmm15"
+    ],
+    "stack_bytes": 8,
+    "stack_align": 8
+  },
+  "memory": {
+    "side_effect_class": "mem_write",
+    "disjoint_pairs": [
+      [
+        "rdx",
+        "rdi"
+      ],
+      [
+        "rdx",
+        "rcx"
+      ],
+      [
+        "rdx",
+        "r8"
+      ],
+      [
+        "rcx",
+        "rdi"
+      ],
+      [
+        "rcx",
+        "r8"
+      ],
+      [
+        "r8",
+        "rdi"
+      ]
+    ],
+    "writes_only_declared_params": true
+  },
+  "termination": {
+    "kind": "bounded_loop",
+    "max_iterations": {
+      "op": "param",
+      "reg": "r9"
+    }
+  }
+}

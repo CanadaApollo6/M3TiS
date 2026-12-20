@@ -27,6 +27,8 @@ const BUNDLES: &[BundleSpec] = &[
     BundleSpec { dir: "json_scan_escape", symbol: "m3tis_zero_json_scan_escape" },
     BundleSpec { dir: "b64_decode_fast", symbol: "m3tis_zero_b64_decode_fast" },
     BundleSpec { dir: "rgba_to_rgb", symbol: "m3tis_zero_rgba_to_rgb" },
+    BundleSpec { dir: "hwc_f32_to_norm_chw", symbol: "m3tis_zero_hwc_f32_to_norm_chw" },
+    BundleSpec { dir: "rgb_u8_to_norm_chw_f32", symbol: "m3tis_zero_rgb_u8_to_norm_chw_f32" },
 ];
 
 fn main() {

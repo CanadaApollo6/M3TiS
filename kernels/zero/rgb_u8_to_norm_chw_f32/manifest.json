@@ -1,0 +1,15 @@
+{
+  "schema": "zerolang-manifest-v1",
+  "id": "m3tis/rgb_u8_to_norm_chw_f32",
+  "version": "0.1.0",
+  "files": {
+    "contract.json": "sha256:25a336ec8cf39fdf103702bba1ffe9924047aac0ceb16f7dae3ebb8926673ce9",
+    "intent.md": "sha256:5e82f3ee30dd6022865b7a73db20db590cf8163892d9a77f30eb9f64c19bab1e",
+    "tests/public.json": "sha256:f8c07a62d48dcd595509ed3ced3b133ae23d1e314d49cd84935f67720a31cb31",
+    "x86_64/code.bin": "sha256:506a6f4793222a3af1a315123310adc9ac5778c63e9fd7cd6455a133a4333764",
+    "x86_64/code.hex": "sha256:3fbe77611848adf5fd76bd36d1def43e6375f486a548861bbf014babcf2db92c",
+    "x86_64/convention.md": "sha256:6f51147592a7e9fc42f61dd8b688c60139839e5da777e86ba6c95490d85e0146",
+    "x86_64/proof-card.md": "sha256:7ba2a1fc72292e694a5dc709efaca4cde17a4ce8f3930828aeeef898c227ae67"
+  },
+  "bundle_digest": "sha256:c700bb6bf75bdd39d6dba42eb8a96610570dc51b14e313df6813aff2548d5e4f"
+}

@@ -546,6 +546,7 @@ impl Ernie55Ops {
     ) -> Result<()> {
         gate.matches(up)?;
         ensure(g.groups <= 65535, "too many expert groups")?;
+        ensure(x.ptr % 16 == 0, "MXFP4 inputs need 16-byte alignment")?;
         call!(
             self.mxfp4_moe_pf_gate_up_situ,
             s,
@@ -579,6 +580,7 @@ impl Ernie55Ops {
         out: Bf16,
     ) -> Result<()> {
         ensure(g.groups <= 65535, "too many expert groups")?;
+        ensure(mid.ptr % 16 == 0, "MXFP4 inputs need 16-byte alignment")?;
         call!(
             self.mxfp4_moe_pf_down,
             s,
@@ -3213,6 +3215,61 @@ mod tests {
             )
             .is_err()
         );
+        // Prefill wrappers also use vectorized uint4 loads and must reject 2-byte misaligned inputs.
+        let pf_slots = gpu.put(&[0i32]);
+        let pf_offs = gpu.put(&[0i32, 1i32]);
+        let pf_active = gpu.put(&[1i32]);
+        let pf_toks = gpu.put(&[0i32]);
+        let pf_wts = gpu.put(&[1.0f32]);
+        let pf_groups = ExpertGroups {
+            slots: pf_slots.v(),
+            offsets: pf_offs.v(),
+            active: pf_active.v(),
+            groups: 1,
+            routes: 1,
+        };
+        assert!(
+            op.mxfp4_moe_pf_gate_up_situ(
+                s,
+                xx.v().slice(1, k).unwrap(),
+                gmat,
+                umat,
+                pf_groups,
+                pf_toks.v(),
+                out.v(),
+                1
+            )
+            .is_err()
+        );
+        op.mxfp4_moe_pf_gate_up_situ(
+            s,
+            aligned,
+            gmat,
+            umat,
+            pf_groups,
+            pf_toks.v(),
+            out.v(),
+            1,
+        )
+        .unwrap();
+        gpu.check_b("mx_pf_n48", &out, &reference, 2e-6, 0.004);
+        let down = Slab::new(n, k, 1, 9);
+        let d_down = gpu.put(&down.bytes);
+        let dmat = down.matrix(&d_down);
+        let pf_out = gpu.zeros(n);
+        assert!(
+            op.mxfp4_moe_pf_down(
+                s,
+                xx.v().slice(1, k).unwrap(),
+                dmat,
+                pf_groups,
+                pf_wts.v(),
+                pf_out.v()
+            )
+            .is_err()
+        );
+        op.mxfp4_moe_pf_down(s, aligned, dmat, pf_groups, pf_wts.v(), pf_out.v())
+            .unwrap();
         assert!(
             op.situ_mul_bf16(s, xx.v(), xx.v(), xx.v(), k as _, 4., 25.)
                 .is_err()
