@@ -1401,7 +1401,7 @@ fn budget_expert_slots(
 
     let min_rh = (max_hot_layer + MAX_SPEC_INFLIGHT).max(32).min(hot_keys);
     let keep_hot_in_ram = favor_cold && vh < hot_keys;
-    let rh = if layer_lru {
+    let (rh, rc) = if layer_lru {
         // Fill coverage outside VRAM first, then back evictable VRAM weights.
         let hot_left = (hot_keys - vh) * hot_per_exp;
         let cold_left = (cold_keys - vc) * cold_per_exp;
@@ -1418,18 +1418,57 @@ fn budget_expert_slots(
         let useful = hot_keys
             .saturating_sub(if pin_first { pin_hot } else { 0 })
             .max(min_rh);
-        (hot_target as usize / hot_per_exp).clamp(min_rh, useful)
+        let rh = (hot_target as usize / hot_per_exp).clamp(min_rh, useful);
+        let rc = (ram_bytes.saturating_sub(rh * hot_per_exp) / cold_per_exp).clamp(min_rc, cold_keys);
+        (rh, rc)
     } else if keep_hot_in_ram {
-        hot_keys
+        let rh = hot_keys;
+        let rc = (ram_bytes.saturating_sub(rh * hot_per_exp) / cold_per_exp).clamp(min_rc, cold_keys);
+        (rh, rc)
     } else if let Some(width) = bounded_hot.filter(|_| vh == hot_keys) {
         // Cold-start reads land in RAM before upload. Leave slots for the active
         // demand and outstanding speculative reads, including prewarm batches.
-        (width + MAX_SPEC_INFLIGHT).min(hot_keys)
+        let rh = (width + MAX_SPEC_INFLIGHT).min(hot_keys);
+        let rc = (ram_bytes.saturating_sub(rh * hot_per_exp) / cold_per_exp).clamp(min_rc, cold_keys);
+        (rh, rc)
     } else {
-        let useful = (hot_keys - vh + max_hot_layer).clamp(min_rh, hot_keys);
-        ((ram_bytes as f64 * 0.65) as usize / hot_per_exp).clamp(min_rh, useful)
+        let uncov_hot = hot_keys.saturating_sub(vh).max(min_rh).min(hot_keys);
+        let uncov_cold = cold_keys.saturating_sub(vc).max(min_rc).min(cold_keys);
+        let uncov_bytes = uncov_hot
+            .saturating_mul(hot_per_exp)
+            .saturating_add(uncov_cold.saturating_mul(cold_per_exp));
+        if matches!(mode, SlotMode::LayerWide) && ram_bytes >= uncov_bytes {
+            // Full exclusive VRAM+RAM residency fits for both classes: guarantee 100% coverage
+            // of uncovered hot & cold keys first, then split surplus bytes across classes that
+            // actually evict from VRAM (so hot slack never starves cold below 100% or wastes RAM
+            // when all hot keys already fit in VRAM).
+            let surplus = ram_bytes - uncov_bytes;
+            let hot_slack_cap = if vh >= hot_keys { 0 } else { hot_keys - uncov_hot };
+            let want_h = if hot_slack_cap == 0 {
+                0
+            } else {
+                (surplus / 2).max(if surplus >= hot_per_exp + cold_per_exp {
+                    hot_per_exp
+                } else {
+                    0
+                })
+            };
+            let extra_h = (want_h / hot_per_exp).min(hot_slack_cap);
+            let mut rh = uncov_hot + extra_h;
+            let rem_c = ram_bytes.saturating_sub(rh * hot_per_exp);
+            let rc = (rem_c / cold_per_exp).clamp(uncov_cold, cold_keys);
+            let leftover = ram_bytes.saturating_sub(rh * hot_per_exp + rc * cold_per_exp);
+            if rh < hot_keys && leftover >= hot_per_exp {
+                rh = (rh + leftover / hot_per_exp).min(hot_keys);
+            }
+            (rh, rc)
+        } else {
+            let useful = (hot_keys - vh + max_hot_layer).clamp(min_rh, hot_keys);
+            let rh = ((ram_bytes as f64 * 0.65) as usize / hot_per_exp).clamp(min_rh, useful);
+            let rc = (ram_bytes.saturating_sub(rh * hot_per_exp) / cold_per_exp).clamp(min_rc, cold_keys);
+            (rh, rc)
+        }
     };
-    let rc = (ram_bytes.saturating_sub(rh * hot_per_exp) / cold_per_exp).clamp(min_rc, cold_keys);
     let (mut vram, mut ram) = ((vh, vc), (rh, rc));
     if let SlotMode::Bounded(width) = mode {
         let strides = (hot_per_exp, cold_per_exp);
@@ -2260,6 +2299,23 @@ impl TieredExpertPool {
     #[inline]
     pub fn ram_hot_cold_slots(&self) -> (usize, usize) {
         (self.ram_hot_slots, self.ram_cold_slots)
+    }
+
+    /// Returns `(live_hot, live_cold)` counts of non-pruned experts in each slot class.
+    pub fn live_hot_cold_counts(&self) -> (usize, usize) {
+        let mut hot = 0usize;
+        let mut cold = 0usize;
+        for (k, entry) in self.catalog.entries.iter().enumerate() {
+            if entry.is_pruned() {
+                continue;
+            }
+            if self.vram_cache.is_cold[k] {
+                cold += 1;
+            } else {
+                hot += 1;
+            }
+        }
+        (hot, cold)
     }
 
     #[inline]
@@ -3380,9 +3436,9 @@ impl TieredExpertPool {
                 }
                 self.k2_dirty = false;
             }
-            self.dev_map_dirty = false;
             self.copy_done.record(&self.copy_stream)?;
             compute_stream.wait(&self.copy_done)?;
+            self.dev_map_dirty = false;
         } else {
             // Protect any active CPU-offloaded RAM keys so subsequent `start_spec_prefetch` cannot evict them!
             if !extra_ram_protect.is_empty() {
@@ -3670,6 +3726,15 @@ impl TieredExpertPool {
         if self.has_prev_compute {
             self.copy_stream.wait(&self.prev_compute_done)?;
             self.has_prev_compute = false;
+        }
+        // Wait for any stage-ring waves left armed by exclusive decode before reusing `pf_stage_*`.
+        for b in 0..PF_RING_BUFS {
+            if self.pf_compute_armed[b] {
+                self.copy_stream.wait(&self.pf_compute_done[b])?;
+            }
+            if self.pf_copy_armed[b] {
+                self.pf_copy_done[b].synchronize()?;
+            }
         }
         // Also ensure all Tier-1 VRAM experts' scales are already mirrored (no-op if prewarmed)
         self.pf_copy_armed = [false; PF_RING_BUFS];
@@ -4510,6 +4575,18 @@ impl TieredExpertPool {
         active_keys: &[usize],
         scales: &mut scales::Exl3ScaleBank,
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        self.prepare_exclusive_demand_counted(compute_stream, active_keys, scales, true)
+    }
+
+    /// Same as [`Self::prepare_exclusive_demand`], with `count_hits = false` for callers that
+    /// already tallied per-occurrence `expert_hits` before deduplicating `active_keys`.
+    pub fn prepare_exclusive_demand_counted(
+        &mut self,
+        compute_stream: &Stream,
+        active_keys: &[usize],
+        scales: &mut scales::Exl3ScaleBank,
+        count_hits: bool,
+    ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
         self.ensure_live_keys(active_keys)?;
         self.vram_cache.release();
         self.vram_cache.protect(active_keys)?;
@@ -4517,7 +4594,7 @@ impl TieredExpertPool {
         let mut ram_misses = Vec::with_capacity(active_keys.len());
         let mut need_fence = self.bg_copy_pending;
         for &key in active_keys {
-            if key < self.expert_hits.len() {
+            if count_hits && key < self.expert_hits.len() {
                 self.expert_hits[key] += 1;
                 self.zipf_hits[key] += 1;
             }
@@ -4588,27 +4665,53 @@ impl TieredExpertPool {
             let Some((vticket, victim_opt)) = self.vram_cache.reserve_if_hotter(k_in, in_hits, &self.expert_hits)? else {
                 continue;
             };
-            if !did_copy {
-                if self.has_prev_compute {
-                    self.copy_stream.wait(&self.prev_compute_done)?;
+            // `reserve_if_hotter` mutated `vram_cache` (possibly evicting `victim_opt`), so GPU
+            // `dev_map` is dirty immediately — even if this first candidate or the final upload fails.
+            self.dev_map_dirty = true;
+            let mut pending_rticket: Option<Ticket> = None;
+            let step_res: Result<(), Box<dyn std::error::Error>> = (|| {
+                if !did_copy {
+                    if self.has_prev_compute {
+                        self.copy_stream.wait(&self.prev_compute_done)?;
+                    }
+                    did_copy = true;
                 }
-                did_copy = true;
-            }
-            if let Some(k_vic) = victim_opt {
-                if self.ram_cache.peek(k_vic).is_none() {
-                    // Guaranteed free RAM slot because `has_free_slot_for` was checked above
-                    // (for uniform packs all slots are hot; for mixed packs check `k_vic` too).
-                    if self.ram_cache.has_free_slot_for(k_vic) {
+                if let Some(k_vic) = victim_opt {
+                    if self.ram_cache.peek(k_vic).is_none() && self.ram_cache.has_free_slot_for(k_vic) {
                         if let Some((rticket, ram_ev)) = self.ram_cache.reserve_evict(k_vic, true)? {
                             debug_assert!(ram_ev.is_none());
+                            pending_rticket = Some(rticket);
                             self.enqueue_dtoh(k_vic, vticket.slot, rticket.slot)?;
                             self.ram_cache.publish(rticket)?;
+                            pending_rticket = None;
                         }
                     }
                 }
+                self.enqueue_htod(k_in, src_rslot, vticket.slot)?;
+                if self.k2_dirty {
+                    for p in 0..3 {
+                        unsafe {
+                            self.copy_stream.htod_async(
+                                self.d_k2[p].at(vticket.slot * 4),
+                                self.h_k2[p].as_ptr().add(vticket.slot * 4),
+                                4,
+                            )?;
+                        }
+                    }
+                    self.k2_dirty = false;
+                }
+                scales.sync_slot_async(&self.copy_stream, k_in, vticket.slot)?;
+                Ok(())
+            })();
+            if let Err(e) = step_res {
+                let _ = self.copy_stream.synchronize();
+                if let Some(rt) = pending_rticket {
+                    let _ = self.ram_cache.abort(rt);
+                }
+                let _ = self.vram_cache.abort(vticket);
+                self.ram_cache.release();
+                return Err(e);
             }
-            self.enqueue_htod(k_in, src_rslot, vticket.slot)?;
-            scales.sync_slot_async(&self.copy_stream, k_in, vticket.slot)?;
             self.vram_cache.publish(vticket)?;
             self.stats.ram_hits += 1;
             self.stats.vram_misses += 1;
@@ -4640,18 +4743,9 @@ impl TieredExpertPool {
                     self.vram_cache.map_slice().len() * std::mem::size_of::<i32>(),
                 )?;
             }
-            if self.k2_dirty {
-                let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
-                for p in 0..3 {
-                    unsafe {
-                        self.copy_stream.htod_async(self.d_k2[p].ptr(), self.h_k2[p].as_ptr(), k2_bytes)?;
-                    }
-                }
-                self.k2_dirty = false;
-            }
-            self.dev_map_dirty = false;
             self.copy_done.record(&self.copy_stream)?;
             compute_stream.wait(&self.copy_done)?;
+            self.dev_map_dirty = false;
         }
 
         Ok((promoted, stream_keys))
@@ -5251,5 +5345,55 @@ mod tests {
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn mixed_full_exclusive_residency_does_not_starve_cold_ram() {
+        // Exact GLM-5.3-Flash REAP 50% mixed 3b/2b geometry (42 layers: 2,382 hot @ 9 MiB, 3,666 cold @ 6 MiB)
+        let mut hot_by_layer = vec![56usize; 42];
+        for i in 0..30 {
+            hot_by_layer[i] = 57;
+        }
+        let mut cold_by_layer = vec![87usize; 42];
+        for i in 0..12 {
+            cold_by_layer[i] = 88;
+        }
+        let hot_keys: usize = hot_by_layer.iter().sum();
+        let cold_keys: usize = cold_by_layer.iter().sum();
+        assert_eq!(hot_keys, 2382);
+        assert_eq!(cold_keys, 3666);
+
+        let hot_per_exp = 9 * (1 << 20);
+        let cold_per_exp = 6 * (1 << 20);
+        let vram_bytes = (11.4 * GIB as f64) as usize;
+        let ram_bytes = (31.7 * GIB as f64) as usize;
+
+        let b = budget_expert_slots(
+            &hot_by_layer,
+            &cold_by_layer,
+            hot_per_exp,
+            cold_per_exp,
+            vram_bytes,
+            ram_bytes,
+            SlotMode::LayerWide,
+        );
+        assert!(
+            b.vram.0 + b.ram.0 > hot_keys,
+            "hot class should fit 100% + swap slack: vh={} rh={} live={}",
+            b.vram.0,
+            b.ram.0,
+            hot_keys
+        );
+        assert!(
+            b.vram.1 + b.ram.1 > cold_keys,
+            "cold class should fit 100% + swap slack: vc={} rc={} live={}",
+            b.vram.1,
+            b.ram.1,
+            cold_keys
+        );
+        assert!(
+            b.ram.0 * hot_per_exp + b.ram.1 * cold_per_exp <= ram_bytes,
+            "RAM budget must not overshoot"
+        );
     }
 }

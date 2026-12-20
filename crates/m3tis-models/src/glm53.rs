@@ -1150,6 +1150,9 @@ pub struct Glm53State {
     d_w2_mapped: DeviceBuf,     // [max_verify, 9] i32
     h_w2_wts: PinnedHostBuf,    // [max_verify, 9] f32
     d_w2_wts: DeviceBuf,        // [max_verify, 9] f32
+    h_st_mapped: [PinnedHostBuf; 2], // [max_verify, 9] i32 (exclusive RAM stage-stream double buffer)
+    h_st_wts: [PinnedHostBuf; 2],    // [max_verify, 9] f32
+    stage_buf: usize,
     // Scratch Vecs on CPU (zero alloc in hot loop)
     active_keys: Vec<usize>,
     strict_keys: Vec<usize>,
@@ -1416,6 +1419,14 @@ impl Glm53State {
         let d_w2_mapped = ctx.alloc_device(max_verify * slots * 4)?;
         let h_w2_wts = ctx.alloc_pinned(max_verify * slots * 4)?;
         let d_w2_wts = ctx.alloc_device(max_verify * slots * 4)?;
+        let h_st_mapped = [
+            ctx.alloc_pinned(max_verify * slots * 4)?,
+            ctx.alloc_pinned(max_verify * slots * 4)?,
+        ];
+        let h_st_wts = [
+            ctx.alloc_pinned(max_verify * slots * 4)?,
+            ctx.alloc_pinned(max_verify * slots * 4)?,
+        ];
         let pf = if pf_max_rows > 0 {
             Some(PfState::alloc(ctx, cfg, pf_max_rows.min(max_ctx), max_rows, has_drafter)?)
         } else {
@@ -1570,6 +1581,9 @@ impl Glm53State {
             d_w2_mapped,
             h_w2_wts,
             d_w2_wts,
+            h_st_mapped,
+            h_st_wts,
+            stage_buf: 0,
             active_keys: Vec::with_capacity(288),
             strict_keys: Vec::with_capacity(64),
             gpu_keys: Vec::with_capacity(288),
@@ -1659,6 +1673,7 @@ pub struct Glm53Model {
     pub load_summary: LoadSummary,
     pub decode_prof: DecodeProf,
     pub(crate) reap_profile: Option<m3tis_format::reap::ReapProfile>,
+    pub all_experts_in_vram_plus_ram: bool,
 }
 
 /// Milestone 7 Self-Calibrating Wall-Clock `tok/s` Adaptive DFlash2 Controller:
@@ -4014,16 +4029,30 @@ impl Glm53Model {
             }
         }
 
-        // 8. Optional Boot Exclusive Tier-1 VRAM + Tier-2 RAM Pre-Warming (~2.5-6s sequential NVMe load of top Zipf experts!)
-        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if opts.prewarm_vram {
-            pool.prewarm_vram(&compute_stream, &mut scales, opts.prewarm_cold, opts.prewarm_ram)?
+        // 8. Boot Exclusive Tier-1 VRAM + Tier-2 RAM Pre-Warming (auto-enabled when 100% of live
+        //    hot & cold experts fit exclusively in VRAM ∪ RAM, unlocking 0-disk-miss exclusive decode!).
+        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
+        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
+        let (live_hot, live_cold) = pool.live_hot_cold_counts();
+        let live_experts = live_hot + live_cold;
+        let fits_all_vram = vram_hot_slots >= live_hot && vram_cold_slots >= live_cold;
+        let fits_vram_plus_ram = !fits_all_vram
+            && vram_hot_slots + ram_hot_slots >= live_hot
+            && vram_cold_slots + ram_cold_slots >= live_cold;
+        let do_prewarm_vram = opts.prewarm_vram || fits_all_vram || fits_vram_plus_ram;
+        let do_prewarm_cold = opts.prewarm_cold || fits_all_vram || fits_vram_plus_ram;
+        let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && !fits_all_vram;
+        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if do_prewarm_vram {
+            pool.prewarm_vram(&compute_stream, &mut scales, do_prewarm_cold, do_prewarm_ram)?
         } else {
             (0, 0, 0.0)
         };
+        let all_experts_in_vram_plus_ram = fits_vram_plus_ram
+            && do_prewarm_cold
+            && do_prewarm_ram
+            && (prewarm_loaded + prewarm_ram_loaded == live_experts);
 
         let expert_vram_mib = pool.expert_vram_bytes() as f64 / (1024.0 * 1024.0);
-        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
-        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
         let load_summary = LoadSummary {
             load_secs: t0.elapsed().as_secs_f64(),
             dense_vram_mib: dense_vram_bytes as f64 / (1024.0 * 1024.0),
@@ -4139,6 +4168,7 @@ impl Glm53Model {
             load_summary,
             decode_prof: DecodeProf::default(),
             reap_profile: None,
+            all_experts_in_vram_plus_ram,
         };
         Ok((model, state))
     }
@@ -4202,7 +4232,11 @@ impl Glm53Model {
             .into());
         }
         let has_dr = self.drafter.is_some();
-        if (tokens.len() > 1 || self.reap_profile.is_some()) && state.pf.is_some() {
+        if (tokens.len() > 1
+            || self.reap_profile.is_some()
+            || (force_prefill && self.all_experts_in_vram_plus_ram))
+            && state.pf.is_some()
+        {
             let pf_max = state.pf.as_ref().unwrap().max_rows;
             let total_chunks = (tokens.len() + pf_max - 1) / pf_max;
             let t_all = Instant::now();
@@ -6737,7 +6771,8 @@ impl Glm53Model {
 
                             // 2. Milestone 7 Lever 2 speculative lookahead router (L+1 and optional L+2 on the SAME event sync!):
                             //    Enabled for BOTH `spec_prefetch_p > 0` (exact) AND mandatory Rank-0 lookahead on `warp` (`nvme_strict_k > 0`)!
-                            let do_spec = is_decode_step
+                            let do_spec = !self.all_experts_in_vram_plus_ram
+                                && is_decode_step
                                 && opts.lookahead_depth > 0
                                 && (opts.spec_prefetch_p > 0 || opts.nvme_strict_k > 0)
                                 && l + 1 < self.layers.len()
@@ -7251,7 +7286,270 @@ impl Glm53Model {
                                 codebook: Codebook::Mcg,
                             };
 
-                            if use_split_wave {
+                            let use_exclusive_zero_nvme = self.all_experts_in_vram_plus_ram
+                                && use_split_wave
+                                && self.reap_profile.is_none()
+                                && self.pool.can_demand(&st.active_keys);
+
+                            if use_exclusive_zero_nvme {
+                                // Fast Path B: Exclusive Zero-NVMe Split-Wave + Zero-Eviction Stage-Stream!
+                                // 100% of live hot & cold experts reside exclusively in `VRAM ∪ RAM` (`NVMe = 0` forever!).
+                                // - Wave 1 computes VRAM-resident hits + shared expert immediately.
+                                // - Wave 2 promotes genuinely hotter RAM misses via exclusive `DtoH(victim) + HtoD(key)` swap.
+                                // - Wave 3 streams remaining RAM misses straight through double-buffered `pf_stage_vram`
+                                //   with zero VRAM eviction and zero disk I/O.
+                                let (vram_hits, ram_misses) = self.pool.prepare_exclusive_demand_counted(
+                                    &self.compute_stream,
+                                    &st.active_keys,
+                                    &mut self.scales,
+                                    false,
+                                )?;
+                                let mut has_accum = false;
+                                let skip_v = vram_slots as i32;
+                                if !vram_hits.is_empty() {
+                                    {
+                                        let w1_p = &mut st.h_w1_mapped.as_i32_mut()[..rows * slots];
+                                        let w1_w = &mut st.h_wts_gpu.as_f32_mut()[..rows * slots];
+                                        for r in 0..rows {
+                                            for k_rank in 0..self.cfg.top_k {
+                                                let idx_s = r * slots + k_rank;
+                                                let p = hp[idx_s];
+                                                let w = hw[idx_s];
+                                                if p >= 0 && (p as usize) < e_cnt && w != 0.0 {
+                                                    let k = base_key + (p as usize);
+                                                    if let Some(vslot) = self.pool.vram_cache.peek(k) {
+                                                        w1_p[idx_s] = vslot as i32;
+                                                        w1_w[idx_s] = w;
+                                                        continue;
+                                                    }
+                                                }
+                                                w1_p[idx_s] = skip_v;
+                                                w1_w[idx_s] = 0.0;
+                                            }
+                                            let sh_idx = r * slots + self.cfg.top_k;
+                                            w1_p[sh_idx] = skip_v;
+                                            w1_w[sh_idx] = hw[sh_idx];
+                                        }
+                                    }
+                                    unsafe {
+                                        self.compute_stream.htod_async(
+                                            st.d_mapped.ptr(),
+                                            st.h_w1_mapped.as_ptr(),
+                                            rows * slots * 4,
+                                        )?;
+                                        self.compute_stream.htod_async(
+                                            st.d_wts_renorm.ptr(),
+                                            st.h_wts_gpu.as_ptr(),
+                                            rows * slots * 4,
+                                        )?;
+                                    }
+                                    self.exl3.run_moe_ext(
+                                        &self.compute_stream,
+                                        &view,
+                                        &st.exl3_sc,
+                                        st.normed.ptr(),
+                                        d,
+                                        InputDType::Bf16,
+                                        st.d_mapped.ptr(),
+                                        st.d_wts_renorm.ptr(),
+                                        st.branch.ptr(),
+                                        rows,
+                                        slots,
+                                        true,
+                                        vram_hits.len(),
+                                        false,
+                                    )?;
+                                    has_accum = true;
+                                }
+
+                                let (promoted, stream_keys) = match self.pool.finish_exclusive_promote(
+                                    &self.compute_stream,
+                                    &ram_misses,
+                                    12,
+                                    1,
+                                    &mut self.scales,
+                                ) {
+                                    Ok(res) => res,
+                                    Err(e) => {
+                                        self.all_experts_in_vram_plus_ram = false;
+                                        return Err(e);
+                                    }
+                                };
+                                if let Some(t) = tp_dem {
+                                    self.decode_prof.demand_secs += t.elapsed().as_secs_f64();
+                                }
+                                let tp_exl3 = if do_prof { Some(Instant::now()) } else { None };
+                                if !promoted.is_empty() {
+                                    let include_shared = !has_accum;
+                                    {
+                                        let w2_p = &mut st.h_w2_mapped.as_i32_mut()[..rows * slots];
+                                        let w2_w = &mut st.h_w2_wts.as_f32_mut()[..rows * slots];
+                                        for r in 0..rows {
+                                            for k_rank in 0..self.cfg.top_k {
+                                                let idx_s = r * slots + k_rank;
+                                                let p = hp[idx_s];
+                                                let w = hw[idx_s];
+                                                if p >= 0 && (p as usize) < e_cnt && w != 0.0 {
+                                                    let k = base_key + (p as usize);
+                                                    if promoted.contains(&k) {
+                                                        w2_p[idx_s] = self
+                                                            .pool
+                                                            .vram_cache
+                                                            .peek(k)
+                                                            .map_or(skip_v, |s| s as i32);
+                                                        w2_w[idx_s] = w;
+                                                        continue;
+                                                    }
+                                                }
+                                                w2_p[idx_s] = skip_v;
+                                                w2_w[idx_s] = 0.0;
+                                            }
+                                            let sh_idx = r * slots + self.cfg.top_k;
+                                            w2_p[sh_idx] = skip_v;
+                                            w2_w[sh_idx] = if include_shared { hw[sh_idx] } else { 0.0 };
+                                        }
+                                    }
+                                    unsafe {
+                                        self.compute_stream.htod_async(
+                                            st.d_w2_mapped.ptr(),
+                                            st.h_w2_mapped.as_ptr(),
+                                            rows * slots * 4,
+                                        )?;
+                                        self.compute_stream.htod_async(
+                                            st.d_w2_wts.ptr(),
+                                            st.h_w2_wts.as_ptr(),
+                                            rows * slots * 4,
+                                        )?;
+                                    }
+                                    self.exl3.run_moe_ext(
+                                        &self.compute_stream,
+                                        &view,
+                                        &st.exl3_sc,
+                                        st.normed.ptr(),
+                                        d,
+                                        InputDType::Bf16,
+                                        st.d_w2_mapped.ptr(),
+                                        st.d_w2_wts.ptr(),
+                                        st.branch.ptr(),
+                                        rows,
+                                        slots,
+                                        true,
+                                        promoted.len(),
+                                        has_accum,
+                                    )?;
+                                    has_accum = true;
+                                }
+                                // Fence all `vram_slabs` reads (Wave 1 + Wave 2) before Layer L+1 promotions.
+                                self.pool.mark_compute_done(&self.compute_stream)?;
+
+                                if !stream_keys.is_empty() {
+                                    let stage_view = Exl3ExpertsView {
+                                        gt_ptrs: self.pool.pf_stage_ptr_table(0),
+                                        ut_ptrs: self.pool.pf_stage_ptr_table(1),
+                                        dt_ptrs: self.pool.pf_stage_ptr_table(2),
+                                        k2_g: self.pool.pf_stage_k2_ptr(0),
+                                        k2_u: self.pool.pf_stage_k2_ptr(1),
+                                        k2_d: self.pool.pf_stage_k2_ptr(2),
+                                        suh_g: self.scales.pf_vram_ptr(0),
+                                        suh_u: self.scales.pf_vram_ptr(1),
+                                        svh_g: self.scales.pf_vram_ptr(2),
+                                        svh_u: self.scales.pf_vram_ptr(3),
+                                        suh_d: self.scales.pf_vram_ptr(4),
+                                        svh_d: self.scales.pf_vram_ptr(5),
+                                        experts: PF_SCALE_SLOTS,
+                                        dims: d,
+                                        inter: self.cfg.moe_inter,
+                                        swiglu_limit: self.cfg.swiglu_limit,
+                                        up_limit: 0.0,
+                                        act_mode: 0,
+                                        codebook: Codebook::Mcg,
+                                    };
+                                    let skip_s = PF_SCALE_SLOTS as i32;
+                                    for (chunk_idx, chunk) in stream_keys.chunks(8).enumerate() {
+                                        if chunk_idx >= 2 {
+                                            self.compute_stream.synchronize()?;
+                                        }
+                                        let buf = st.stage_buf & 1;
+                                        st.stage_buf ^= 1;
+                                        self.pool.pf_stage_htod_wave(
+                                            &self.compute_stream,
+                                            buf,
+                                            chunk,
+                                            true,
+                                            &self.scales,
+                                        )?;
+                                        let slot_base = buf * 8;
+                                        let include_shared = !has_accum;
+                                        {
+                                            let sp = &mut st.h_st_mapped[buf].as_i32_mut()[..rows * slots];
+                                            let sw = &mut st.h_st_wts[buf].as_f32_mut()[..rows * slots];
+                                            for r in 0..rows {
+                                                for k_rank in 0..self.cfg.top_k {
+                                                    let idx_s = r * slots + k_rank;
+                                                    let p = hp[idx_s];
+                                                    let w = hw[idx_s];
+                                                    if p >= 0 && (p as usize) < e_cnt && w != 0.0 {
+                                                        let k = base_key + (p as usize);
+                                                        if let Some(pos) = chunk.iter().position(|&ck| ck == k) {
+                                                            sp[idx_s] = (slot_base + pos) as i32;
+                                                            sw[idx_s] = w;
+                                                            continue;
+                                                        }
+                                                    }
+                                                    sp[idx_s] = skip_s;
+                                                    sw[idx_s] = 0.0;
+                                                }
+                                                let sh_idx = r * slots + self.cfg.top_k;
+                                                sp[sh_idx] = skip_s;
+                                                sw[sh_idx] = if include_shared { hw[sh_idx] } else { 0.0 };
+                                            }
+                                        }
+                                        unsafe {
+                                            self.compute_stream.htod_async(
+                                                st.d_mapped.ptr(),
+                                                st.h_st_mapped[buf].as_ptr(),
+                                                rows * slots * 4,
+                                            )?;
+                                            self.compute_stream.htod_async(
+                                                st.d_wts_renorm.ptr(),
+                                                st.h_st_wts[buf].as_ptr(),
+                                                rows * slots * 4,
+                                            )?;
+                                        }
+                                        self.exl3.run_moe_ext(
+                                            &self.compute_stream,
+                                            &stage_view,
+                                            &st.exl3_sc,
+                                            st.normed.ptr(),
+                                            d,
+                                            InputDType::Bf16,
+                                            st.d_mapped.ptr(),
+                                            st.d_wts_renorm.ptr(),
+                                            st.branch.ptr(),
+                                            rows,
+                                            slots,
+                                            true,
+                                            chunk.len(),
+                                            has_accum,
+                                        )?;
+                                        self.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
+                                        has_accum = true;
+                                    }
+                                }
+                                if !has_accum {
+                                    self.compute_stream.dtod_async(
+                                        st.branch.ptr(),
+                                        st.sh_out.ptr(),
+                                        rows * d * 4,
+                                    )?;
+                                }
+                                if let Some(t) = tp_exl3 {
+                                    self.compute_stream.synchronize()?;
+                                    self.decode_prof.exl3_secs += t.elapsed().as_secs_f64();
+                                }
+                            } else if use_split_wave {
+                                // Fail closed: destructive VRAM eviction invalidates exclusive VRAM ∪ RAM residency.
+                                self.all_experts_in_vram_plus_ram = false;
                                 // Milestone 8 Split-Wave Resident-First Async EXL3 MoE:
                                 // Wave 1 computes shared_expert + ALL already-VRAM-resident experts IMMEDIATELY
                                 // while copy_stream (23.5 GB/s PCIe) + io_uring (6.75 GB/s NVMe) stream missing
@@ -7466,6 +7764,8 @@ impl Glm53Model {
                                     }
                                 }
                             } else {
+                                // Fail closed: destructive VRAM eviction invalidates exclusive VRAM ∪ RAM residency.
+                                self.all_experts_in_vram_plus_ram = false;
                                 if use_cpu_hybrid {
                                     // Execute NVMe + PCIe HtoD for GPU keys while leasing CPU keys in Tier-2 RAM!
                                     self.pool.demand_with_scales_hybrid(
@@ -7590,6 +7890,8 @@ impl Glm53Model {
                             // 6. Focused Async L+1 Rank-0 RAM->VRAM Pre-Promotion + Low-Noise NVMe Lookahead!
                             //    Runs AFTER launching Layer L GPU MoE and BEFORE `mark_compute_done()` so
                             //    copy_stream & prefetch_ring overlap 100% with Layer L MoE + Layer L+1 Attention!
+                            //    (Exclusive Zero-NVMe path already fenced `mark_compute_done` above and has no NVMe.)
+                            if !use_exclusive_zero_nvme {
                             let tp_spec = if do_prof { Some(Instant::now()) } else { None };
                             if do_spec {
                                 st.spec_keys.clear();
@@ -7680,6 +7982,7 @@ impl Glm53Model {
                                 self.decode_prof.spec_secs += t.elapsed().as_secs_f64();
                             }
                             self.pool.mark_compute_done(&self.compute_stream)?;
+                            }
                         }
                     }
                 }
@@ -9287,6 +9590,9 @@ impl Glm53Model {
             st.warp_heal_steps = 1;
         }
         if !st.warp_missing.is_empty() {
+            // Opt-in `--zero-stall` background VRAM promotion evicts without DtoH writeback,
+            // so disarm exclusive VRAM ∪ RAM mode cleanly before promoting.
+            self.all_experts_in_vram_plus_ram = false;
             st.warp_missing.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
             st.spec_keys.clear();
             for &(gk, _) in st.warp_missing.iter().take(48) {
@@ -9649,6 +9955,7 @@ mod tests {
             load_summary,
             decode_prof: DecodeProf::default(),
             reap_profile: None,
+            all_experts_in_vram_plus_ram: false,
         };
         (model, guard)
     }
@@ -10252,5 +10559,203 @@ mod tests {
         assert_eq!(lin_preds[0], serial[4]);
         assert_eq!(lin_preds[1], serial[5]);
         model.commit_verify(&mut st_spec, lin_toks.len(), 2).unwrap();
+    }
+
+    #[test]
+    fn gpu_glm53_exclusive_vram_plus_ram_zero_disk_and_exact_parity() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let (mut ref_model, _ref_guard) = build_synthetic_model(&ctx);
+        let (mut excl_model, excl_guard) = build_synthetic_model(&ctx);
+        let cfg = ref_model.cfg;
+        let total_routed = cfg.moe_layers() * cfg.num_experts; // 48
+
+        // Re-open `excl_model.pool` with strictly 16 VRAM slots (< 48 live) + 32 RAM slots (0 swap
+        // slack), forcing Wave-3 `pf_stage_htod_wave` decode staging on serial decode and verify!
+        let per_exp = excl_model.pool.catalog.entries[0].total_disk_bytes();
+        let vram_gib = (16 * per_exp) as f64 / ((1u64 << 30) as f64);
+        let ram_gib = (32 * per_exp) as f64 / ((1u64 << 30) as f64);
+        let mut pool = TieredExpertPool::open(
+            &ctx,
+            &excl_guard.0,
+            vram_gib,
+            ram_gib,
+            EvictionPolicy::TwoQLfu,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pool.vram_slots(), 16);
+        let (vh, vc) = pool.vram_hot_cold_slots();
+        let (rh, rc) = pool.ram_hot_cold_slots();
+        let (lh, lc) = pool.live_hot_cold_counts();
+        assert_eq!((lh, lc), (total_routed, 0));
+        assert_eq!((vh, rh), (16, 32));
+        assert!(vh + rh >= lh && vc + rc >= lc);
+        let (exl3_ptr_tables, _) = pool
+            .build_exl3_slot_tables(&ctx, &excl_model.compute_stream, 6)
+            .unwrap();
+        let mut scales = Exl3ScaleBank::alloc(
+            &ctx,
+            total_routed,
+            pool.vram_slots(),
+            cfg.hidden,
+            cfg.moe_inter,
+        )
+        .unwrap();
+        let f16_pat: [u16; 4] = [0x3000, 0xb000, 0x3100, 0xb100];
+        for gk in 0..total_routed {
+            for s in 0..m3tis_cache::scales::NUM_SCALES {
+                let dst = unsafe { scales.ram_scale_mut(s, gk) };
+                for (j, chunk) in dst.chunks_exact_mut(2).enumerate() {
+                    chunk.copy_from_slice(&f16_pat[(gk + s + j) & 3].to_le_bytes());
+                }
+            }
+        }
+        let (v_loaded, r_loaded, _) = pool
+            .prewarm_vram(&excl_model.compute_stream, &mut scales, true, true)
+            .unwrap();
+        assert_eq!(v_loaded, 16);
+        assert_eq!(r_loaded, 32);
+        assert_eq!(v_loaded + r_loaded, total_routed);
+        excl_model.compute_stream.synchronize().unwrap();
+        excl_model.pool = pool;
+        excl_model.scales = scales;
+        excl_model.exl3_ptr_tables = exl3_ptr_tables;
+        excl_model.all_experts_in_vram_plus_ram = true;
+
+        let disk_before = excl_model.pool.stats.disk_misses;
+        let bytes_before = excl_model.pool.stats.disk_bytes;
+
+        let opts = ForwardOpts::default();
+        let mut st_ref = Glm53State::alloc(&ctx, &ref_model.compute_stream, &cfg, 128, 16, 32, false, false).unwrap();
+        let mut st_exc = Glm53State::alloc(&ctx, &excl_model.compute_stream, &cfg, 128, 16, 32, false, false).unwrap();
+
+        let assert_logits_close = |a: &[f32], b: &[f32], label: &str| {
+            assert_eq!(a.len(), b.len());
+            let mut max_diff = 0.0f32;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                assert!(x.is_finite() && y.is_finite(), "{label}: non-finite logit");
+                max_diff = max_diff.max((x - y).abs());
+            }
+            assert!(max_diff < 1e-3, "{label}: max logit diff {max_diff} >= 1e-3");
+            let arg_a = a.iter().enumerate().max_by(|u, v| u.1.total_cmp(v.1)).unwrap().0;
+            let arg_b = b.iter().enumerate().max_by(|u, v| u.1.total_cmp(v.1)).unwrap().0;
+            assert_eq!(arg_a, arg_b, "{label}: greedy argmax mismatch ({arg_a} vs {arg_b})");
+        };
+
+        // 1. Streaming prefill + 1-token `force_prefill` prefix-cache suffix (S1 regression)
+        let prompt = [3i32, 7, 11, 19, 23, 29];
+        let l_ref = ref_model.forward(&mut st_ref, &prompt, opts).unwrap();
+        let l_exc = excl_model.forward(&mut st_exc, &prompt, opts).unwrap();
+        assert_logits_close(&l_ref, &l_exc, "prefill #1");
+
+        let l_ref_suf = ref_model.forward_inner(&mut st_ref, &[31], opts, true).unwrap();
+        let l_exc_suf = excl_model.forward_inner(&mut st_exc, &[31], opts, true).unwrap();
+        assert_logits_close(&l_ref_suf, &l_exc_suf, "1-token force_prefill suffix");
+        assert!(
+            excl_model.all_experts_in_vram_plus_ram,
+            "1-token force_prefill suffix must stay on streaming prefill and keep exclusive mode armed"
+        );
+
+        // 2. Serial decode steps: verify exact single hit-counting (S2) and real decode RAM staging (S6)
+        let ram_hits_after_pf = excl_model.pool.stats.ram_hits;
+        let mut tok = l_ref_suf.iter().enumerate().max_by(|u, v| u.1.total_cmp(v.1)).unwrap().0 as i32;
+        for step in 0..6 {
+            let hits_before: u64 = excl_model.pool.expert_hits.iter().sum();
+            let lr = ref_model.forward(&mut st_ref, &[tok], opts).unwrap();
+            let le = excl_model.forward(&mut st_exc, &[tok], opts).unwrap();
+            let hits_delta = excl_model.pool.expert_hits.iter().sum::<u64>() - hits_before;
+            assert_eq!(
+                hits_delta,
+                (cfg.moe_layers() * cfg.top_k) as u64,
+                "serial decode step {step} must count each routed expert once (no double counting)"
+            );
+            assert_logits_close(&lr, &le, &format!("decode step {step}"));
+            tok = lr.iter().enumerate().max_by(|u, v| u.1.total_cmp(v.1)).unwrap().0 as i32;
+        }
+        assert!(
+            excl_model.pool.stats.ram_hits > ram_hits_after_pf,
+            "zero-slack 16+32 pool must exercise Wave-3 decode RAM staging"
+        );
+
+        // 3. Multi-row verify steps (4 rows => up to 16 active slots <= 16 VRAM slots, exercising Wave-3 verify staging)
+        let ram_hits_before_verify = excl_model.pool.stats.ram_hits;
+        for vstep in 0..3 {
+            let vtoks = [
+                (tok + vstep) % (cfg.vocab as i32),
+                (tok + vstep + 1) % (cfg.vocab as i32),
+                (tok + vstep + 2) % (cfg.vocab as i32),
+                (tok + vstep + 3) % (cfg.vocab as i32),
+            ];
+            ref_model
+                .forward_chunk_tree(&mut st_ref, &vtoks, opts, ChunkMode::Verify, false, true, None, None)
+                .unwrap();
+            excl_model
+                .forward_chunk_tree(&mut st_exc, &vtoks, opts, ChunkMode::Verify, false, true, None, None)
+                .unwrap();
+            let mut ref_bytes = vec![0u8; vtoks.len() * cfg.vocab * 4];
+            let mut exc_bytes = vec![0u8; vtoks.len() * cfg.vocab * 4];
+            unsafe {
+                ref_model.compute_stream.dtoh_async(ref_bytes.as_mut_ptr(), st_ref.d_logits.ptr(), ref_bytes.len()).unwrap();
+                excl_model.compute_stream.dtoh_async(exc_bytes.as_mut_ptr(), st_exc.d_logits.ptr(), exc_bytes.len()).unwrap();
+            }
+            ref_model.compute_stream.synchronize().unwrap();
+            excl_model.compute_stream.synchronize().unwrap();
+            let rf: Vec<f32> = ref_bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let ef: Vec<f32> = exc_bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            for r in 0..vtoks.len() {
+                assert_logits_close(
+                    &rf[r * cfg.vocab..(r + 1) * cfg.vocab],
+                    &ef[r * cfg.vocab..(r + 1) * cfg.vocab],
+                    &format!("verify step {vstep} row {r}"),
+                );
+            }
+            ref_model.commit_verify(&mut st_ref, vtoks.len(), 2).unwrap();
+            excl_model.commit_verify(&mut st_exc, vtoks.len(), 2).unwrap();
+        }
+        assert!(
+            excl_model.pool.stats.ram_hits > ram_hits_before_verify,
+            "verify steps must exercise Wave-3 RAM staging"
+        );
+
+        // 4. Default `warp` preset options (`nvme_strict_k=1, nvme_mass=0.45, nvme_prune_prob=0.65`)
+        //    must stay on Fast Path B (exact top-k, 0 disk misses) while exclusive mode is armed (S8).
+        let opts_warp_budget = ForwardOpts {
+            nvme_strict_k: 1,
+            nvme_mass: 0.45,
+            nvme_prune_prob: 0.65,
+            ..ForwardOpts::default()
+        };
+        let ram_hits_before_warp = excl_model.pool.stats.ram_hits;
+        for wstep in 0..3 {
+            let lr = ref_model.forward(&mut st_ref, &[tok], opts).unwrap();
+            let le = excl_model.forward(&mut st_exc, &[tok], opts_warp_budget).unwrap();
+            assert_logits_close(&lr, &le, &format!("warp-budget decode step {wstep}"));
+            assert!(
+                excl_model.all_experts_in_vram_plus_ram,
+                "default warp budget flags must not disarm exclusive decode"
+            );
+            tok = lr.iter().enumerate().max_by(|u, v| u.1.total_cmp(v.1)).unwrap().0 as i32;
+        }
+        assert!(
+            excl_model.pool.stats.ram_hits > ram_hits_before_warp,
+            "warp-budget exclusive decode must still serve Tier-2 RAM hits"
+        );
+
+        // 5. Reset -> second streaming prefill -> decode (verifies decode->pf_begin->decode stage-ring safety!)
+        st_ref.reset(&ref_model.compute_stream).unwrap();
+        st_exc.reset(&excl_model.compute_stream).unwrap();
+        let prompt2 = [41i32, 43, 47, 53, 59, 61, 67, 71];
+        let l_ref2 = ref_model.forward(&mut st_ref, &prompt2, opts).unwrap();
+        let l_exc2 = excl_model.forward(&mut st_exc, &prompt2, opts).unwrap();
+        assert_logits_close(&l_ref2, &l_exc2, "prefill #2");
+        let tok2 = l_ref2.iter().enumerate().max_by(|u, v| u.1.total_cmp(v.1)).unwrap().0 as i32;
+        let l_ref3 = ref_model.forward(&mut st_ref, &[tok2], opts).unwrap();
+        let l_exc3 = excl_model.forward(&mut st_exc, &[tok2], opts).unwrap();
+        assert_logits_close(&l_ref3, &l_exc3, "post-prefill #2 decode");
+
+        // Verify exclusive invariant held with ZERO disk misses!
+        assert!(excl_model.all_experts_in_vram_plus_ram, "exclusive mode must stay armed");
+        assert_eq!(excl_model.pool.stats.disk_misses, disk_before, "zero disk misses allowed");
+        assert_eq!(excl_model.pool.stats.disk_bytes, bytes_before, "zero disk bytes allowed");
     }
 }
