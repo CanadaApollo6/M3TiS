@@ -273,7 +273,7 @@ impl VerifyGraph {
                         let (mixed, post) = d.mlp_input_layer(&x, l, i, 0, &mut state.mixers[i], pos, rows)?;
                         let picks = d.temp(rows * dims.top_k * 4)?;
                         let weights = d.temp(rows * dims.top_k * 4)?;
-                        d.route(&mixed, &l.moe, &picks, &weights, rows, None)?;
+                        d.route(&mixed, &l.moe, Some(i), &picks, &weights, rows, None)?;
                         let map = model.moe.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64;
                         let row = mapped + (i * WORDS * 4) as u64;
                         if resident {

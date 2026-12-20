@@ -233,6 +233,7 @@ impl CacheGraph {
                         d.q.q4_route_one(
                             &d.s, mixed.ptr(), l.moe.router.ptr(), logits.ptr(), b.picks.ptr(),
                             b.weights.ptr(), map, 0, d.route_counter.ptr(), Some((0, groups)),
+                            d.layer_live_mask(i),
                         )?;
                         routes_ready.record(&d.s)?;
                         routed.wait(&routes_ready)?;
@@ -242,7 +243,7 @@ impl CacheGraph {
                             true, dims.top_k, false, MoePart::All,
                         )?;
                     } else {
-                        d.route(&mixed, &l.moe, &b.picks, &b.weights, 1, None)?;
+                        d.route(&mixed, &l.moe, Some(i), &b.picks, &b.weights, 1, None)?;
                         routes_ready.record(&d.s)?;
                         routed.wait(&routes_ready)?;
                         d.remap.remap_i32(
@@ -365,6 +366,12 @@ impl CacheGraph {
                     let [logits, picks, weights, unread] = &pregate;
                     d.op.linear(&gate_stream, mixed.ptr(), layers[i + 1].moe.router.ptr(), logits.ptr(),
                         dims.d, dims.num_experts, 1, Projection::Plain)?;
+                    let next_mask = d.layer_live_mask(i + 1);
+                    if next_mask != 0 {
+                        d.q.mask_router_logits(
+                            &gate_stream, logits.ptr(), next_mask, 1, dims.num_experts, dims.num_experts,
+                        )?;
+                    }
                     d.q.softmax_topk_calibrated(
                         &gate_stream, logits.ptr(), picks.ptr(), weights.ptr(), 1, dims.num_experts, dims.top_k, dims.norm_k)?;
                     d.op.publish_routes(&gate_stream, picks.ptr(), map + (dims.num_experts * 4) as u64,
@@ -378,13 +385,13 @@ impl CacheGraph {
                 }
                 let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
                 if split {
-                    d.route_publish(&mixed, &l.moe, &b.picks, &b.weights, map, missing.ptr(), row, groups)?;
+                    d.route_publish(&mixed, &l.moe, i, &b.picks, &b.weights, map, missing.ptr(), row, groups)?;
                     routes_ready.record(&d.s)?;
                 } else {
                     // The router stores the miss mask that wait_routes reads. The host row,
                     // which only the host waits on, goes out on a side branch. It reads the
                     // map before its release, so before the host can change this layer's slots.
-                    d.route(&mixed, &l.moe, &b.picks, &b.weights, 1, Some((map, missing.ptr())))?;
+                    d.route(&mixed, &l.moe, Some(i), &b.picks, &b.weights, 1, Some((map, missing.ptr())))?;
                     routes_ready.record(&d.s)?;
                     publisher.wait(&routes_ready)?;
                     d.op.publish_routes(&publisher, b.picks.ptr(), map, row, 0, None)?;

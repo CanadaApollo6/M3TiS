@@ -308,7 +308,7 @@ impl Qwen4ExpModel {
         };
         let picks = d.temp(r * dims.top_k * 4)?;
         let weights = d.temp(r * dims.top_k * 4)?;
-        d.route(&y, &mtp.layer.moe, &picks, &weights, r, None)?;
+        d.route(&y, &mtp.layer.moe, None, &picks, &weights, r, None)?;
         let routed = d.temp(r * dims.d * 4)?;
         d.experts.run_moe_ext(&d.s, &view, &d.es, y.ptr(), dims.d, InputDType::F32, picks.ptr(),
             weights.ptr(), routed.ptr(), r, dims.top_k, true, (dims.top_k * r).min(dims.num_experts), false)?;
@@ -419,7 +419,7 @@ impl Qwen4ExpModel {
         let (y, post) = d.mlp_input(x_buf, &mtp.layer, state, pos + position_shift(), r)?;
         let picks = d.temp(r * dims.top_k * 4)?;
         let weights = d.temp(r * dims.top_k * 4)?;
-        d.route(&y, &mtp.layer.moe, &picks, &weights, r, None)?;
+        d.route(&y, &mtp.layer.moe, None, &picks, &weights, r, None)?;
         let routed = d.temp(r * dims.d * 4)?;
         d.experts.run_moe_ext(&d.s, &view, &d.es, y.ptr(), dims.d, InputDType::F32, picks.ptr(),
             weights.ptr(), routed.ptr(), r, dims.top_k, true, (dims.top_k * r).min(dims.num_experts), false)?;

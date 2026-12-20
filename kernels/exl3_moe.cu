@@ -1012,14 +1012,19 @@ __global__ void m3tis_exl3_gateup_epilogue(
     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * m3tis_exl3::HAD_SCALE);
 }
 
+} // extern "C"
+
 // Fused down split-K sum -> FWHT128 -> * svh_d -> optional weighted combine across `slots` into `out[rows, D]`.
-__global__ void m3tis_exl3_down_combine(
+template <bool Reap>
+__device__ __forceinline__ void exl3_down_combine_impl(
     const float* __restrict__ z,
     const int32_t* __restrict__ pick,
     const half* __restrict__ svh_d,
     float* __restrict__ slot_y,       // fp32 [P, D] (pre-populated with shared expert at slot = slots-1 if used)
     const float* __restrict__ wts,    // nullable fp32 [rows, slots]
     float* __restrict__ out,          // fp32 [rows, D]
+    float* __restrict__ reap_sq,      // [P] f32 (pre-zeroed) when Reap == true
+    uint32_t* __restrict__ reap_max_ord, // [P] u32 (pre-zeroed) when Reap == true
     int32_t P,
     int32_t D,
     int32_t sk,
@@ -1051,6 +1056,21 @@ __global__ void m3tis_exl3_down_combine(
             o[j] = v[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_d[(size_t)e * D + col + j]);
             if (!wts) slot_y[(size_t)p * D + col + j] = o[j];
         }
+        if constexpr (Reap) {
+            float lsq = o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3];
+            float lmx = fmaxf(fmaxf(o[0], o[1]), fmaxf(o[2], o[3]));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                lsq += __shfl_xor_sync(0xffffffffu, lsq, off);
+                lmx = fmaxf(lmx, __shfl_xor_sync(0xffffffffu, lmx, off));
+            }
+            if (lane == 0) {
+                atomicAdd(reap_sq + p, lsq);
+                const uint32_t bits = __float_as_uint(lmx);
+                const uint32_t ord = (bits & 0x80000000u) ? (~bits) : (bits | 0x80000000u);
+                atomicMax(reap_max_ord + p, ord);
+            }
+        }
     } else {
 #pragma unroll
         for (int j = 0; j < 4; ++j) o[j] = slot_y[(size_t)p * D + col + j];
@@ -1079,6 +1099,48 @@ __global__ void m3tis_exl3_down_combine(
 #pragma unroll
         for (int j = 0; j < 4; ++j) out[(size_t)r * D + col + j] = acc[j];
     }
+}
+
+extern "C" {
+
+__global__ void m3tis_exl3_down_combine(
+    const float* __restrict__ z,
+    const int32_t* __restrict__ pick,
+    const half* __restrict__ svh_d,
+    float* __restrict__ slot_y,
+    const float* __restrict__ wts,
+    float* __restrict__ out,
+    int32_t P,
+    int32_t D,
+    int32_t sk,
+    int32_t experts,
+    int32_t slots,
+    int32_t accum_out
+) {
+    exl3_down_combine_impl<false>(
+        z, pick, svh_d, slot_y, wts, out, nullptr, nullptr, P, D, sk, experts, slots, accum_out
+    );
+}
+
+__global__ void m3tis_exl3_down_combine_reap(
+    const float* __restrict__ z,
+    const int32_t* __restrict__ pick,
+    const half* __restrict__ svh_d,
+    float* __restrict__ slot_y,
+    const float* __restrict__ wts,
+    float* __restrict__ out,
+    float* __restrict__ reap_sq,
+    uint32_t* __restrict__ reap_max_ord,
+    int32_t P,
+    int32_t D,
+    int32_t sk,
+    int32_t experts,
+    int32_t slots,
+    int32_t accum_out
+) {
+    exl3_down_combine_impl<true>(
+        z, pick, svh_d, slot_y, wts, out, reap_sq, reap_max_ord, P, D, sk, experts, slots, accum_out
+    );
 }
 
 // =================================================================================================

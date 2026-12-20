@@ -2528,7 +2528,8 @@ __global__ void m3tis_qwen35_softmax_topk(
 __global__ void __launch_bounds__(256) m3tis_qwen4_route_one(
     const float* __restrict__ x, const half* __restrict__ w, float* logits, int32_t* __restrict__ out_picks,
     float* __restrict__ out_wts, const int32_t* __restrict__ map, uint32_t* __restrict__ missing,
-    uint32_t* counter, unsigned* row, int* mapped, int* uids, int* count, int* members) {
+    uint32_t* counter, unsigned* row, int* mapped, int* uids, int* count, int* members,
+    const uint8_t* __restrict__ live_mask) {
     constexpr int K = 2560;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, o = blockIdx.x * 8 + warp;
     const half* wrow = w + size_t(o) * K;
@@ -2542,7 +2543,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one(
         v = fmaf(x[lane + 32 * j], __half2float(weights[j]), v);
     for (int s = 16; s; s >>= 1)
         v += __shfl_down_sync(0xffffffffu, v, s);
-    if (!lane) logits[o] = v;
+    if (!lane) logits[o] = (live_mask && live_mask[o] == 0) ? -__int_as_float(0x7f800000) : v;
     __shared__ bool last;
     __threadfence();
     __syncthreads();
@@ -2558,6 +2559,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one(
     __shared__ float smem_v[8];
     __shared__ float smem_max, smem_inv;
     const float l0 = __ldcg(logits + tid), l1 = __ldcg(logits + tid + 256);
+    const bool m0 = isinf(l0) && l0 < 0.0f;
+    const bool m1 = isinf(l1) && l1 < 0.0f;
     smap[tid] = map[tid];
     smap[tid + 256] = map[tid + 256];
     float local_max = fmaxf(fmaxf(-1e30f, l0), l1);
@@ -2571,7 +2574,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one(
     }
     __syncthreads();
     const float max_v = smem_max;
-    const float p0 = expf(l0 - max_v), p1 = expf(l1 - max_v);
+    const float p0 = m0 ? 0.0f : expf(l0 - max_v), p1 = m1 ? 0.0f : expf(l1 - max_v);
     float local_sum = 0.0f;
     local_sum += p0;
     local_sum += p1;
@@ -2584,7 +2587,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one(
         if (lane == 0) smem_inv = 1.0f / fmaxf(s, 1e-30f);
     }
     __syncthreads();
-    const float q0 = p0 * smem_inv, q1 = p1 * smem_inv;
+    const float q0 = m0 ? -2.0f : (p0 * smem_inv), q1 = m1 ? -2.0f : (p1 * smem_inv);
     probs[tid] = q0;
     probs[tid + 256] = q1;
     int e;
@@ -2620,7 +2623,8 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one(
 __global__ void __launch_bounds__(256) m3tis_qwen4_route_one_e256(
     const float* __restrict__ x, const half* __restrict__ w, float* logits, int32_t* __restrict__ out_picks,
     float* __restrict__ out_wts, const int32_t* __restrict__ map, uint32_t* __restrict__ missing,
-    uint32_t* counter, unsigned* row, int* mapped, int* uids, int* count, int* members) {
+    uint32_t* counter, unsigned* row, int* mapped, int* uids, int* count, int* members,
+    const uint8_t* __restrict__ live_mask) {
     constexpr int K = 2048;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, o = blockIdx.x * 8 + warp;
     const half* wrow = w + size_t(o) * K;
@@ -2634,7 +2638,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one_e256(
         v = fmaf(x[lane + 32 * j], __half2float(weights[j]), v);
     for (int s = 16; s; s >>= 1)
         v += __shfl_down_sync(0xffffffffu, v, s);
-    if (!lane) logits[o] = v;
+    if (!lane) logits[o] = (live_mask && live_mask[o] == 0) ? -__int_as_float(0x7f800000) : v;
     __shared__ bool last;
     __threadfence();
     __syncthreads();
@@ -2649,6 +2653,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one_e256(
     __shared__ float smem_v[8];
     __shared__ float smem_max, smem_inv;
     const float l0 = __ldcg(logits + tid);
+    const bool m0 = isinf(l0) && l0 < 0.0f;
     smap[tid] = map[tid];
     float local_max = m3tis_q35::warp_max(fmaxf(-1e30f, l0));
     if (lane == 0) smem_v[warp] = local_max;
@@ -2659,7 +2664,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one_e256(
         if (lane == 0) smem_max = m;
     }
     __syncthreads();
-    const float p0 = expf(l0 - smem_max);
+    const float p0 = m0 ? 0.0f : expf(l0 - smem_max);
     float local_sum = m3tis_q35::warp_sum(p0);
     if (lane == 0) smem_v[warp] = local_sum;
     __syncthreads();
@@ -2669,7 +2674,7 @@ __global__ void __launch_bounds__(256) m3tis_qwen4_route_one_e256(
         if (lane == 0) smem_inv = 1.0f / fmaxf(s, 1e-30f);
     }
     __syncthreads();
-    const float q0 = p0 * smem_inv;
+    const float q0 = m0 ? -2.0f : (p0 * smem_inv);
     probs[tid] = q0;
     int e;
     if (__syncthreads_and(isfinite(q0))) {

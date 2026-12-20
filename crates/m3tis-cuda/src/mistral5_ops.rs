@@ -23,6 +23,7 @@ pub struct Mistral5Ops {
     mxfp4_w2_reduce: CudaFunction,
     mxfp4_pf_w1_act: CudaFunction,
     mxfp4_pf_w2: CudaFunction,
+    mxfp4_pf_w2_reap: CudaFunction,
     moe_scatter_reduce: CudaFunction,
     gdp_conv1d_silu: CudaFunction,
     gdp_recurrence: CudaFunction,
@@ -62,6 +63,7 @@ impl Mistral5Ops {
             mxfp4_w2_reduce: module.function("m3tis_m5_mxfp4_w2_reduce")?,
             mxfp4_pf_w1_act: module.function("m3tis_m5_mxfp4_pf_w1_act")?,
             mxfp4_pf_w2: module.function("m3tis_m5_mxfp4_pf_w2")?,
+            mxfp4_pf_w2_reap: module.function("m3tis_m5_mxfp4_pf_w2_reap")?,
             moe_scatter_reduce: module.function("m3tis_m5_moe_scatter_reduce")?,
             gdp_conv1d_silu: module.function("m3tis_m5_gdp_conv1d_silu")?,
             gdp_recurrence: module.function("m3tis_m5_gdp_recurrence")?,
@@ -646,6 +648,93 @@ impl Mistral5Ops {
         ];
         unsafe {
             self.mxfp4_pf_w2.launch(
+                ((n / 16) as u32, max_groups as u32, 1),
+                (32, 1, 1),
+                0,
+                s,
+                &mut args,
+            )
+        }
+    }
+
+    /// Decode an order-preserving IEEE-754 `u32` written by [`Self::mxfp4_pf_w2_reap`] back to `f32`.
+    #[inline]
+    pub fn decode_ordered_f32(ord: u32) -> f32 {
+        let bits = if (ord & 0x8000_0000) != 0 {
+            ord & 0x7FFF_FFFF
+        } else {
+            !ord
+        };
+        f32::from_bits(bits)
+    }
+
+    /// REAP calibration variant of [`Self::mxfp4_pf_w2`]: accumulates unweighted FP32
+    /// `||f_e(t)||_2^2` into `reap_sq` (`[routes]` f32, pre-zeroed) and order-preserving
+    /// `max_d f_e(t)_d` into `reap_max_ord` (`[routes]` u32, pre-zeroed) before gate weighting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp4_pf_w2_reap(
+        &self,
+        s: &Stream,
+        mut mid: CuDevicePtr,
+        mut w2: CuDevicePtr,
+        mut slots: CuDevicePtr,
+        mut group_half_ns: CuDevicePtr,
+        mut offsets: CuDevicePtr,
+        mut active: CuDevicePtr,
+        mut weights: CuDevicePtr,
+        mut out_sorted: CuDevicePtr,
+        mut reap_sq: CuDevicePtr,
+        mut reap_max_ord: CuDevicePtr,
+        routes: usize,
+        max_groups: usize,
+        n: usize,
+        max_k: usize,
+        capacity: usize,
+        hot_slots: usize,
+        mut hot_stride: usize,
+        mut cold_stride: usize,
+    ) -> Result<()> {
+        if routes == 0 || max_groups == 0 {
+            return Ok(());
+        }
+        assert!(n % 16 == 0 && max_k % 32 == 0);
+        assert!(
+            mid % 16 == 0
+                && w2 % 4 == 0
+                && reap_sq != 0
+                && reap_max_ord != 0
+                && reap_sq % 4 == 0
+                && reap_max_ord % 4 == 0
+                && hot_stride % 4 == 0
+                && cold_stride % 4 == 0,
+            "mxfp4_pf_w2_reap requires aligned mid/w2/reap/stride pointers"
+        );
+        let mut r_i = routes as i32;
+        let mut n_i = n as i32;
+        let mut k_i = max_k as i32;
+        let mut cap_i = capacity as i32;
+        let mut hot_i = hot_slots as i32;
+        let mut args = [
+            &mut mid as *mut _ as *mut c_void,
+            &mut w2 as *mut _ as *mut c_void,
+            &mut slots as *mut _ as *mut c_void,
+            &mut group_half_ns as *mut _ as *mut c_void,
+            &mut offsets as *mut _ as *mut c_void,
+            &mut active as *mut _ as *mut c_void,
+            &mut weights as *mut _ as *mut c_void,
+            &mut out_sorted as *mut _ as *mut c_void,
+            &mut reap_sq as *mut _ as *mut c_void,
+            &mut reap_max_ord as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut hot_i as *mut _ as *mut c_void,
+            &mut hot_stride as *mut _ as *mut c_void,
+            &mut cold_stride as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.mxfp4_pf_w2_reap.launch(
                 ((n / 16) as u32, max_groups as u32, 1),
                 (32, 1, 1),
                 0,
@@ -2204,5 +2293,210 @@ mod tests {
             );
         }));
         assert!(bad_w2.is_err(), "mxfp4_pf_w2 must reject 2-byte misaligned mid");
+    }
+
+    #[test]
+    fn mistral5_mxfp4_pf_w2_reap_and_masked_router_match_cpu() {
+        let ctx = CudaContext::new(0).expect("CUDA ctx");
+        let s = ctx.stream().expect("stream");
+        let ops = Mistral5Ops::load(&ctx).expect("load Mistral5Ops");
+
+        // 1. Router `-INFINITY` bias masking in both score and logit spaces, including extreme logits.
+        let num_experts = 16usize;
+        let topk = 4usize;
+        let rows = 3usize;
+        let mut logits = vec![0.0f32; rows * num_experts];
+        for r in 0..rows {
+            for e in 0..num_experts {
+                logits[r * num_experts + e] = -2.0 + 0.3 * (e as f32) + 0.1 * (r as f32);
+            }
+        }
+        // Extreme logits on pruned experts (even experts) must NEVER select them.
+        logits[0 * num_experts + 0] = 1e30;
+        logits[0 * num_experts + 2] = f32::INFINITY;
+        logits[1 * num_experts + 4] = f32::NAN;
+        logits[2 * num_experts + 6] = f32::NEG_INFINITY;
+        let mut bias = vec![0.05f32; num_experts];
+        for e in (0..num_experts).step_by(2) {
+            bias[e] = f32::NEG_INFINITY;
+        }
+        let d_logits = ctx.alloc_device(logits.len() * 4).unwrap();
+        let d_bias = ctx.alloc_device(bias.len() * 4).unwrap();
+        let d_ids = ctx.alloc_device(rows * topk * 4).unwrap();
+        let d_wts = ctx.alloc_device(rows * topk * 4).unwrap();
+        copy_slice_htod(&d_logits, &logits, &s).unwrap();
+        copy_slice_htod(&d_bias, &bias, &s).unwrap();
+        for bias_on_logits in [false, true] {
+            ops.router_topk(
+                &s,
+                d_logits.ptr(),
+                d_bias.ptr(),
+                d_ids.ptr(),
+                d_wts.ptr(),
+                rows,
+                num_experts,
+                topk,
+                2.0,
+                bias_on_logits,
+            )
+            .unwrap();
+            let ids: Vec<i32> = copy_slice_dtoh(&d_ids, rows * topk, &s).unwrap();
+            let wts: Vec<f32> = copy_slice_dtoh(&d_wts, rows * topk, &s).unwrap();
+            for r in 0..rows {
+                let row_ids = &ids[r * topk..(r + 1) * topk];
+                let row_wts = &wts[r * topk..(r + 1) * topk];
+                for &id in row_ids {
+                    assert!(
+                        id >= 0 && (id as usize) < num_experts && id % 2 == 1,
+                        "bias_on_logits={bias_on_logits} row={r} routed to masked expert {id}"
+                    );
+                }
+                let wsum: f32 = row_wts.iter().sum();
+                assert!((wsum - 2.0).abs() < 1e-4, "expected routed_scale sum 2.0, got {wsum}");
+            }
+        }
+
+        // 2. `mxfp4_pf_w2_reap` unweighted FP32 L2 + signed max parity (incl. zero gate & all-negative row).
+        let e2m1: [f64; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        let (latent, max_half_n, hot_slots, cold_slots) = (128usize, 32usize, 1usize, 1usize);
+        let cap = hot_slots + cold_slots;
+        let max_k = 2 * max_half_n;
+        let slot_hns = [32usize, 16usize];
+        let w2_hot = (latent * 32 + latent * 2).next_multiple_of(4096);
+        let w2_cold = (latent * 16 + latent * 1).next_multiple_of(4096);
+        let mut w2_slab = vec![0xFFu8; hot_slots * w2_hot + cold_slots * w2_cold];
+        // Slot 0 (hot, half_n=32): mixed positive/negative weights.
+        for r in 0..latent {
+            for c2 in 0..32 {
+                let lo = ((r * 7 + c2 * 3 + 1) % 16) as u8;
+                let hi = ((r * 5 + c2 * 11 + 2) % 16) as u8;
+                w2_slab[r * 32 + c2] = lo | (hi << 4);
+            }
+            for g in 0..2 {
+                w2_slab[latent * 32 + r * 2 + g] = 124; // 2^-3
+            }
+        }
+        // Slot 1 (cold, half_n=16): strictly negative nibbles (-0.5..-6.0 -> codes 9..15) so all outputs < 0!
+        for r in 0..latent {
+            for c2 in 0..16 {
+                let lo = 9 + ((r + c2) % 7) as u8;
+                let hi = 9 + ((r * 3 + c2) % 7) as u8;
+                w2_slab[w2_hot + r * 16 + c2] = lo | (hi << 4);
+            }
+            w2_slab[w2_hot + latent * 16 + r] = 124;
+        }
+
+        // 4 sorted routes: 3 on slot 0 (identical mid with gate weights 1.0, 0.1, 0.0) + 1 on slot 1 (all-negative).
+        let routes = 4usize;
+        let mut mid = vec![0u16; routes * max_k];
+        for c in 0..max_k {
+            let v = f32_to_bf16(0.25 + 0.02 * ((c % 11) as f32));
+            mid[0 * max_k + c] = v;
+            mid[1 * max_k + c] = v;
+            mid[2 * max_k + c] = v;
+        }
+        for c in 0..(2 * slot_hns[1]) {
+            mid[3 * max_k + c] = f32_to_bf16(0.5 + 0.03 * ((c % 7) as f32));
+        }
+        // Poison unused tail of route 3 with NaN to prove `e_k = 2 * 16` stops cleanly.
+        for c in (2 * slot_hns[1])..max_k {
+            mid[3 * max_k + c] = 0x7FC0;
+        }
+        let pf_slots = [0i32, 1];
+        let pf_hns = [32i32, 16];
+        let pf_offsets = [0i32, 3, 4];
+        let pf_active = [2i32];
+        let pf_weights = [1.0f32, 0.1, 0.0, 0.75];
+
+        let d_mid = ctx.alloc_device(mid.len() * 2).unwrap();
+        let d_w2 = ctx.alloc_device(w2_slab.len()).unwrap();
+        let d_slots = ctx.alloc_device(pf_slots.len() * 4).unwrap();
+        let d_hns = ctx.alloc_device(pf_hns.len() * 4).unwrap();
+        let d_off = ctx.alloc_device(pf_offsets.len() * 4).unwrap();
+        let d_act = ctx.alloc_device(4).unwrap();
+        let d_wts = ctx.alloc_device(pf_weights.len() * 4).unwrap();
+        let d_out_ref = ctx.alloc_device(routes * latent * 2).unwrap();
+        let d_out_reap = ctx.alloc_device(routes * latent * 2).unwrap();
+        let d_sq = ctx.alloc_device(routes * 4).unwrap();
+        let d_ord = ctx.alloc_device(routes * 4).unwrap();
+
+        copy_slice_htod(&d_mid, &mid, &s).unwrap();
+        copy_slice_htod(&d_w2, &w2_slab, &s).unwrap();
+        copy_slice_htod(&d_slots, &pf_slots, &s).unwrap();
+        copy_slice_htod(&d_hns, &pf_hns, &s).unwrap();
+        copy_slice_htod(&d_off, &pf_offsets, &s).unwrap();
+        copy_slice_htod(&d_act, &pf_active, &s).unwrap();
+        copy_slice_htod(&d_wts, &pf_weights, &s).unwrap();
+        s.memset_d32_async(d_sq.ptr(), 0, routes).unwrap();
+        s.memset_d32_async(d_ord.ptr(), 0, routes).unwrap();
+
+        ops.mxfp4_pf_w2(
+            &s, d_mid.ptr(), d_w2.ptr(), d_slots.ptr(), d_hns.ptr(), d_off.ptr(), d_act.ptr(),
+            d_wts.ptr(), d_out_ref.ptr(), routes, 2, latent, max_k, cap, hot_slots, w2_hot, w2_cold,
+        )
+        .unwrap();
+        ops.mxfp4_pf_w2_reap(
+            &s, d_mid.ptr(), d_w2.ptr(), d_slots.ptr(), d_hns.ptr(), d_off.ptr(), d_act.ptr(),
+            d_wts.ptr(), d_out_reap.ptr(), d_sq.ptr(), d_ord.ptr(), routes, 2, latent, max_k, cap,
+            hot_slots, w2_hot, w2_cold,
+        )
+        .unwrap();
+
+        let out_ref: Vec<u16> = copy_slice_dtoh(&d_out_ref, routes * latent, &s).unwrap();
+        let out_reap: Vec<u16> = copy_slice_dtoh(&d_out_reap, routes * latent, &s).unwrap();
+        assert_eq!(out_ref, out_reap, "mxfp4_pf_w2_reap output must be bit-identical to mxfp4_pf_w2");
+
+        let got_sq: Vec<f32> = copy_slice_dtoh(&d_sq, routes, &s).unwrap();
+        let got_ord: Vec<u32> = copy_slice_dtoh(&d_ord, routes, &s).unwrap();
+        let got_l2: Vec<f32> = got_sq.iter().map(|&v| v.max(0.0).sqrt()).collect();
+        let got_max: Vec<f32> = got_ord.iter().map(|&o| Mistral5Ops::decode_ordered_f32(o)).collect();
+
+        // Identical unweighted activations across gates 1.0, 0.1, and 0.0 must yield identical stats!
+        assert!((got_l2[0] - got_l2[1]).abs() <= 1e-5, "gate-weight invariance failed: {:?}", got_l2);
+        assert!((got_l2[0] - got_l2[2]).abs() <= 1e-5, "zero-gate invariance failed: {:?}", got_l2);
+        assert_eq!(got_max[0].to_bits(), got_max[1].to_bits());
+        assert_eq!(got_max[0].to_bits(), got_max[2].to_bits());
+
+        // Compare slot 0 (route 0) and all-negative slot 1 (route 3) against FP64 CPU reference.
+        for &(rt, sl) in &[(0usize, 0usize), (3usize, 1usize)] {
+            let base = if sl == 0 { 0 } else { w2_hot };
+            let cols = 2 * slot_hns[sl];
+            let nib_bytes = latent * (cols / 2);
+            let mut want_sq = 0.0f64;
+            let mut want_max = f64::NEG_INFINITY;
+            for r in 0..latent {
+                let mut acc = 0.0f64;
+                for c in 0..cols {
+                    let b = w2_slab[base + (r * cols + c) / 2];
+                    let nib = if c & 1 == 0 { b & 15 } else { b >> 4 };
+                    let sc = f32::from_bits(
+                        (w2_slab[base + nib_bytes + r * (cols / 32) + c / 32] as u32) << 23,
+                    ) as f64;
+                    acc += (bf16_to_f32(mid[rt * max_k + c]) as f64) * e2m1[nib as usize] * sc;
+                }
+                want_sq += acc * acc;
+                if acc > want_max {
+                    want_max = acc;
+                }
+            }
+            let want_l2 = want_sq.sqrt() as f32;
+            let want_mx = want_max as f32;
+            if sl == 1 {
+                assert!(want_mx < 0.0 && got_max[rt] < 0.0, "expected negative max for route {rt}");
+            }
+            assert!(
+                (got_l2[rt] - want_l2).abs() <= 1e-3 * want_l2.abs().max(1.0),
+                "REAP L2 mismatch route {rt}: got {} vs want {want_l2}",
+                got_l2[rt]
+            );
+            assert!(
+                (got_max[rt] - want_mx).abs() <= 1e-3 * want_mx.abs().max(1.0),
+                "REAP signed max mismatch route {rt}: got {} vs want {want_mx}",
+                got_max[rt]
+            );
+        }
     }
 }

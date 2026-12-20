@@ -2199,6 +2199,7 @@ impl Qwen35Ops {
         mut missing: CuDevicePtr,
         mut counter: CuDevicePtr,
         publish: Option<(CuDevicePtr, [CuDevicePtr; 4])>,
+        mut live_mask: CuDevicePtr,
     ) -> Result<()> {
         assert!(map != 0 && counter != 0);
         let (mut row, [mut mapped, mut uids, mut count, mut members]) = publish.unwrap_or((0, [0; 4]));
@@ -2207,7 +2208,7 @@ impl Qwen35Ops {
             (&raw mut x).cast(), (&raw mut w).cast(), (&raw mut logits).cast(), (&raw mut picks).cast(),
             (&raw mut wts).cast(), (&raw mut map).cast(), (&raw mut missing).cast(), (&raw mut counter).cast(),
             (&raw mut row).cast(), (&raw mut mapped).cast(), (&raw mut uids).cast(), (&raw mut count).cast(),
-            (&raw mut members).cast(),
+            (&raw mut members).cast(), (&raw mut live_mask).cast(),
         ];
         unsafe { self.q4_route_one.launch((blocks, 1, 1), (256, 1, 1), 0, stream, &mut args) }
     }
@@ -7348,6 +7349,110 @@ mod tests {
             for k in 0..top_k {
                 let p = got_sp[r * (top_k + 1) + k];
                 assert_eq!(live_mask[p as usize], 1, "sigmoid_topk_residency picked pruned expert {p} on row {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn reap_q4_route_one_excludes_pruned_experts_512_and_256_and_matches_masked_softmax() {
+        let ctx = CudaContext::new(0).expect("CUDA ctx");
+        let stream = ctx.stream().expect("stream");
+        let f32_to_f16 = |x: f32| -> u16 {
+            let b = x.to_bits();
+            let sign = ((b >> 16) & 0x8000) as u16;
+            let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = (b >> 13) & 0x03ff;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7c00
+            } else {
+                sign | ((exp as u16) << 10) | (mant as u16)
+            }
+        };
+        for &(nh_q, k_dim, e_cnt, top_k) in &[(24usize, 2560usize, 512usize, 10usize), (16usize, 2048usize, 256usize, 8usize)] {
+            let ops = Qwen35Ops::load_fp16_attention_heads(&ctx, nh_q).expect("load q4 ops");
+            // Prune all even experts, giving them huge positive dot products while leaving 1 live expert
+            // huge (+200) and all other live experts strongly negative (-200) to also test underflow!
+            let mut live_mask = vec![1u8; e_cnt];
+            for e in (0..e_cnt).step_by(2) {
+                live_mask[e] = 0;
+            }
+            for underflow in [false, true] {
+                let mut x = vec![0.0f32; k_dim];
+                x[0] = 1.0;
+                x[1] = 0.5;
+                let mut w_fp16 = vec![0u16; e_cnt * k_dim];
+                for e in 0..e_cnt {
+                    let target = if live_mask[e] == 0 {
+                        400.0f32
+                    } else if underflow {
+                        if e == e_cnt - 1 { 200.0 } else { -200.0 }
+                    } else {
+                        (e as f32) * 0.02 - 3.0
+                    };
+                    w_fp16[e * k_dim] = f32_to_f16(target);
+                }
+                let h_map: Vec<i32> = (0..e_cnt as i32).map(|e| if e % 2 == 1 { e } else { -1 }).collect();
+
+                let d_x = ctx.alloc_device(k_dim * 4).unwrap();
+                let d_w = ctx.alloc_device(w_fp16.len() * 2).unwrap();
+                let d_logits = ctx.alloc_device(e_cnt * 4).unwrap();
+                let d_picks = ctx.alloc_device(top_k * 4).unwrap();
+                let d_wts = ctx.alloc_device(top_k * 4).unwrap();
+                let d_map = ctx.alloc_device(e_cnt * 4).unwrap();
+                let d_miss = ctx.alloc_device(4).unwrap();
+                let d_cnt = ctx.alloc_device(4).unwrap();
+                let d_mask = ctx.alloc_device(e_cnt).unwrap();
+                let d_ref_picks = ctx.alloc_device(top_k * 4).unwrap();
+                let d_ref_wts = ctx.alloc_device(top_k * 4).unwrap();
+                let d_ref_miss = ctx.alloc_device(4).unwrap();
+
+                unsafe {
+                    stream.htod_async(d_x.ptr(), x.as_ptr() as *const u8, k_dim * 4).unwrap();
+                    stream.htod_async(d_w.ptr(), w_fp16.as_ptr() as *const u8, w_fp16.len() * 2).unwrap();
+                    stream.htod_async(d_map.ptr(), h_map.as_ptr() as *const u8, e_cnt * 4).unwrap();
+                    stream.htod_async(d_mask.ptr(), live_mask.as_ptr(), e_cnt).unwrap();
+                }
+                stream.memset_d32_async(d_cnt.ptr(), 0, 1).unwrap();
+
+                ops.q4_route_one(
+                    &stream, d_x.ptr(), d_w.ptr(), d_logits.ptr(), d_picks.ptr(), d_wts.ptr(),
+                    d_map.ptr(), d_miss.ptr(), d_cnt.ptr(), None, d_mask.ptr(),
+                ).unwrap();
+                // `d_logits` now contains the exact projected+masked logits; run `softmax_topk_missing` on them.
+                ops.softmax_topk_missing(
+                    &stream, d_logits.ptr(), d_ref_picks.ptr(), d_ref_wts.ptr(), 1, e_cnt, top_k,
+                    Some((d_map.ptr(), d_ref_miss.ptr())),
+                ).unwrap();
+
+                let mut got_p = vec![0i32; top_k];
+                let mut got_w = vec![0.0f32; top_k];
+                let mut ref_p = vec![0i32; top_k];
+                let mut ref_w = vec![0.0f32; top_k];
+                let mut got_miss = [0u32; 1];
+                let mut ref_miss = [0u32; 1];
+                unsafe {
+                    stream.dtoh_async(got_p.as_mut_ptr() as *mut u8, d_picks.ptr(), top_k * 4).unwrap();
+                    stream.dtoh_async(got_w.as_mut_ptr() as *mut u8, d_wts.ptr(), top_k * 4).unwrap();
+                    stream.dtoh_async(ref_p.as_mut_ptr() as *mut u8, d_ref_picks.ptr(), top_k * 4).unwrap();
+                    stream.dtoh_async(ref_w.as_mut_ptr() as *mut u8, d_ref_wts.ptr(), top_k * 4).unwrap();
+                    stream.dtoh_async(got_miss.as_mut_ptr() as *mut u8, d_miss.ptr(), 4).unwrap();
+                    stream.dtoh_async(ref_miss.as_mut_ptr() as *mut u8, d_ref_miss.ptr(), 4).unwrap();
+                }
+                stream.synchronize().unwrap();
+
+                assert_eq!(got_p, ref_p, "E={e_cnt} underflow={underflow}: q4_route_one picks mismatch");
+                assert_eq!(
+                    got_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "E={e_cnt} underflow={underflow}: q4_route_one weights mismatch"
+                );
+                assert_eq!(got_miss[0], 0, "E={e_cnt} underflow={underflow}: unexpected miss mask");
+                assert_eq!(got_miss[0], ref_miss[0]);
+                for &p in &got_p {
+                    assert_eq!(live_mask[p as usize], 1, "E={e_cnt} underflow={underflow}: selected pruned expert {p}");
+                }
             }
         }
     }

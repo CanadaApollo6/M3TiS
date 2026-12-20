@@ -836,8 +836,8 @@ impl Mistral5Engine {
             let is_dense =
                 matches!(self.weights.blocks[block_idx].ffn, BlockFfnWeights::Dense { .. });
 
-            // Prepare CUDA graph slot for decode (`rows <= MTP_MAX_VERIFY`, no layer tracing)
-            let use_graph = decode && !trace_layers;
+            // Prepare CUDA graph slot for decode (`rows <= MTP_MAX_VERIFY`, no layer tracing/REAP)
+            let use_graph = decode && !trace_layers && self.reap_profile.is_none();
             let dsa_cap = if matches!(spec.mixer, MixerKind::Dsa { .. }) {
                 if use_graph {
                     if let Some(bg) = self.decode_graphs.block(rows, block_idx) {
@@ -917,6 +917,10 @@ impl Mistral5Engine {
                     spec.mixer_slot, s_rms[0]
                 );
             }
+        }
+
+        if let Some(ref mut prof) = self.reap_profile {
+            prof.add_tokens(rows as u64);
         }
 
         // Final wide_residual_readout + norm -> `scratch.x_attn[0..rows, dim]`
@@ -1841,8 +1845,11 @@ impl Mistral5Engine {
 
         let tags = &self.route_io.ids.as_i32_mut()[..routes];
         let weights = &self.route_io.weights.as_f32_mut()[..routes];
-        if tags.iter().any(|&id| !(0..num_experts as i32).contains(&id)) {
-            return Err("Mistral 5 router produced out-of-range expert ID".into());
+        if tags.iter().any(|&id| {
+            !(0..num_experts as i32).contains(&id)
+                || self.expert_half_ns[base + id as usize] <= 0
+        }) {
+            return Err("Mistral 5 router produced out-of-range or pruned expert ID".into());
         }
 
         let mut seen = vec![false; num_experts];
@@ -1859,7 +1866,7 @@ impl Mistral5Engine {
             rec.extend_from_slice(&keys);
         }
 
-        if decode && self.pool.can_demand(&keys) {
+        if decode && self.reap_profile.is_none() && self.pool.can_demand(&keys) {
             self.pool.poll_spec_only()?;
             self.pool.demand(&self.stream, base, num_experts, &keys)?;
             let slots = &mut self.route_io.slots.as_i32_mut()[..routes];
@@ -1996,6 +2003,25 @@ impl Mistral5Engine {
         upload_slice(&self.stream, &self.scratch.expert_weights, &plan.weights)?;
         upload_slice(&self.stream, &self.scratch.expert_inverse, &plan.inverse)?;
 
+        let n_routes = plan.tokens.len();
+        let reap_active = self.reap_profile.is_some() && n_routes > 0;
+        if reap_active {
+            let need_bytes = n_routes * 4;
+            let realloc = self
+                .reap_bufs
+                .as_ref()
+                .is_none_or(|(sq, ord)| sq.len() < need_bytes || ord.len() < need_bytes);
+            if realloc {
+                self.reap_bufs = Some((
+                    self.ctx.alloc_device(need_bytes)?,
+                    self.ctx.alloc_device(need_bytes)?,
+                ));
+            }
+            let (d_sq, d_ord) = self.reap_bufs.as_ref().unwrap();
+            self.stream.memset_d32_async(d_sq.ptr(), 0, n_routes)?;
+            self.stream.memset_d32_async(d_ord.ptr(), 0, n_routes)?;
+        }
+
         let mut nvme_waves = plan.waves.iter().filter_map(|w| match w.tier {
             WaveTier::Nvme(buf) => Some((buf, w.keys.as_slice())),
             _ => None,
@@ -2078,28 +2104,84 @@ impl Mistral5Engine {
                 w1_cold,
                 self.cfg.clamp_scale,
             )?;
-            self.ops.mxfp4_pf_w2(
-                &self.stream,
-                self.scratch.expert_mid.ptr(),
-                w2.ptr(),
-                self.scratch.expert_slots.at(wave.slots.start * 4),
-                self.scratch.expert_half_ns.at(wave.slots.start * 4),
-                self.scratch.expert_offsets.at(wave.offsets * 4),
-                self.scratch.expert_counts.at(i * 4),
-                self.scratch.expert_weights.at(r_start * 4),
-                self.scratch.expert_out.at(r_start * lat * 2),
-                wave_routes,
-                wave.slots.len(),
-                lat,
-                2 * wave_max_half_n,
-                cap,
-                hot_slots,
-                w2_hot,
-                w2_cold,
-            )?;
+            if reap_active {
+                let (d_sq, d_ord) = self.reap_bufs.as_ref().unwrap();
+                self.ops.mxfp4_pf_w2_reap(
+                    &self.stream,
+                    self.scratch.expert_mid.ptr(),
+                    w2.ptr(),
+                    self.scratch.expert_slots.at(wave.slots.start * 4),
+                    self.scratch.expert_half_ns.at(wave.slots.start * 4),
+                    self.scratch.expert_offsets.at(wave.offsets * 4),
+                    self.scratch.expert_counts.at(i * 4),
+                    self.scratch.expert_weights.at(r_start * 4),
+                    self.scratch.expert_out.at(r_start * lat * 2),
+                    d_sq.at(r_start * 4),
+                    d_ord.at(r_start * 4),
+                    wave_routes,
+                    wave.slots.len(),
+                    lat,
+                    2 * wave_max_half_n,
+                    cap,
+                    hot_slots,
+                    w2_hot,
+                    w2_cold,
+                )?;
+            } else {
+                self.ops.mxfp4_pf_w2(
+                    &self.stream,
+                    self.scratch.expert_mid.ptr(),
+                    w2.ptr(),
+                    self.scratch.expert_slots.at(wave.slots.start * 4),
+                    self.scratch.expert_half_ns.at(wave.slots.start * 4),
+                    self.scratch.expert_offsets.at(wave.offsets * 4),
+                    self.scratch.expert_counts.at(i * 4),
+                    self.scratch.expert_weights.at(r_start * 4),
+                    self.scratch.expert_out.at(r_start * lat * 2),
+                    wave_routes,
+                    wave.slots.len(),
+                    lat,
+                    2 * wave_max_half_n,
+                    cap,
+                    hot_slots,
+                    w2_hot,
+                    w2_cold,
+                )?;
+            }
 
             if let WaveTier::Ram(buf) | WaveTier::Nvme(buf) = wave.tier {
                 self.pool.pf_mark_wave_compute_done(&self.stream, buf)?;
+            }
+        }
+
+        if reap_active {
+            let (d_sq, d_ord) = self.reap_bufs.as_ref().unwrap();
+            let mut h_sq = vec![0.0f32; n_routes];
+            let mut h_ord = vec![0u32; n_routes];
+            unsafe {
+                self.stream.dtoh_async(
+                    h_sq.as_mut_ptr() as *mut u8,
+                    d_sq.ptr(),
+                    n_routes * 4,
+                )?;
+                self.stream.dtoh_async(
+                    h_ord.as_mut_ptr() as *mut u8,
+                    d_ord.ptr(),
+                    n_routes * 4,
+                )?;
+            }
+            self.stream.synchronize()?;
+            if let Some(ref mut profile) = self.reap_profile {
+                for (orig_route, &sorted_idx) in plan.inverse.iter().enumerate() {
+                    if sorted_idx < 0 {
+                        continue;
+                    }
+                    let r = sorted_idx as usize;
+                    let key = base + tags[orig_route] as usize;
+                    let l2 = h_sq[r].max(0.0).sqrt();
+                    let mx = m3tis_cuda::mistral5_ops::Mistral5Ops::decode_ordered_f32(h_ord[r]);
+                    profile.observe(key, plan.weights[r], l2, mx);
+                }
             }
         }
 

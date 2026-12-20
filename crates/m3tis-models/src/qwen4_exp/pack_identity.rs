@@ -59,6 +59,9 @@ pub(super) fn check_with_index_bytes(
     }
     let (mut present, mut first_missing) = (0usize, None);
     for e in &catalog.entries {
+        if e.is_pruned() {
+            continue;
+        }
         for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
             let c = e.components[j];
             // Grouped expert kernels are compiled for whole-bit widths plus 2.5 bpw (k2=5) and 3.5 bpw (k2=7).
@@ -91,6 +94,7 @@ pub(super) fn check_with_index_bytes(
             }
         }
     }
+    crate::engine::validate_pack_live_experts(catalog, dims.top_k, dims.arch.as_str())?;
     let Some(missing) = first_missing else { return Ok(()) };
     if present > 0 {
         return Err(format!(
@@ -251,6 +255,73 @@ mod tests {
         std::fs::write(dir.join("model-00003-of-00006.safetensors"), b"").unwrap();
         let err = check_shards(&dir, &index, &[NGRAM_FILE]).unwrap_err().to_string();
         assert!(err.contains("model-00003-of-00006.safetensors"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruned_pack_checks_enforced_for_qwen4_top_k() {
+        let dir = std::env::temp_dir().join(format!("m3tis_q4_pruned_id_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write a tiny valid safetensors shard containing only live expert 0 (d=16, moe_inter=16, k2=6 -> 96 B trellis).
+        let mut header_entries = Vec::new();
+        let mut data = Vec::new();
+        for proj in ["gate", "up", "down"] {
+            let key = format!("{PREFIX}layers.0.mlp.experts.0.{proj}_proj");
+            let off = data.len();
+            data.extend_from_slice(&[0u8; 96]);
+            header_entries.push(format!(
+                r#""{key}.trellis":{{"dtype":"I16","shape":[1,1,48],"data_offsets":[{off},{}]}}"#,
+                data.len()
+            ));
+            let off = data.len();
+            data.extend_from_slice(&[0u8; 2]);
+            header_entries.push(format!(
+                r#""{key}.mul1":{{"dtype":"F16","shape":[1],"data_offsets":[{off},{}]}}"#,
+                data.len()
+            ));
+        }
+        let header = format!("{{{}}}", header_entries.join(","));
+        let mut shard = Vec::with_capacity(8 + header.len() + data.len());
+        shard.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        shard.extend_from_slice(header.as_bytes());
+        shard.extend_from_slice(&data);
+        std::fs::write(dir.join("model.safetensors"), &shard).unwrap();
+
+        let st = SafetensorsIndex::open_dir(&dir).unwrap();
+        let pack_path = dir.join("experts.m3tis");
+        let mut cat = catalog(&[6, 6, 6, 6, 6, 6]);
+        for c in &mut cat.entries[0].components {
+            c.len = 96;
+        }
+        // Tombstone expert 1 -> only 1 live expert left in layer 0.
+        for c in &mut cat.entries[1].components {
+            c.offset = 0;
+            c.len = 0;
+            c.aligned_len = 0;
+            c.k2 = 0;
+        }
+
+        let mut dims = Qwen4Dims::MOE_35B;
+        dims.num_layers = 1;
+        dims.num_experts = 2;
+        dims.d = 16;
+        dims.moe_inter = 16;
+        dims.top_k = 1;
+        check_with_index_bytes(&dir, &st, &cat, &pack_path, None, dims).unwrap();
+
+        dims.top_k = 2;
+        let err = check_with_index_bytes(&dir, &st, &cat, &pack_path, None, dims)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("layer 0") && err.contains("top_k=2"), "{err}");
+
+        // Live expert geometry mismatch must still be caught when another expert is pruned.
+        dims.top_k = 1;
+        cat.entries[0].components[2].len = 64;
+        assert!(check_with_index_bytes(&dir, &st, &cat, &pack_path, None, dims).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

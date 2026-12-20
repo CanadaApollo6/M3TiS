@@ -35,8 +35,9 @@ use m3tis_cuda::dice::DiceOpsKernels;
 use m3tis_cuda::glm_ops::GlmOpsKernels;
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::mistral5_ops::Mistral5Ops;
-use m3tis_cuda::{CudaContext, Stream};
+use m3tis_cuda::{CudaContext, DeviceBuf, Stream};
 use m3tis_format::image::DecodedImage;
+use m3tis_format::reap::ReapProfile;
 use m3tis_format::{PackCatalog, PackVersion};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -76,6 +77,8 @@ pub struct Mistral5Engine {
     fwd_opts: ForwardOpts,
     chunk_rows: usize,
     summary: LoadSummary,
+    pub(super) reap_profile: Option<ReapProfile>,
+    pub(super) reap_bufs: Option<(DeviceBuf, DeviceBuf)>,
 }
 
 impl Mistral5Engine {
@@ -119,8 +122,12 @@ impl Mistral5Engine {
         let catalog = PackCatalog::open(pack_path)?;
         let expert_half_ns = validate_pack_catalog(&cfg, &catalog)?;
         let max_half_n = (cfg.expert_hidden_dim / 2) as i32;
-        let pruned_cnt = expert_half_ns.iter().filter(|&&h| h < max_half_n).count();
-        if pruned_cnt > 0 {
+        let reap_pruned_cnt = expert_half_ns.iter().filter(|&&h| h == 0).count();
+        let compacted_cnt = expert_half_ns
+            .iter()
+            .filter(|&&h| h > 0 && h < max_half_n)
+            .count();
+        if reap_pruned_cnt > 0 || compacted_cnt > 0 {
             let full_bytes_per_exp = cfg.pack_component_lens().iter().sum::<usize>() as f64;
             let full_total = full_bytes_per_exp * expert_half_ns.len() as f64;
             let kept_total: f64 = catalog
@@ -128,11 +135,16 @@ impl Mistral5Engine {
                 .iter()
                 .map(|e| e.components.iter().map(|c| c.len).sum::<usize>() as f64)
                 .sum();
-            let mean_pct = 100.0
-                * expert_half_ns.iter().map(|&h| h as f64).sum::<f64>()
-                / (expert_half_ns.len() as f64 * max_half_n as f64);
+            let live_cnt = expert_half_ns.len() - reap_pruned_cnt;
+            let mean_live_pct = if live_cnt > 0 {
+                100.0
+                    * expert_half_ns.iter().map(|&h| h as f64).sum::<f64>()
+                    / (live_cnt as f64 * max_half_n as f64)
+            } else {
+                0.0
+            };
             eprintln!(
-                "[mistral5] pruned MXFP4 pack: {pruned_cnt}/{} experts compacted, mean width {mean_pct:.1}% ({:.2}/{:.2} GiB, -{:.2} GiB)",
+                "[mistral5] pruned MXFP4 pack: {live_cnt}/{} live ({reap_pruned_cnt} REAP-pruned, {compacted_cnt} dead-neuron compacted, mean live width {mean_live_pct:.1}%, {:.2}/{:.2} GiB, -{:.2} GiB)",
                 expert_half_ns.len(),
                 kept_total / GIB,
                 full_total / GIB,
@@ -163,6 +175,11 @@ impl Mistral5Engine {
             load_mtp,
             prune_dense_exp,
         )?;
+        // Mask REAP-pruned experts in device router_biases AFTER `Mistral5Weights::load` returns so
+        // the shared `M3TISWGT` dense weight cache is never mutated for unpruned runs.
+        if catalog.has_pruned() {
+            mask_pruned_router_biases(&stream, &catalog, &weights)?;
+        }
         let (before_state, _) = ctx.mem_info()?;
 
         let max_ctx = opts.max_ctx.min(cfg.max_position_embeddings);
@@ -262,6 +279,8 @@ impl Mistral5Engine {
             fwd_opts: ForwardOpts::default(),
             chunk_rows,
             summary,
+            reap_profile: None,
+            reap_bufs: None,
         })
     }
 
@@ -478,6 +497,10 @@ pub(crate) fn validate_pack_catalog(cfg: &Mistral5Config, catalog: &PackCatalog)
     let w1_row_bytes = lat / 2 + lat / 32;
     let mut half_ns = Vec::with_capacity(catalog.entries.len());
     for (idx, entry) in catalog.entries.iter().enumerate() {
+        if entry.is_pruned() {
+            half_ns.push(0);
+            continue;
+        }
         let l0 = entry.components[0].len;
         let l1 = entry.components[1].len;
         let l2 = entry.components[2].len;
@@ -507,7 +530,64 @@ pub(crate) fn validate_pack_catalog(cfg: &Mistral5Config, catalog: &PackCatalog)
         }
         half_ns.push(e_half_n as i32);
     }
+    crate::engine::validate_pack_live_experts(catalog, cfg.num_experts_per_tok, "Mistral 5")?;
     Ok(half_ns)
+}
+
+fn mask_moe_router_biases(
+    stream: &Stream,
+    catalog: &PackCatalog,
+    moe: &weights::MoeWeights,
+) -> Result<()> {
+    let layer = moe.pack_layer;
+    let epl = catalog.experts_per_layer;
+    if layer >= catalog.layers || catalog.layer_live_count(layer) == epl {
+        return Ok(());
+    }
+    let mut biases = vec![0.0f32; epl];
+    unsafe {
+        stream.dtoh_async(
+            biases.as_mut_ptr() as *mut u8,
+            moe.router_biases.ptr(),
+            epl * 4,
+        )?;
+    }
+    stream.synchronize()?;
+    let base = layer * epl;
+    for (e, b) in biases.iter_mut().enumerate() {
+        if catalog.entries[base + e].is_pruned() {
+            *b = f32::NEG_INFINITY;
+        }
+    }
+    unsafe {
+        stream.htod_async(
+            moe.router_biases.ptr(),
+            biases.as_ptr() as *const u8,
+            epl * 4,
+        )?;
+    }
+    stream.synchronize()?;
+    Ok(())
+}
+
+fn mask_pruned_router_biases(
+    stream: &Stream,
+    catalog: &PackCatalog,
+    weights: &Mistral5Weights,
+) -> Result<()> {
+    for block in &weights.blocks {
+        if let weights::BlockFfnWeights::Moe { moe, .. } = &block.ffn {
+            mask_moe_router_biases(stream, catalog, moe)?;
+        }
+    }
+    if let Some(mtp) = &weights.mtp {
+        for layer in &mtp.layers {
+            if let Some(moe) = &layer.moe {
+                mask_moe_router_biases(stream, catalog, moe)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl InferenceEngine for Mistral5Engine {
@@ -585,6 +665,27 @@ impl InferenceEngine for Mistral5Engine {
         &self.pool.expert_hits
     }
 
+    fn set_reap_calibration(&mut self, enable: bool) -> Result<()> {
+        if enable {
+            self.reap_profile = Some(
+                ReapProfile::new(
+                    self.pool.catalog.layers,
+                    self.pool.catalog.experts_per_layer,
+                )
+                .with_top_k(self.cfg.num_experts_per_tok),
+            );
+        } else {
+            self.reap_profile = None;
+            self.reap_bufs = None;
+        }
+        Ok(())
+    }
+
+    fn take_reap_profile(&mut self) -> Option<ReapProfile> {
+        self.reap_bufs = None;
+        self.reap_profile.take()
+    }
+
     fn health(&self) -> EngineHealth {
         let (vram_slots, ram_slots) = (self.summary.vram_slots, self.summary.ram_slots);
         EngineHealth {
@@ -649,15 +750,22 @@ impl Mistral5Engine {
         let req_keys: Vec<VisionSpanKey> =
             req.vision_spans.iter().map(VisionSpanKey::from_span).collect();
 
-        // 1. Prefix cache lookup + prompt prefill
+        // 1. Prefix cache lookup + prompt prefill (bypassed during REAP calibration so every chunk
+        //    executes from a clean state without reading or polluting prefix caches).
+        let reap_active = self.reap_profile.is_some();
         let pf_t0 = Instant::now();
-        let hit = self.prefix_cache.prepare(
-            &self.stream,
-            &self.cfg,
-            &mut self.state,
-            prompt,
-            &req_keys,
-        )?;
+        let hit = if reap_active {
+            self.state.reset(&self.stream)?;
+            prefix_cache::PrefixHit::default()
+        } else {
+            self.prefix_cache.prepare(
+                &self.stream,
+                &self.cfg,
+                &mut self.state,
+                prompt,
+                &req_keys,
+            )?
+        };
         if hit.tokens < prompt.len() {
             let tail = &prompt[hit.tokens..];
             self.forward_prefill(tail, req.vision_spans)?;
@@ -667,7 +775,7 @@ impl Mistral5Engine {
         self.maybe_trace_logits("prefill")?;
 
         // Snapshot prompt prefix before generation mutates live state
-        if self.prefix_cache.enabled() {
+        if !reap_active && self.prefix_cache.enabled() {
             let _ = self
                 .prefix_cache
                 .save(&self.stream, &self.cfg, &self.state, hit);
@@ -916,7 +1024,7 @@ impl Mistral5Engine {
         let decode_secs = dec_t0.elapsed().as_secs_f64();
 
         // Save end-of-turn state into prefix cache for multi-turn continuation hits
-        if self.prefix_cache.enabled() && self.state.pos > prompt.len() {
+        if !reap_active && self.prefix_cache.enabled() && self.state.pos > prompt.len() {
             let _ = self
                 .prefix_cache
                 .save(&self.stream, &self.cfg, &self.state, hit);
@@ -1783,6 +1891,195 @@ mod tests {
         let out_q4_2 = eng_q4_2.generate_stream(&req_mtp, &mut |_| true).unwrap();
         assert_eq!(out_q4_1.generated_tokens, out_q4_2.generated_tokens);
 
+        // 6. Stack 50% REAP pruning directly on top of the variable-width `--prune-dead` pack!
+        //    Keep half_ns {128, 80, 48, 16} across live trunk experts (0,1,2,3) and prune (4,5,6,7),
+        //    preserving split hot/cold slabs alongside 0-byte REAP tombstones.
+        let mut stacked_live = vec![true; layers * num_exp];
+        for e in 4..num_exp {
+            stacked_live[e] = false;
+        }
+        let stacked_pack = dir.join("pruned_dead_plus_reap50.m3tis");
+        PackCatalog::write_pruned_copy(&pruned_pack, &stacked_pack, &stacked_live, None).unwrap();
+        let mut eng_stacked = Mistral5Engine::load_inner(
+            &ctx,
+            &ckpt,
+            &stacked_pack,
+            &q4_opts,
+            weights::DEFAULT_PRUNE_DENSE_EXP,
+        )
+        .unwrap();
+        let (sh, sc) = eng_stacked.pool.vram_hot_cold_slots();
+        assert!(sh > 0 && sc > 0, "stacked variable-width + REAP pack must preserve split slabs");
+        let out_st_ser = eng_stacked.generate_stream(&req, &mut |_| true).unwrap();
+        let out_st_mtp = eng_stacked.generate_stream(&req_mtp, &mut |_| true).unwrap();
+        assert_eq!(out_st_ser.generated_tokens, out_st_mtp.generated_tokens);
+        for e in 4..num_exp {
+            assert_eq!(eng_stacked.expert_hits()[e], 0, "pruned expert {e} must never be routed");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mistral5_reap_calibrate_prune_and_masked_routing_nano_and_flash() {
+        use m3tis_format::reap::{ReapMetric, ReapPlanOpts};
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        for flash_mode in [false, true] {
+            let tag = if flash_mode { "reap-flash" } else { "reap-nano" };
+            let dir = temp_dir(tag);
+            let wgt_dir = dir.join("wgt");
+            let pfx_dir = dir.join("pfx");
+            let (ckpt, pack) = write_synthetic_mistral5(&dir, flash_mode);
+
+            let opts = LoadOptions {
+                pack_dense_q4: true,
+                pack_head_q4: true,
+                max_ctx: 64,
+                prefill_batch: 16,
+                ram_gib: 0.0,
+                vram_gib: Some(0.5),
+                prewarm_vram: false,
+                prewarm_ram: false,
+                weight_cache_dir: Some(wgt_dir.clone()),
+                weight_cache_max_gib: 1.0,
+                prefix_cache_dir: Some(pfx_dir.clone()),
+                prefix_cache_max_gib: 0.1,
+                ..LoadOptions::default()
+            };
+
+            let prompt = [
+                1i32, 17, 42, 99, 13, 200, 77, 5, 31, 88, 120, 64, 9, 155, 211, 3, 44, 190,
+            ];
+            let cal_req = GenerateRequest {
+                prompt_tokens: &prompt,
+                vision_spans: &[],
+                max_tokens: 0,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 7,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                fwd_opts: ForwardOpts::default(),
+            };
+            let gen_req = GenerateRequest {
+                max_tokens: 8,
+                max_drafts: 0,
+                ..cal_req
+            };
+
+            // 1. Baseline unpruned run (populates M3TISWGT + M3TISPFX)
+            let mut eng_base = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            let out_base = eng_base.generate_stream(&gen_req, &mut |_| true).unwrap();
+
+            // 2. Calibrate REAP with MTP disabled (mirrors `m3tis reap calibrate`)
+            let cal_opts = LoadOptions {
+                disable_drafter: true,
+                prefix_cache_slots: 0,
+                prefix_cache_dir: None,
+                ..opts.clone()
+            };
+            let mut eng_cal = Mistral5Engine::load(&ctx, &ckpt, &pack, &cal_opts).unwrap();
+            eng_cal.set_reap_calibration(true).unwrap();
+            eng_cal.generate_stream(&cal_req, &mut |_| false).unwrap();
+            let profile = eng_cal.take_reap_profile().expect("REAP profile");
+            assert_eq!(profile.layers, 2);
+            assert_eq!(profile.experts_per_layer, 8);
+            assert_eq!(profile.top_k, 2);
+            assert_eq!(profile.total_tokens, prompt.len() as u64);
+            let trunk_obs: u64 = profile.stats[..8].iter().map(|s| s.count).sum();
+            assert_eq!(trunk_obs, (prompt.len() * 2) as u64, "{tag}: expected T*top_k trunk observations");
+            assert!(
+                profile.stats[..8]
+                    .iter()
+                    .filter(|s| s.count > 0)
+                    .all(|s| s.ean_sum > 0.0 && s.weighted_ean_sum > 0.0),
+                "{tag}: positive REAP EAN sums expected"
+            );
+            assert_eq!(
+                profile.stats[8..16].iter().map(|s| s.count).sum::<u64>(),
+                0,
+                "{tag}: disabled MTP layer should have 0 observations"
+            );
+
+            // 3. Build 50% REAP plan on trunk layer 0 (skipping MTP layer 1) and write pruned M3TISPK4 pack
+            let plan = profile
+                .build_plan(&ReapPlanOpts {
+                    ratio: 0.5,
+                    metric: ReapMetric::Reap,
+                    min_live_per_layer: 2,
+                    preserve_super_experts: false,
+                    preserve_outliers: false,
+                    protect_address_layers: false,
+                    dense_prefix: 0,
+                    skip_layers: vec![1],
+                    global: false,
+                })
+                .unwrap();
+            assert_eq!(plan.live_mask[..8].iter().filter(|&&v| v).count(), 4);
+            assert_eq!(plan.live_mask[8..16].iter().filter(|&&v| v).count(), 8);
+
+            let pruned_pack = dir.join("experts_reap50.m3tis");
+            let ranks = profile.zipf_ranks(ReapMetric::Reap);
+            PackCatalog::write_pruned_copy(&pack, &pruned_pack, &plan.live_mask, Some(&ranks))
+                .unwrap();
+            assert!(
+                std::fs::metadata(&pruned_pack).unwrap().len()
+                    < std::fs::metadata(&pack).unwrap().len(),
+                "{tag}: pruned pack must be smaller"
+            );
+
+            // 4. Load pruned pack with shared M3TISWGT + M3TISPFX dirs; verify:
+            //    - zero hits on pruned experts across prefill + decode + depth=3 MTP
+            //    - serial vs MTP bit-exact parity
+            //    - M3TISPFX v2 does NOT alias unpruned pack on first run, hits disk on second run
+            let mut eng_pruned = Mistral5Engine::load(&ctx, &ckpt, &pruned_pack, &opts).unwrap();
+            let out_pruned_serial = eng_pruned.generate_stream(&gen_req, &mut |_| true).unwrap();
+            assert!(!out_pruned_serial.prefix_from_disk, "{tag}: must not alias unpruned M3TISPFX");
+            let req_mtp = GenerateRequest {
+                max_drafts: 3,
+                ..gen_req
+            };
+            let out_pruned_mtp = eng_pruned.generate_stream(&req_mtp, &mut |_| true).unwrap();
+            assert_eq!(
+                out_pruned_mtp.generated_tokens, out_pruned_serial.generated_tokens,
+                "{tag}: pruned depth=3 MTP must match serial bit-for-bit"
+            );
+            for (k, &live) in plan.live_mask.iter().enumerate() {
+                if !live {
+                    assert_eq!(
+                        eng_pruned.expert_hits()[k],
+                        0,
+                        "{tag}: pruned expert key {k} must never be routed"
+                    );
+                }
+            }
+
+            // 5. Disk prefix roundtrip on pruned pack hits disk and matches bit-for-bit.
+            let mut eng_pruned2 = Mistral5Engine::load(&ctx, &ckpt, &pruned_pack, &opts).unwrap();
+            let out_pruned_disk = eng_pruned2.generate_stream(&req_mtp, &mut |_| true).unwrap();
+            assert!(out_pruned_disk.prefix_from_disk, "{tag}: expected disk hit on pruned pack");
+            assert_eq!(out_pruned_disk.generated_tokens, out_pruned_serial.generated_tokens);
+
+            // 6. Reloading UNPRUNED pack from the same M3TISWGT cache must match baseline bit-for-bit
+            //    (proves router_biases masking never mutated cached dense weights).
+            let mut eng_base2 = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            let out_base2 = eng_base2.generate_stream(&gen_req, &mut |_| true).unwrap();
+            assert_eq!(out_base2.generated_tokens, out_base.generated_tokens);
+
+            // 7. Pack with fewer than top_k=2 live experts in a layer must be rejected by preflight.
+            let mut too_few = vec![true; 16];
+            for v in &mut too_few[1..8] {
+                *v = false;
+            }
+            let bad_pack = dir.join("experts_too_few.m3tis");
+            PackCatalog::write_pruned_copy(&pack, &bad_pack, &too_few, None).unwrap();
+            assert!(
+                Mistral5Engine::preflight_cpu(&ckpt, &bad_pack).is_err(),
+                "{tag}: preflight must reject layer with 1 < top_k=2 live experts"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

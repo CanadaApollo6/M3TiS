@@ -26,7 +26,7 @@ impl Buffers {
         let (mixed, post) = d.mlp_input_layer(&self.x, l, layer_idx, 0, state, pos, 1)?;
         d.s.dtod_async(self.mixed.ptr(), mixed.ptr(), self.mixed.len())?;
         d.s.dtod_async(self.post.ptr(), post.ptr(), self.post.len())?;
-        d.route(&self.mixed, &l.moe, &self.picks, &self.weights, 1, None)
+        d.route(&self.mixed, &l.moe, Some(layer_idx), &self.picks, &self.weights, 1, None)
     }
 
     fn shared(&self, d: &Device, l: &Layer) -> Result<()> {

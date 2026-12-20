@@ -322,12 +322,17 @@ KERNEL m3tis_m5_router_topk(const float *logits, const float *bias, int *topk_id
     __shared__ int64_t keys[1024];
     __shared__ float scores[1024];
     for (int e = tid; e < num_experts; e += blockDim.x) {
-        float l = row[e];
-        float s = sigmoidf_exact(l);
         float b = bias ? bias[e] : 0.0f;
-        float k = bias_on_logits ? (l + b) : (s + b);
-        scores[e] = s;
-        keys[e] = router_rank_key(k, e, num_experts);
+        if (b == -CUDART_INF_F) {
+            scores[e] = 0.0f;
+            keys[e] = INT64_MIN + 1;
+        } else {
+            float l = row[e];
+            float s = sigmoidf_exact(l);
+            float k = bias_on_logits ? (l + b) : (s + b);
+            scores[e] = s;
+            keys[e] = router_rank_key(k, e, num_experts);
+        }
     }
     __syncthreads();
 
@@ -556,11 +561,16 @@ KERNEL m3tis_m5_mxfp4_pf_w1_act(const bf *x, const byte *w1_lo, const byte *w1_h
 
 // Grouped WMMA Tensor-Core prefill W2 (multiplies each route row by its routing weight).
 // Supports per-group variable pruned `2 * group_half_ns[group]` and split hot/cold VRAM slabs.
+// When `Reap == true`, accumulates exact unweighted FP32 `||f_e(t)||_2^2` and order-preserving
+// `max_d f_e(t)_d` per route BEFORE gate weighting and BF16 rounding.
 // grid = (n / 16, active_groups, 1), block = 32.
-KERNEL m3tis_m5_mxfp4_pf_w2(const bf *mid, const byte *w2, const int *slots,
-                            const int *group_half_ns, const int *offsets, const int *active,
-                            const float *weights, bf *out_sorted, int routes, int n, int max_k,
-                            int capacity, int hot_slots, size_t hot_stride, size_t cold_stride) {
+template <bool Reap>
+static __device__ void m5_mxfp4_pf_w2_impl(const bf *mid, const byte *w2, const int *slots,
+                                           const int *group_half_ns, const int *offsets,
+                                           const int *active, const float *weights, bf *out_sorted,
+                                           float *reap_sq, unsigned int *reap_max_ord, int routes,
+                                           int n, int max_k, int capacity, int hot_slots,
+                                           size_t hot_stride, size_t cold_stride) {
     int group = blockIdx.y;
     if (group >= *active)
         return;
@@ -613,8 +623,46 @@ KERNEL m3tis_m5_mxfp4_pf_w2(const bf *mid, const byte *w2, const int *slots,
                     hit ? bf(y[i] * weights[route]) : bf(0.0f);
             }
         }
+        if constexpr (Reap) {
+            if (lane < 16) {
+                int route = m + lane;
+                if (route < end) {
+                    float sq = 0.0f;
+                    float mx = -__int_as_float(0x7f800000);
+                    for (int c = 0; c < 16; ++c) {
+                        float v = hit ? y[lane * 16 + c] : 0.0f;
+                        sq = fmaf(v, v, sq);
+                        mx = fmaxf(mx, v);
+                    }
+                    atomicAdd(reap_sq + route, sq);
+                    unsigned int bits = __float_as_uint(mx);
+                    unsigned int ord = (bits & 0x80000000u) ? (~bits) : (bits | 0x80000000u);
+                    atomicMax(reap_max_ord + route, ord);
+                }
+            }
+        }
         __syncwarp();
     }
+}
+
+KERNEL m3tis_m5_mxfp4_pf_w2(const bf *mid, const byte *w2, const int *slots,
+                            const int *group_half_ns, const int *offsets, const int *active,
+                            const float *weights, bf *out_sorted, int routes, int n, int max_k,
+                            int capacity, int hot_slots, size_t hot_stride, size_t cold_stride) {
+    m5_mxfp4_pf_w2_impl<false>(mid, w2, slots, group_half_ns, offsets, active, weights, out_sorted,
+                               nullptr, nullptr, routes, n, max_k, capacity, hot_slots, hot_stride,
+                               cold_stride);
+}
+
+KERNEL m3tis_m5_mxfp4_pf_w2_reap(const bf *mid, const byte *w2, const int *slots,
+                                 const int *group_half_ns, const int *offsets, const int *active,
+                                 const float *weights, bf *out_sorted, float *reap_sq,
+                                 unsigned int *reap_max_ord, int routes, int n, int max_k,
+                                 int capacity, int hot_slots, size_t hot_stride,
+                                 size_t cold_stride) {
+    m5_mxfp4_pf_w2_impl<true>(mid, w2, slots, group_half_ns, offsets, active, weights, out_sorted,
+                              reap_sq, reap_max_ord, routes, n, max_k, capacity, hot_slots,
+                              hot_stride, cold_stride);
 }
 
 // Scatter-reduce sorted prefill W2 outputs back to token order [T, n].

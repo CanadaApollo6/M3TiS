@@ -2064,21 +2064,39 @@ impl TieredExpertPool {
         let mut hot = 0;
         let mut cold = 0;
         for l in [Some(current), Some(next), (first_pinned && current != 0 && next != 0).then_some(0)].into_iter().flatten() {
-            for &is_cold in &self.vram_cache.is_cold[l * n..(l + 1) * n] {
-                if is_cold && self.vram_cache.cold.is_some() { cold += 1; } else { hot += 1; }
+            for k in l * n..(l + 1) * n {
+                if self.catalog.entries[k].is_pruned() {
+                    continue;
+                }
+                if self.vram_cache.cold.is_some() && self.vram_cache.is_cold[k] {
+                    cold += 1;
+                } else {
+                    hot += 1;
+                }
             }
         }
         if hot > self.vram_hot_slots || cold > self.vram_cold_slots { return Ok(0); }
-        let next_keys = next * n..(next + 1) * n;
-        let candidates: Vec<_> = next_keys.clone()
-            .filter(|&key| self.vram_cache.peek(key).is_none() && self.ram_cache.peek(key).is_some()).collect();
+        let next_live_keys: Vec<usize> = (next * n..(next + 1) * n)
+            .filter(|&k| !self.catalog.entries[k].is_pruned())
+            .collect();
+        let candidates: Vec<_> = next_live_keys
+            .iter()
+            .copied()
+            .filter(|&key| self.vram_cache.peek(key).is_none() && self.ram_cache.peek(key).is_some())
+            .collect();
         if candidates.is_empty() { return Ok(0); }
         let mut lease = self.vram_cache.current_keys().to_vec();
-        lease.extend(next_keys);
+        lease.extend_from_slice(&next_live_keys);
         self.vram_cache.release();
         self.vram_cache.protect(&lease)?;
-        // Earlier H2D sources remain untouched until both promotions complete on this stream.
-        let mut sources = self.ram_cache.current_keys().to_vec();
+        // Earlier H2D sources still resident in RAM remain untouched until promotions complete on this stream.
+        let mut sources: Vec<usize> = self
+            .ram_cache
+            .current_keys()
+            .iter()
+            .copied()
+            .filter(|&key| self.ram_cache.peek(key).is_some())
+            .collect();
         let protected_sources: std::collections::HashSet<_> = sources.iter().copied()
             .filter(|key| (next * n..(next + 1) * n).contains(key)).collect();
         sources.extend_from_slice(&candidates);
@@ -2179,10 +2197,19 @@ impl TieredExpertPool {
         let first_pinned = layer > 0 && self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
         let fits = |cache: &SplitSlotCache, pinned: bool| {
             let counts = |l: usize| {
-                let cold = if cache.cold.is_some() {
-                    cache.is_cold[l * n..(l + 1) * n].iter().filter(|&&value| value).count()
-                } else { 0 };
-                (n - cold, cold)
+                let mut hot = 0usize;
+                let mut cold = 0usize;
+                for k in l * n..(l + 1) * n {
+                    if self.catalog.entries[k].is_pruned() {
+                        continue;
+                    }
+                    if cache.cold.is_some() && cache.is_cold[k] {
+                        cold += 1;
+                    } else {
+                        hot += 1;
+                    }
+                }
+                (hot, cold)
             };
             let (h, c) = counts(layer);
             let (ph, pc) = if pinned { counts(0) } else { (0, 0) };
@@ -5395,5 +5422,164 @@ mod tests {
             b.ram.0 * hot_per_exp + b.ram.1 * cold_per_exp <= ram_bytes,
             "RAM budget must not overshoot"
         );
+    }
+
+    #[test]
+    fn layer_lru_can_lease_and_stage_skip_pruned_tombstones() {
+        let pid = std::process::id();
+        let src = std::env::temp_dir().join(format!("m3tis_cache_llru_src_{pid}.m3tis"));
+        let dst = std::env::temp_dir().join(format!("m3tis_cache_llru_dst_{pid}.m3tis"));
+        // 3 layers x 16 experts @ 3 * 1 MiB = 3 MiB/expert. Prune 50% -> 8 live/layer (24 MiB/layer).
+        let buf = vec![0x3Cu8; 1 << 20];
+        let payloads: Vec<_> = (0..48u32)
+            .map(|i| (i, [(&buf[..], 3u8), (&buf[..], 3u8), (&buf[..], 3u8)]))
+            .collect();
+        PackCatalog::write_v2(&src, 3, 16, &payloads).unwrap();
+        let live: Vec<bool> = (0..48).map(|k| k % 2 == 0).collect();
+        PackCatalog::write_pruned_copy(&src, &dst, &live, None).unwrap();
+
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        // Budget 48 MiB VRAM (16 slots = 2 live layers, < 2 unpruned layers of 32 slots;
+        // actually even 16 slots == 1 unpruned layer, so give 42 MiB -> 14 slots < 16 unpruned/layer!).
+        // With 14 VRAM slots (>= 8 live/layer, < 16 unpruned/layer) and 96 MiB RAM (all 24 live fit in RAM),
+        // `can_lease_layer` MUST be true when tombstones are skipped, and `stage_next_prefill_layer`
+        // must stage only live keys without overflowing `protect`!
+        let vram_gib = (48.0 * (1u64 << 20) as f64) / GIB as f64; // 16 slots = 2 live layers
+        let ram_gib = (96.0 * (1u64 << 20) as f64) / GIB as f64;
+        let mut pool = TieredExpertPool::open_layer_lru_with_io_priority(
+            &ctx,
+            &dst,
+            vram_gib,
+            ram_gib,
+            EvictionPolicy::TwoQLfu,
+            false,
+            4,
+            false,
+        )
+        .expect("open pruned layer-lru pool");
+        assert!(pool.vram_slots() >= 8 && pool.vram_slots() < 24, "vram_slots={}", pool.vram_slots());
+        for l in 0..3 {
+            assert!(
+                pool.can_lease_layer(l),
+                "can_lease_layer({l}) must count only 8 live experts, not 16 total"
+            );
+        }
+        // Put L0 and L1 live experts into RAM/VRAM, then evict all 8 L1 VRAM entries after sync so
+        // `stage_next_prefill_layer(0, 1)` must promote every live L1 expert from RAM.
+        let mut scales = scales::Exl3ScaleBank::alloc(&ctx, 48, pool.vram_slots(), 128, 128).unwrap();
+        let l0_live: Vec<usize> = (0..16).filter(|&k| live[k]).collect();
+        let l1_live: Vec<usize> = (16..32).filter(|&k| live[k]).collect();
+        pool.demand_with_scales(&stream, 16, 16, &l1_live, &mut scales).unwrap();
+        pool.mark_compute_done(&stream).unwrap();
+        pool.demand_with_scales(&stream, 0, 16, &l0_live, &mut scales).unwrap();
+        pool.mark_compute_done(&stream).unwrap();
+        stream.synchronize().unwrap();
+        for &k in &l1_live {
+            assert!(pool.vram_cache.evict_key(k).is_some(), "layer 1 key {k} should be in VRAM before eviction");
+            assert!(pool.vram_cache.peek(k).is_none(), "layer 1 key {k} should be evicted from VRAM");
+            assert!(pool.ram_cache.peek(k).is_some(), "layer 1 key {k} should remain resident in RAM");
+        }
+        let staged = pool.stage_next_prefill_layer(0, 1, &mut scales).unwrap();
+        assert_eq!(staged, l1_live.len(), "must promote all {} live layer-1 experts", l1_live.len());
+        for &k in &l1_live {
+            assert!(pool.vram_cache.peek(k).is_some(), "layer 1 key {k} should be staged into VRAM");
+        }
+        for (k, &is_live) in live.iter().enumerate() {
+            if !is_live {
+                assert!(pool.vram_cache.peek(k).is_none(), "pruned key {k} must never be staged");
+            }
+        }
+        pool.copy_stream.synchronize().unwrap();
+        pool.mark_compute_done(&stream).unwrap();
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+    }
+
+    #[test]
+    fn layer_lru_repeated_stage_drops_written_back_ram_leases() {
+        let pid = std::process::id();
+        let src = std::env::temp_dir().join(format!("m3tis_cache_llru_rep_src_{pid}.m3tis"));
+        let dst = std::env::temp_dir().join(format!("m3tis_cache_llru_rep_dst_{pid}.m3tis"));
+        // 8 layers x 16 experts @ 3 * 64 KiB = 192 KiB/expert. Prune 50% -> 8 live/layer (64 live total).
+        let layers = 8usize;
+        let epl = 16usize;
+        let comp_bytes = 64usize << 10;
+        let per_exp = 3 * comp_bytes;
+        let buf = vec![0x5Au8; comp_bytes];
+        let payloads: Vec<_> = (0..(layers * epl) as u32)
+            .map(|i| (i, [(&buf[..], 3u8), (&buf[..], 3u8), (&buf[..], 3u8)]))
+            .collect();
+        PackCatalog::write_v2(&src, layers, epl, &payloads).unwrap();
+        let live: Vec<bool> = (0..(layers * epl)).map(|k| k % 2 == 0).collect();
+        PackCatalog::write_pruned_copy(&src, &dst, &live, None).unwrap();
+
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        // 24 VRAM slots (L0 pinned + 2 rotating live layers) + 40 RAM slots (5 live layers) == 64 live total.
+        // Add PF_STAGE_SLOTS (16) to raw VRAM budget because open_inner subtracts pf_stage_bytes when > 2x.
+        let vram_gib = ((24 + PF_STAGE_SLOTS) * per_exp) as f64 / GIB as f64;
+        let ram_gib = (40 * per_exp) as f64 / GIB as f64;
+        let mut pool = TieredExpertPool::open_layer_lru_with_io_priority(
+            &ctx,
+            &dst,
+            vram_gib,
+            ram_gib,
+            EvictionPolicy::TwoQLfu,
+            false,
+            4,
+            false,
+        )
+        .expect("open pruned repeated-stage pool");
+        assert_eq!(pool.vram_slots(), 24, "expected 24 VRAM slots");
+        assert_eq!(pool.ram_hot_slots + pool.ram_cold_slots, 40, "expected 40 RAM slots");
+
+        let mut scales =
+            scales::Exl3ScaleBank::alloc(&ctx, layers * epl, pool.vram_slots(), 128, 128).unwrap();
+        pool.prewarm_vram(&stream, &mut scales, true, true).unwrap();
+        stream.synchronize().unwrap();
+        let disk_after_prewarm = pool.stats.disk_misses;
+
+        let live_by_layer: Vec<Vec<usize>> = (0..layers)
+            .map(|l| (l * epl..(l + 1) * epl).filter(|&k| live[k]).collect())
+            .collect();
+        // Run 3 full passes: writeback swaps displaced VRAM layers into RAM on every layer transition.
+        // Retaining evicted RAM sources in `ram_cache.current_keys()` overflows the 40-slot RAM cap on pass 2.
+        let mut total_staged = 0usize;
+        for pass in 0..3 {
+            for l in 0..layers {
+                pool.demand_with_scales(&stream, l * epl, epl, &live_by_layer[l], &mut scales)
+                    .unwrap_or_else(|e| panic!("pass {pass} layer {l} demand failed: {e}"));
+                let next = (l + 1) % layers;
+                total_staged += pool
+                    .stage_next_prefill_layer(l, next, &mut scales)
+                    .unwrap_or_else(|e| panic!("pass {pass} stage {l}->{next} failed: {e}"));
+                pool.mark_compute_done(&stream).unwrap();
+            }
+        }
+        stream.synchronize().unwrap();
+        pool.copy_stream.synchronize().unwrap();
+        assert!(
+            total_staged >= 15 * 8,
+            "expected repeated layer staging across all 3 passes, got {total_staged}"
+        );
+        assert!(
+            pool.layer_writeback_bytes > 0,
+            "expected layer writeback to run during repeated staging"
+        );
+        assert_eq!(
+            pool.stats.disk_misses, disk_after_prewarm,
+            "expected zero NVMe reads across all 3 passes in 100% exclusive VRAM+RAM residency"
+        );
+        for (k, &is_live) in live.iter().enumerate() {
+            if !is_live {
+                assert!(pool.vram_cache.peek(k).is_none(), "pruned key {k} in VRAM");
+                assert!(pool.ram_cache.peek(k).is_none(), "pruned key {k} in RAM");
+            }
+        }
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
     }
 }

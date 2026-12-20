@@ -58,6 +58,10 @@ impl PrefixCache {
                 h.update(&crate::prefix_disk::fnv1a_u64(params_raw).to_le_bytes());
                 h.update(&weights.source_content_digest.to_le_bytes());
                 h.update(&pack_id.to_le_bytes());
+                let mask_hash = pool.catalog.pruned_mask_hash();
+                if mask_hash != 0 {
+                    h.update(&mask_hash.to_le_bytes());
+                }
                 h.update(&[
                     weights.dense_mode as u8,
                     u8::from(weights.head_q4),

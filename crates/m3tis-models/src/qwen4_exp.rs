@@ -451,8 +451,11 @@ pub(crate) fn preflight_cpu(
     opts: &LoadOptions,
 ) -> Result<()> {
     let cfg = Qwen4ExpConfig::load(dir)?;
-    let dims = cfg.dims;
-    crate::engine::resolve_moe_routing(dims.k_train, dims.num_experts, opts)?;
+    let mut dims = cfg.dims;
+    let (active_top_k, norm_k) =
+        crate::engine::resolve_moe_routing(dims.k_train, dims.num_experts, opts)?;
+    dims.top_k = active_top_k;
+    dims.norm_k = norm_k;
     let catalog = m3tis_format::PackCatalog::open_exl3(pack)
         .map_err(|e| format!("{}: {e}", pack.display()))?;
     let idx_raw = pack_identity::read_index_bytes(dir)?;
@@ -1304,6 +1307,8 @@ struct Device {
     rope_delta: std::cell::Cell<i32>,
     /// Zeroed u32 that `q4_route_one` launches on `s` share (each leaves it at zero).
     route_counter: DeviceBuf,
+    /// Optional `[depth, num_experts]` u8 live-expert mask uploaded when a REAP-pruned pack is loaded.
+    live_masks: Option<DeviceBuf>,
     /// Index rotary frequency table for the decode-path index kernels.
     index_freqs: DeviceBuf,
     /// Zeroed per-key-head counters that `q4_gdn_conv_step` launches share (each leaves them at zero).
@@ -1381,6 +1386,9 @@ pub struct Qwen4ExpModel {
     /// Number of loaded LoRA `(A, B)` pairs and their total GPU VRAM footprint.
     lora_pairs: usize,
     lora_bytes: usize,
+    /// Active REAP calibration profile & lazy per-tile device accumulators (`(reap_sq, reap_max_ord)`).
+    reap_profile: Option<m3tis_format::reap::ReapProfile>,
+    reap_bufs: Option<(DeviceBuf, DeviceBuf)>,
 }
 impl Qwen4ExpModel {
     fn load(
@@ -1441,6 +1449,16 @@ impl Qwen4ExpModel {
         let catalog = m3tis_format::PackCatalog::open_exl3(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
         pack_identity::check_with_index_bytes(dir, &st, &catalog, pack, idx_raw.as_deref(), dims)?;
         let catalog_bytes = catalog.file_bytes;
+        let live_mask_host = catalog.has_pruned().then(|| {
+            let n = depth * dims.num_experts;
+            let mut m = vec![1u8; n];
+            for (k, entry) in catalog.entries.iter().take(n).enumerate() {
+                if entry.is_pruned() {
+                    m[k] = 0;
+                }
+            }
+            m
+        });
         drop(catalog);
         // Detect vision from the already-parsed config buffer and open shard index (zero path reopens).
         let vision = crate::vision::detect_vision_spec_from_loaded(dir, &cfg_raw, &st)?;
@@ -1691,6 +1709,15 @@ impl Qwen4ExpModel {
             }
             None => None,
         };
+        let live_masks = match live_mask_host {
+            Some(mask) => {
+                let buf = ctx.alloc_device(mask.len())?;
+                unsafe { s.htod_async(buf.ptr(), mask.as_ptr(), mask.len())?; }
+                s.synchronize()?;
+                Some(buf)
+            }
+            None => None,
+        };
         let dev = Device {
             kv_pool,
             ddr5_kv,
@@ -1701,6 +1728,7 @@ impl Qwen4ExpModel {
             mrope_pos: std::cell::Cell::new(0),
             rope_delta: std::cell::Cell::new(0),
             route_counter,
+            live_masks,
             index_freqs,
             gdn_done,
             q: Qwen35Ops::load_fp16_attention_heads(ctx, dims.attn_heads)?,
@@ -2051,7 +2079,10 @@ impl Qwen4ExpModel {
         }
         let (exl3_ptr_tables, _) = pool.build_exl3_slot_tables(ctx, &dev.s, 6)?;
         dev.s.synchronize()?;
-        let all_fit_vram = pool.vram_slots() >= depth * dims.num_experts;
+        let live_in_depth = (0..depth * dims.num_experts)
+            .filter(|&k| !pool.catalog.entries[k].is_pruned())
+            .count();
+        let all_fit_vram = pool.vram_slots() >= live_in_depth;
         let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if opts.prewarm_vram && depth == cfg.num_layers {
             pool.prewarm_vram(&dev.s, &mut scales, true, opts.prewarm_ram && !all_fit_vram)?
         } else {
@@ -2095,12 +2126,20 @@ impl Qwen4ExpModel {
             lora_label,
             lora_pairs,
             lora_bytes,
+            reap_profile: None,
+            reap_bufs: None,
         }, state, vision, drafter))
     }
     pub(super) fn all_experts_vram_resident(&self) -> bool {
         let total = self.layers.len() * self.cfg.dims.num_experts;
-        self.moe.pool.vram_slots() >= total
-            && (0..total).all(|k| self.moe.pool.vram_cache.peek(k).is_some())
+        let live = (0..total)
+            .filter(|&k| !self.moe.pool.catalog.entries[k].is_pruned())
+            .count();
+        self.moe.pool.vram_slots() >= live
+            && (0..total).all(|k| {
+                self.moe.pool.catalog.entries[k].is_pruned()
+                    || self.moe.pool.vram_cache.peek(k).is_some()
+            })
     }
     #[cfg(test)]
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
@@ -3315,14 +3354,25 @@ impl Device {
         Ok((mixed, next.unwrap()))
     }
 
+    /// Device pointer to `layer`'s `[num_experts] u8` REAP live-expert mask, or `0` if unpruned.
+    #[inline]
+    pub(super) fn layer_live_mask(&self, layer: usize) -> CuDevicePtr {
+        self.live_masks
+            .as_ref()
+            .map_or(0, |b| b.at(layer * self.dims.num_experts))
+    }
+
     /// `miss` = (layer map, mask): also store which picks the map has no slot for (r == 1).
-    fn route(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, r: usize,
+    /// `layer = Some(l)` applies `l`'s REAP live-expert mask if pruned; `None` is for standalone MTP.
+    #[allow(clippy::too_many_arguments)]
+    fn route(&self, x: &DeviceBuf, m: &Moe, layer: Option<usize>, picks: &DeviceBuf, weights: &DeviceBuf, r: usize,
              miss: Option<(CuDevicePtr, CuDevicePtr)>) -> Result<()> {
         let dims = self.dims;
+        let live_mask = layer.map_or(0, |l| self.layer_live_mask(l));
         if let (1, Some((map, missing)), true) = (r, miss, dims.uses_default_routing() && fused_route()) {
             let logits = self.temp(dims.num_experts * 4)?;
             self.q.q4_route_one(&self.s, x.ptr(), m.router.ptr(), logits.ptr(), picks.ptr(),
-                weights.ptr(), map, missing, self.route_counter.ptr(), None)?;
+                weights.ptr(), map, missing, self.route_counter.ptr(), None, live_mask)?;
             return Ok(());
         }
         let logits = if r >= 128 && router_tc() {
@@ -3337,6 +3387,11 @@ impl Device {
         } else {
             self.project(x, &m.router, dims.d, dims.num_experts, r, Projection::Plain)?
         };
+        if live_mask != 0 {
+            self.q.mask_router_logits(
+                &self.s, logits.ptr(), live_mask, r, dims.num_experts, dims.num_experts,
+            )?;
+        }
         self.q.softmax_topk_missing_calibrated(
             &self.s, logits.ptr(), picks.ptr(), weights.ptr(), r, dims.num_experts, dims.top_k, dims.norm_k, miss)?;
         Ok(())
@@ -3344,16 +3399,17 @@ impl Device {
 
     /// One-row `route` followed by `publish_routes(.., row, missing, Some(groups))`.
     #[allow(clippy::too_many_arguments)]
-    fn route_publish(&self, x: &DeviceBuf, m: &Moe, picks: &DeviceBuf, weights: &DeviceBuf, map: CuDevicePtr,
+    fn route_publish(&self, x: &DeviceBuf, m: &Moe, layer: usize, picks: &DeviceBuf, weights: &DeviceBuf, map: CuDevicePtr,
                      missing: CuDevicePtr, row: CuDevicePtr, groups: [CuDevicePtr; 4]) -> Result<()> {
         let dims = self.dims;
         if dims.uses_default_routing() && fused_route() {
             let logits = self.temp(dims.num_experts * 4)?;
             self.q.q4_route_one(&self.s, x.ptr(), m.router.ptr(), logits.ptr(), picks.ptr(),
-                weights.ptr(), map, missing, self.route_counter.ptr(), Some((row, groups)))?;
+                weights.ptr(), map, missing, self.route_counter.ptr(), Some((row, groups)),
+                self.layer_live_mask(layer))?;
             return Ok(());
         }
-        self.route(x, m, picks, weights, 1, None)?;
+        self.route(x, m, Some(layer), picks, weights, 1, None)?;
         self.op.publish_routes(&self.s, picks.ptr(), map, row, missing, Some(groups))?;
         Ok(())
     }
@@ -3365,7 +3421,13 @@ impl Device {
         let mut seen = [false; 512];
         let mut keys = Vec::with_capacity(ids.len().min(e));
         for &id in ids.iter().rev() {
+            if !(0..e as i32).contains(&id) {
+                return Err(format!("Qwen4 router produced out-of-range expert ID {id} in layer {i}").into());
+            }
             let expert = id as usize;
+            if runtime.pool.catalog.entries[base + expert].is_pruned() {
+                return Err(format!("Qwen4 router selected pruned expert {expert} in layer {i}").into());
+            }
             if !std::mem::replace(&mut seen[expert], true) {
                 keys.push(base + expert);
             }
@@ -3380,36 +3442,116 @@ impl Device {
 
     fn routed(&self, x: &DeviceBuf, runtime: &MoeRuntime, i: usize, picks: &DeviceBuf,
               weights: &DeviceBuf, r: usize, unique: usize) -> Result<Temporary> {
+        self.routed_inner(x, runtime, i, picks, weights, r, unique, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn routed_reap(
+        &self,
+        x: &DeviceBuf,
+        runtime: &MoeRuntime,
+        i: usize,
+        picks: &DeviceBuf,
+        weights: &DeviceBuf,
+        r: usize,
+        unique: usize,
+        ids: &[i32],
+        reap_bufs: &mut Option<(DeviceBuf, DeviceBuf)>,
+        profile: &mut m3tis_format::reap::ReapProfile,
+    ) -> Result<Temporary> {
+        self.routed_inner(x, runtime, i, picks, weights, r, unique, Some((ids, reap_bufs, profile)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn routed_inner(
+        &self,
+        x: &DeviceBuf,
+        runtime: &MoeRuntime,
+        i: usize,
+        picks: &DeviceBuf,
+        weights: &DeviceBuf,
+        r: usize,
+        unique: usize,
+        reap: Option<(&[i32], &mut Option<(DeviceBuf, DeviceBuf)>, &mut m3tis_format::reap::ReapProfile)>,
+    ) -> Result<Temporary> {
         let dims = self.dims;
-        let slots = self.temp(r * dims.top_k * 4)?;
+        let p = r * dims.top_k;
+        let slots = self.temp(p * 4)?;
         self.remap.remap_i32(
             &self.s,
             picks.ptr(),
             slots.ptr(),
             runtime.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64,
-            (r * dims.top_k) as i32,
+            p as i32,
             dims.num_experts as i32,
             dims.num_experts as i32,
             runtime.pool.vram_slots() as i32,
         )?;
         let routed = self.temp(r * dims.d * 4)?;
         let view = runtime.view(dims.d, dims.moe_inter, Codebook::Mul1);
-        self.experts.run_moe_ext(
-            &self.s,
-            &view,
-            &self.es,
-            x.ptr(),
-            dims.d,
-            InputDType::F32,
-            slots.ptr(),
-            weights.ptr(),
-            routed.ptr(),
-            r,
-            dims.top_k,
-            true,
-            unique,
-            false,
-        )?;
+        if let Some((ids, reap_bufs, profile)) = reap {
+            debug_assert_eq!(ids.len(), p);
+            let need_bytes = p * 4;
+            let realloc = reap_bufs
+                .as_ref()
+                .is_none_or(|(sq, ord)| sq.len() < need_bytes || ord.len() < need_bytes);
+            if realloc {
+                *reap_bufs = Some((self.ctx.alloc_device(need_bytes)?, self.ctx.alloc_device(need_bytes)?));
+            }
+            let (d_sq, d_ord) = reap_bufs.as_ref().unwrap();
+            self.s.memset_d32_async(d_sq.ptr(), 0, p)?;
+            self.s.memset_d32_async(d_ord.ptr(), 0, p)?;
+            self.experts.run_moe_ext_reap(
+                &self.s,
+                &view,
+                &self.es,
+                x.ptr(),
+                dims.d,
+                InputDType::F32,
+                slots.ptr(),
+                weights.ptr(),
+                routed.ptr(),
+                d_sq.ptr(),
+                d_ord.ptr(),
+                r,
+                dims.top_k,
+                true,
+                unique,
+                false,
+            )?;
+            let mut h_sq = vec![0.0f32; p];
+            let mut h_ord = vec![0u32; p];
+            let mut h_wts = vec![0.0f32; p];
+            unsafe {
+                self.s.dtoh_async(h_sq.as_mut_ptr() as *mut u8, d_sq.ptr(), need_bytes)?;
+                self.s.dtoh_async(h_ord.as_mut_ptr() as *mut u8, d_ord.ptr(), need_bytes)?;
+                self.s.dtoh_async(h_wts.as_mut_ptr() as *mut u8, weights.ptr(), need_bytes)?;
+            }
+            self.s.synchronize()?;
+            let base = i * dims.num_experts;
+            for idx in 0..p {
+                let l2 = h_sq[idx].max(0.0).sqrt();
+                let mx = Exl3MoeKernels::decode_ordered_f32(h_ord[idx]);
+                profile.observe(base + ids[idx] as usize, h_wts[idx], l2, mx);
+            }
+        } else {
+            self.experts.run_moe_ext(
+                &self.s,
+                &view,
+                &self.es,
+                x.ptr(),
+                dims.d,
+                InputDType::F32,
+                slots.ptr(),
+                weights.ptr(),
+                routed.ptr(),
+                r,
+                dims.top_k,
+                true,
+                unique,
+                false,
+            )?;
+        }
         Ok(routed)
     }
 
@@ -3427,14 +3569,45 @@ impl Device {
 
     fn moe(&self, x: &DeviceBuf, m: &Moe, runtime: &mut MoeRuntime, i: usize, r: usize)
         -> Result<(Temporary, Vec<i32>)> {
+        self.moe_inner(x, m, runtime, i, r, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_reap(
+        &self,
+        x: &DeviceBuf,
+        m: &Moe,
+        runtime: &mut MoeRuntime,
+        i: usize,
+        r: usize,
+        reap_bufs: &mut Option<(DeviceBuf, DeviceBuf)>,
+        profile: &mut m3tis_format::reap::ReapProfile,
+    ) -> Result<(Temporary, Vec<i32>)> {
+        self.moe_inner(x, m, runtime, i, r, Some((reap_bufs, profile)))
+    }
+
+    fn moe_inner(
+        &self,
+        x: &DeviceBuf,
+        m: &Moe,
+        runtime: &mut MoeRuntime,
+        i: usize,
+        r: usize,
+        reap: Option<(&mut Option<(DeviceBuf, DeviceBuf)>, &mut m3tis_format::reap::ReapProfile)>,
+    ) -> Result<(Temporary, Vec<i32>)> {
         let dims = self.dims;
         let picks = self.temp(r * dims.top_k * 4)?;
         let weights = self.temp(r * dims.top_k * 4)?;
-        self.route(x, m, &picks, &weights, r, None)?;
+        self.route(x, m, Some(i), &picks, &weights, r, None)?;
         let ids = self.read::<i32>(&picks)?;
         dump_routes(0, i, &ids);
         let unique = self.demand(runtime, i, &ids)?;
-        let routed = self.routed(x, runtime, i, &picks, &weights, r, unique)?;
+        let routed = match reap {
+            Some((reap_bufs, profile)) => {
+                self.routed_reap(x, runtime, i, &picks, &weights, r, unique, &ids, reap_bufs, profile)?
+            }
+            None => self.routed(x, runtime, i, &picks, &weights, r, unique)?,
+        };
         runtime.pool.mark_compute_done(&self.s)?;
         let (shared, sg) = self.shared(x, m, r)?;
         self.q.shared_residual_add(&self.s, routed.ptr(), shared.ptr(), sg.ptr(), r, dims.d)?;
@@ -3521,7 +3694,11 @@ impl Qwen4ExpModel {
                 }
             }
         }
-        let (o, routes) = d.moe(&y, &l.moe, &mut self.moe, i, r)?;
+        let (o, routes) = if let Some(ref mut profile) = self.reap_profile {
+            d.moe_reap(&y, &l.moe, &mut self.moe, i, r, &mut self.reap_bufs, profile)?
+        } else {
+            d.moe(&y, &l.moe, &mut self.moe, i, r)?
+        };
         d.op.apply(&d.s, x.ptr(), post.ptr(), o.ptr(), dims.d, r * dims.hd)?;
         d.maybe_capture_completed_tap(i, x.ptr(), row_offset, r)?;
         Ok(routes)
@@ -3592,9 +3769,17 @@ impl Qwen4ExpModel {
                 st.ark_pool_safe_steps = st.ark_pool_safe_steps.saturating_sub(n);
             }
             st.position += n;
-            let Some(dest) = &output else { return Ok(x) };
+            let Some(dest) = &output else {
+                if let Some(ref mut prof) = self.reap_profile {
+                    prof.add_tokens(r as u64);
+                }
+                return Ok(x);
+            };
             self.dev.s.dtod_async(dest.at(offset * self.dev.dims.hd * 4), x.ptr(), x.len())?;
             offset += n;
+        }
+        if let Some(ref mut prof) = self.reap_profile {
+            prof.add_tokens(r as u64);
         }
         for (layer, routes) in routes_by_layer.iter().enumerate() { observe(layer, routes); }
         Ok(output.expect("split forward output"))
@@ -3653,7 +3838,7 @@ impl Qwen4ExpModel {
             drop(pending);
             d.s.dtod_async(tile.mixed.ptr(), mixed.ptr(), tile.mixed.len())?;
             d.s.dtod_async(tile.post.ptr(), post.ptr(), tile.post.len())?;
-            d.route(&tile.mixed, &l.moe, &tile.picks, &tile.weights, rows, None)?;
+            d.route(&tile.mixed, &l.moe, Some(layer), &tile.picks, &tile.weights, rows, None)?;
             d.s.dtod_async(all_picks.at(tile.start * dims.top_k * 4), tile.picks.ptr(), tile.picks.len())?;
         }
         let d = &self.dev;
@@ -3684,8 +3869,9 @@ impl Qwen4ExpModel {
             d.demand(&mut self.moe, layer, &ids)?;
         }
         // Leave the final partial 64-row tile on its original split-K path.
+        // Bypass `CompactMoe` during REAP calibration so every tile records exact unweighted FP32 stats.
         let mut first = 0;
-        while lease_layer && first < workspace.len() {
+        while lease_layer && self.reap_profile.is_none() && first < workspace.len() {
             let begin = workspace[first].start;
             let count = workspace[first..].iter().take_while(|tile|
                 tile.rows.is_multiple_of(CHUNK) && tile.start + tile.rows - begin <= self.compact.rows()
@@ -3725,7 +3911,22 @@ impl Qwen4ExpModel {
                 let mut seen = [false; 512];
                 route.iter().filter(|&&e| !std::mem::replace(&mut seen[e as usize], true)).count()
             } else { d.demand(&mut self.moe, layer, route)? };
-            let out = d.routed(&tile.mixed, &self.moe, layer, &tile.picks, &tile.weights, rows, unique)?;
+            let out = if let Some(ref mut profile) = self.reap_profile {
+                d.routed_reap(
+                    &tile.mixed,
+                    &self.moe,
+                    layer,
+                    &tile.picks,
+                    &tile.weights,
+                    rows,
+                    unique,
+                    route,
+                    &mut self.reap_bufs,
+                    profile,
+                )?
+            } else {
+                d.routed(&tile.mixed, &self.moe, layer, &tile.picks, &tile.weights, rows, unique)?
+            };
             let (shared, sg) = match pre.get_mut(first + index).and_then(Option::take) {
                 Some(done) => done,
                 None => d.shared(&tile.mixed, &self.layers[layer].moe, rows)?,
@@ -3874,6 +4075,9 @@ impl Qwen4ExpModel {
         result?;
         if self.dev.is_ark_gdn() {
             st.ark_pool_safe_steps = st.ark_pool_safe_steps.saturating_sub(tokens.len());
+        }
+        if let Some(ref mut prof) = self.reap_profile {
+            prof.add_tokens(tokens.len() as u64);
         }
         st.position += tokens.len();
         Ok(streams)
@@ -4237,17 +4441,18 @@ impl Qwen4ExpEngine {
         if self.is_ark_gdn() {
             self.ensure_ark_pool_headroom(1)?;
         }
-        self.ensure_graphs_fresh()?;
-        if let Some(graphs) = &mut self.graphs {
-            let logits = graphs.step(&mut self.model, &mut self.state, token)?;
-            if self.model.dev.is_ark_gdn() {
-                self.state.ark_pool_safe_steps = self.state.ark_pool_safe_steps.saturating_sub(1);
+        if self.model.reap_profile.is_none() {
+            self.ensure_graphs_fresh()?;
+            if let Some(graphs) = &mut self.graphs {
+                let logits = graphs.step(&mut self.model, &mut self.state, token)?;
+                if self.model.dev.is_ark_gdn() {
+                    self.state.ark_pool_safe_steps = self.state.ark_pool_safe_steps.saturating_sub(1);
+                }
+                return Ok(logits);
             }
-            Ok(logits)
-        } else {
-            let x = self.model.forward(&mut self.state, &[token])?;
-            self.model.last_device_logits(&x, 1)
         }
+        let x = self.model.forward(&mut self.state, &[token])?;
+        self.model.last_device_logits(&x, 1)
     }
     #[cfg(test)]
     fn decode_logits(&mut self, token: i32) -> Result<Vec<f32>> {
@@ -4425,6 +4630,25 @@ impl InferenceEngine for Qwen4ExpEngine {
     fn expert_hits(&self) -> &[u64] {
         &self.model.moe.pool.zipf_hits
     }
+    fn set_reap_calibration(&mut self, enable: bool) -> Result<()> {
+        if enable {
+            self.model.reap_profile = Some(
+                m3tis_format::reap::ReapProfile::new(
+                    self.model.moe.pool.catalog.layers,
+                    self.model.moe.pool.catalog.experts_per_layer,
+                )
+                .with_top_k(self.model.cfg.dims.top_k),
+            );
+        } else {
+            self.model.reap_profile = None;
+            self.model.reap_bufs = None;
+        }
+        Ok(())
+    }
+    fn take_reap_profile(&mut self) -> Option<m3tis_format::reap::ReapProfile> {
+        self.model.reap_bufs = None;
+        self.model.reap_profile.take()
+    }
     fn health(&self) -> EngineHealth {
         let p = &self.model.moe.pool;
         EngineHealth {
@@ -4514,7 +4738,8 @@ impl InferenceEngine for Qwen4ExpEngine {
             ..Default::default()
         };
         let limit = req.max_tokens.min(self.max_ctx() - prompt.len());
-        if limit == 0 {
+        let reap_active = self.model.reap_profile.is_some();
+        if limit == 0 && !reap_active {
             return Ok(result);
         }
         let greedy = crate::dice::is_effective_greedy(req.temperature, req.top_p);
@@ -4524,7 +4749,8 @@ impl InferenceEngine for Qwen4ExpEngine {
             req.seed
         };
         let dice_cfg = crate::dice::dice_config(dice_seed, req.temperature, req.top_p);
-        if req.max_drafts > 0
+        if !reap_active
+            && req.max_drafts > 0
             && self.drafter.is_some()
             && forced.is_empty()
             && self.model.dev.max_verify_rows() >= 2
@@ -4550,7 +4776,8 @@ impl InferenceEngine for Qwen4ExpEngine {
             res?;
             return Ok(result);
         }
-        if req.max_drafts > 0
+        if !reap_active
+            && req.max_drafts > 0
             && self.model.mtp.is_some()
             && forced.is_empty()
             && self.model.dev.max_verify_rows() >= 2
@@ -4575,7 +4802,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             res?;
             return Ok(result);
         }
-        let use_cache = forced.is_empty() && self.prefix_cache.enabled();
+        let use_cache = !reap_active && forced.is_empty() && self.prefix_cache.enabled();
         let req_vision_keys: Vec<crate::vision::VisionSpanKey> = req
             .vision_spans
             .iter()
@@ -4656,6 +4883,11 @@ impl InferenceEngine for Qwen4ExpEngine {
                         self.state.finish_prefill_tail(&mut self.model)?;
                         self.state.rope_delta = final_rope_delta;
                         self.model.dev.rope_delta.set(final_rope_delta);
+                        if limit == 0 {
+                            self.model.dev.check_kv_fault()?;
+                            result.prefill_secs = start.elapsed().as_secs_f64();
+                            return Ok(());
+                        }
                         let last_rows = (tokens.len() - 1) % CHUNK + 1;
                         let scores = self.model.last_device_logits(&x, last_rows)?;
                         if use_cache {

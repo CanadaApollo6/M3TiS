@@ -1728,12 +1728,24 @@ fn compute_fingerprint(
     let fp = fingerprint_with_kv_offload(base, chunk, model.dev.kv_pool.is_some());
     let fp = fingerprint_with_lora(fp, model.lora_digest);
     let fp = fingerprint_with_ark_gdn(fp, model.dev.ark_gdn.as_deref());
+    let fp = fingerprint_with_pruned_mask(fp, model.moe.pool.catalog.pruned_mask_hash());
     Ok(fingerprint_with_moe_routing(
         fp,
         model.cfg.dims.top_k,
         model.cfg.dims.k_train,
         model.cfg.dims.norm_k,
     ))
+}
+
+fn fingerprint_with_pruned_mask(base: u64, mask_hash: u64) -> u64 {
+    if mask_hash == 0 {
+        return base;
+    }
+    let mut h = StreamingHasher::new();
+    h.update(b"QWEN4_PRUNED_MASK_V1");
+    h.update(&base.to_le_bytes());
+    h.update(&mask_hash.to_le_bytes());
+    h.finish()
 }
 
 fn fingerprint_with_ark_gdn(base: u64, ark: Option<&super::ArkGdnRuntime>) -> u64 {

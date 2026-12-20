@@ -380,6 +380,7 @@ fn qwen4_moe_d2048_kernels_match_reference() {
         &s, d_rx.ptr(), d_rw.ptr(), d_logits_f.ptr(), d_picks_f.ptr(), d_wts_f.ptr(),
         d_map.ptr(), 0, d_counter.ptr(),
         Some((0, [d_mapped.ptr(), d_uids.ptr(), d_ucount.ptr(), d_members.ptr()])),
+        0,
     ).unwrap();
     assert_eq!(read::<i32>(&s, &d_picks_f), read::<i32>(&s, &d_picks_ref));
     assert_eq!(read::<u32>(&s, &d_wts_f), read::<u32>(&s, &d_wts_ref));
