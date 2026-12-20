@@ -2,7 +2,7 @@
 
 **M3TiS** is a zero-dependency Rust, C++, and CUDA inference engine for large sparse Mixture-of-Experts and dense hybrid language models on single-GPU consumer workstations. It treats GPU VRAM, pinned host RAM, and NVMe storage (`O_DIRECT` via dual Linux `io_uring` rings) as one exclusive 3-tier memory hierarchy — running **27B to 594B** models on a single **NVIDIA RTX 3090 (24 GiB)** with 64 GiB DDR5 and one NVMe SSD.
 
-- **Zero third-party Rust crates** · 7 workspace crates · 27 CUDA/C++ files (`sm_86` + AVX2/F16C) · 4 ZeroLang-verified x86-64 leaves (`932` B in read-only `.text`) · 513 default tests (`compute-sanitizer` memcheck & racecheck clean)
+- **Zero third-party Rust crates** · 7 workspace crates · 27 CUDA/C++ files (`sm_86` + AVX2/F16C) · 4 ZeroLang-verified x86-64 leaves (`932` B in read-only `.text`) · 521 default tests (`compute-sanitizer` memcheck & racecheck clean)
 - **Full local stack** · OpenAI-compatible HTTP/SSE server (`m3tis serve`), interactive TUI + [Pi](https://pi.dev) launcher (`metis`), and an ACP v1 local coding agent (`m3tis acp` + `m3tis tool`)
 - **Long-context & multimodal** · On-demand `0 MiB`-idle vision (`Qwen3-VL`, `Inkling-2`, `Pixtral`, `Muse-Glimmer ViT-G/14`) with bounded host-RAM LRU vision caching, `B=2..8` shared-prefix batching, Split GPU+CPU DDR5 Cold-KV (`--kv-tier ddr5`, `0 MiB` cold VRAM), Block-Exit [Ark-GDN](https://github.com/CanadaApollo6/ark-gdn) V3/V4 + Selective Readers up to 256K (`M3TISPFX` v2 reload + TC prefill), StrataFlux-KV (`kvarn2`), MFlashKV NVMe offload, AKV cache engineering, SoloSpec self-speculation, DICE `temp>0` speculation, and HybridSpec dynamic verification
 
@@ -24,10 +24,10 @@ Catalog models pull directly from [`CanadaApollo6`](https://huggingface.co/Canad
 | [`GLM-5.3-Flash`](https://huggingface.co/CanadaApollo6/GLM-5.3-Flash-Uncensored-M3TiS-v2) | 320B / 18B | EXL3 3b/2b 3-tier NVMe + DFlash2 | **82.5** / 73.8 tok/s | 680 tok/s (114K) | 128K INT8 KV (0.21 s NVMe reload) |
 | [`Inkling-2-Small`](https://huggingface.co/CanadaApollo6/Inkling-2-Small-M3TiS-v2) | 594B / 15.4B | EXL3 2.35 bpw 3-tier NVMe + 5L DSpark | **76.0** / 59.0 tok/s | 30.6 tok/s (VLM) | Vision, SiTU SwiGLU, `M3TISPFX` 1,504× |
 | [`ERNIE-5.5-Flash`](https://huggingface.co/CanadaApollo6/ERNIE-5.5-Flash-Preview-M3TiS-v2) | 280B / 14B | Native MXFP4 3-tier + FP8 TC + 3L DSpark | **29.7** / 21.6 tok/s | 180 tok/s (162 @ 60K) | C128 + MLA-DSA, 4-stream mHC, 851× reload |
-| `Mistral 5 Nano` (`mistral-5-nano`) | 95B / 7B | Native MXFP4 3-tier (`M3TISPK4`) + depth-3 MTP | *(day-0 engine ready)* | *(day-0 engine ready)* | 3-Householder GDP + FP8 DSA, 3-stream Wide Residual, 30L Pixtral vision |
-| `Mistral 5 Flash` (`mistral-5-flash`) | 422B / 24B | Native MXFP4 3-tier (`M3TISPK4`) + depth-3 MTP | *(day-0 engine ready)* | *(day-0 engine ready)* | 3-Householder GDP + FP8 DSA, 3-stream Wide Residual, 30L Pixtral vision |
+| [`Mistral 5 Nano`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`mistral-5-nano`) | 95B / 7B | Native MXFP4 3-tier (`M3TISPK4`) + depth-3 MTP | **132.7** / 86.0 tok/s | 16.9 tok/s (cold NVMe) | 3-Householder GDP + FP8 DSA, 3-stream Wide Residual, 30L Pixtral vision, `--prune-dead` (`-0.80 GB`, `99.99%` VRAM+RAM) |
+| [`Mistral 5 Flash`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) (`mistral-5-flash`) | 422B / 24B | Pruned MXFP4 3-tier (`M3TISPK4`, `-31.39 GiB`) + depth-3 MTP | `2.38 tok/rd` MTP *(HDD bring-up)* | *(HDD bring-up verified)* | 3-Householder GDP + FP8 DSA, `--prune-dead` (`-31.39 GiB` / `-15.2%` routed, `-5.3%` dense/shared), `8.57 GiB` Q4 dense |
 
-*(Also in catalog: `ornith-1.5-397b`, auto-packed from upstream EXL3 shards on first pull. `Mistral 5 Nano` / `Flash` are wired end-to-end — MXFP4 `M3TISPK4`, GDP, FP8 DSA, depth-3 MoE MTP, Pixtral vision, `M3TISPFX` v2, and `M3TISWGT` v1 — and verified against synthetic Nano & Flash weights pending public checkpoint release.)*
+*(Also in catalog: `ornith-1.5-397b`, auto-packed from upstream EXL3 shards on first pull. Both `Mistral 5 Nano` and `Mistral 5 Flash` are live-verified on real weights with Q4 dense, `M3TISPK4` variable-width pruning, depth-3 MoE MTP, `M3TISPFX` v2, and `M3TISWGT` v1.)*
 
 ---
 
@@ -48,7 +48,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 ![Long-Context Memory, Speculation, and Storage Upgrades](docs/assets/long_context_and_spec.png)
 
 <details>
-<summary><b>Full per-model benchmark & verification tables (all 10 measured models)</b></summary>
+<summary><b>Full per-model benchmark & verification tables (all 12 measured models)</b></summary>
 
 #### Qwen4-35B-A3B (`qwen4_moe`, 35B / 3B active, 100% VRAM EXL3 + NVMe PLE)
 | Workload | Configuration | Throughput | Verification |
@@ -111,6 +111,12 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 | `ERNIE-5.5` edit / Rust / prose / `B=8` | 3-tier MXFP4 (`143.4 GiB`) + FP8 TC + 3L DSpark | **29.74** peak (**29.22** med) edit · **21.60** Rust · **18.08** prose · **49.48** `B=8` | `RingBuf<T>` passes 3/3 `rustc --test`; `10.39` exact (64/64 parity) |
 | `ERNIE-5.5` 16K/60K prefill & reload | C128 + MLA-DSA, `M3TISPFX` v2, `M3TISWGT` v1 | **180.0** 16K / **162.2** 60K pf · **0.143 s** (**636×**) / **0.448 s** (**851×**) reload | Verbatim needles, **10.61 s** exact warm load (**2.49×**) |
 
+#### Mistral 5 Nano (95B / 7B active) & Mistral 5 Flash (422B / 24B active) (`mistral5`)
+| Workload | Configuration | Throughput | Verification |
+| --- | --- | --- | --- |
+| `Nano-95B` B-tree & Rust (32 GiB RAM, NVMe) | Q4 dense (`2.55 GiB`) + `--prune-dead` (`48.83 GB`, `-0.80 GB`) + depth-3 MTP | **132.70 tok/s** B-tree warm (`13.63` cold NVMe; `2.61 tok/rd`) · **86.02 tok/s** Rust warm (`22.50` cold NVMe; `2.38 tok/rd`) | `48/48` bit-exact B-tree parity vs unpruned; `14,847/14,848` (`99.99%`) VRAM+RAM residency (`+80` experts); `24.34` vs `25.96 ms/rd` verify (`+6.7%`); `0.98–1.16 s` `M3TISWGT` hit; `36.1%` `w2` blocks verbatim, `0.74%` live `w2` elems changed |
+| `Flash-422B` bring-up (24 GiB RAM, HDD) | Q4 dense (`8.57 GiB`) + `--prune-dead` (`187.95 GB`, `-33.66 GB` / `-31.39 GiB`) + depth-3 MTP | `2.38 tok/rd` MTP (`48.6%` acc; `0.07 tok/s` cold spinning HDD) | `8,138/18,944` experts compacted (mean width `84.8%`, `16.5%` `w2` blocks verbatim, `2.83%` live `w2` elems changed); `-18,880/355,328` (`-5.3%`) dense/shared FFN rows; coherent 32-tok output with `823 VRAM [704+119]` + `2,108 RAM [1,804+304]` split slabs |
+
 </details>
 
 ---
@@ -120,6 +126,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 ### 1. Exclusive 3-Tier Storage, Quantized Kernels & MoE Routing
 - **Exclusive VRAM ↔ Pinned RAM ↔ NVMe pool (`m3tis-cache`, `m3tis-io`).** Routed experts never duplicate across tiers. Split 3-bit hot / 2-bit cold slabs (`M3TISPK1`–`M3TISPK4`), sampled-LFU eviction, zero-NVMe PCIe RAM swap, layer-ahead NVMe prefetch, and `O_DIRECT` + `FS_NOCOW_FL` `io_uring` rings keep cold storage off the critical path.
 - **Direct `cp.async` EXL3, QAD `fractional_q4` (W4A8), NVFP4/MXFP8, MXFP4 & native FP8 TC (`kernels/`).** Unmodified EXL3 trellis projections (`1b..8b`, MCG and `mul1` — [QTIP](https://arxiv.org/abs/2406.11235), [QuIP#](https://arxiv.org/abs/2402.04396), [ExLlamaV3](https://github.com/turboderp-org/exllamav3)) run directly on `sm_86` with fused `FWHT128 + svh` (`0 ULP` `m=1` vs `m=2..8`). Native `fractional_q4` (`gs=256`) loads directly from safetensors with zero repacking for QAD W4A8 (`__dp4a` GEMV + `mma.m16n8k32.s8` Tensor Cores). Non-EXL3 weights fuse PEFT [LoRA](https://arxiv.org/abs/2106.09685) deltas on GPU and persist in `~/.cache/m3tis/packed-weights` (`M3TISWGT` v1) over double-buffered `O_DIRECT` DMA.
+- **Mistral 5 per-expert MXFP4 and dense/shared dead-neuron pruning (`m3tis pack --prune-dead`).** In Clamped-ReLU² models, `m3tis pack --prune-dead [--prune-dead-exp <1..=254>]` (default `112`, UE8M0 block scale `< 2^-15`) compacts each routed expert independently to a multiple of `32` without changing the `M3TISPK4` file format (`-31.39 GiB` / `-15.2%` on `Mistral 5 Flash`, `-0.80 GB` on `Mistral 5 Nano`). Rows of `w1` gather without re-quantization, and `w2` uses densest-block hole-filling so intact 32-column blocks copy verbatim. CUDA decode and WMMA prefill kernels execute per-expert widths over proportional split hot/cold `V4Mxfp4` slabs in `m3tis-cache`. BF16 dense and shared-expert FFNs prune dead rows at load (`Q4` `gs=64` aligned, disabled via `M3TIS_MISTRAL5_PRUNE_DENSE_EXP=0`), cached in `M3TISWGT` and fingerprinted in `M3TISPFX`.
 - **MoE Address-Block precision guardrail & test-time top-k calibration.** `pack-v2 --protect-address-layers` (enabled by default, surfaced on `/health`) keeps Encode (`L0`) and mid-late Address MoE layers at full precision to prevent hybrid retrieval collapse ([Zeng et al., 2026a](https://arxiv.org/abs/2611.01909)). Runtime `--moe-top-k` and `--moe-topk-norm-calibration token_alpha` implement unbiased per-token probability-mass rescaling ([Ebing et al., 2026](https://arxiv.org/abs/2612.13386)).
 - **Multi-lane `io_uring` PLE n-gram table.** Inspired by [`seppia/ple-aio`](https://github.com/zengjiajun0623/seppia/tree/ple-aio), Qwen4's 20–48 GiB n-gram embedding tables use a 4-way set-associative `RowCache`, 256-SQE registered-buffer `io_uring` lanes, and demand-preemptible cross-chunk prefetch (**11.8×** faster cold 16K gathers on `Flash-Next`).
 
@@ -152,7 +159,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 ### Build & Test
 ```bash
 cargo build --release
-cargo test --workspace -- --test-threads=1   # 513 default tests (0 memcheck/racecheck hazards)
+cargo test --workspace -- --test-threads=1   # 521 default tests (0 memcheck/racecheck hazards)
 ```
 
 ### Pick, Pull & Serve
@@ -185,6 +192,9 @@ Endpoints on `m3tis serve`: `GET /health`, `GET /stats`, `GET /v1/models`, `POST
 # Auto-pack upstream EXL3 / MXFP4 MoE shards (also runs automatically on `pull` / `serve`)
 ./target/release/m3tis pack /path/to/checkpoint-dir
 
+# Per-expert MXFP4 dead-neuron pruning for Mistral 5 checkpoints (default exp < 112 = 2^-15)
+./target/release/m3tis pack /path/to/NemoChonk-Flash-422B-A24B-Preview --prune-dead
+
 # Build mixed 3b hot / 2b cold v2 packs with Address-Block precision guardrail (default on)
 ./target/release/m3tis pack-v2 hot_3b.m3tis mixed_3b2b.m3tis \
 	--requant-cold-2b --dense-prefix 3 --zipf zipf_hits.bin --hot-frac 0.30
@@ -216,7 +226,7 @@ m3tis acp [stop|status] [--url http://127.0.0.1:8080] [--model <id>] [--preset <
       [--ark-gdn <dir>] [--runtime bash|python|both] [--mode code|ask|yolo] [-- <serve flags...>]
 m3tis tool [list|search|schema|call] ...
 m3tis pi [setup|launch|status] [--model <id>] [-- <pi args...>]
-m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force]
+m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force] [--prune-dead] [--prune-dead-exp <1..=254>]
 m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b)
       [--zipf <hits.bin>] [--hot-frac 0.30] [--dense-prefix 0] [--protect-address-layers | --no-protect-address-layers]
 m3tis forward-check | bench-io | bench-pool | bench-moe | info ...
@@ -272,6 +282,7 @@ Presets: `exact` (bit-exact routing, no bias/pruning), `balanced` (`strict_k=3`,
   - Async `io_uring` PLE n-gram design inspiration: [zengjiajun0623/seppia (`ple-aio`)](https://github.com/zengjiajun0623/seppia/tree/ple-aio)
   - Block-Exit Ark-GDN side-adapter distillation: [CanadaApollo6/ark-gdn](https://github.com/CanadaApollo6/ark-gdn)
   - Formally verified x86-64 leaf bundles: [ZeroLang](https://zerolang.ai) ([vercel-labs/zerolang](https://github.com/vercel-labs/zerolang))
+  - Mistral 5 Clamped-ReLU² dead-neuron observation: [TTGAI (`NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300`)](https://huggingface.co/TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300)
 
 ### Model, Drafter & Quantizer Credits
 Upstream weights, drafters, Pi adapters, and quantizations are courtesy of **Qwen**, **Meta Superintelligence Labs** (`Muse-Glimmer-1.5`), **Mistral AI**, **NVIDIA**, **Thinking Machines Lab** (`Inkling-2`), **Ornith AI**, **Zhipu AI** (`GLM-5.3`), **Baidu** (`ERNIE-5.5`), **turboderp**, **Mia-AiLab**, **JRamirez-UAB**, **davetha**, **orcarouter**, **incoai**, **RadixArk**, **harness-hub**, and **[Pi](https://pi.dev)**.
