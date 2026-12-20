@@ -13,6 +13,7 @@ use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
 use m3tis_format::PackCatalog;
 use m3tis_format::json::{JsonVal, parse_json};
+use m3tis_format::reap::ReapProfile;
 use m3tis_format::safetensors::SafetensorsIndex;
 use std::error::Error;
 use std::path::Path;
@@ -25,6 +26,7 @@ const PREFILL_TILES: usize = 128;
 const GIB: f64 = (1u64 << 30) as f64;
 
 pub(crate) struct Inkling2Exl3Moe {
+    ctx: Arc<CudaContext>,
     pub(crate) pool: TieredExpertPool,
     scales: Exl3ScaleBank,
     exl3: Exl3MoeKernels,
@@ -44,6 +46,7 @@ pub(crate) struct Inkling2Exl3Moe {
     skipped_cold: Vec<usize>,
     fwd_opts: ForwardOpts,
     stats_base: PoolStats,
+    pub(crate) reap_profile: Option<ReapProfile>,
 }
 
 impl Inkling2Exl3Moe {
@@ -75,9 +78,10 @@ impl Inkling2Exl3Moe {
         let min_expert_bytes = pack
             .entries
             .iter()
+            .filter(|e| !e.is_pruned())
             .map(|e| e.total_disk_bytes())
             .min()
-            .unwrap();
+            .ok_or("Inkling-2 expert pack has no live experts")?;
         let scale_bytes = (0..NUM_SCALES)
             .map(|s| host_scales.ram_slice(s).len())
             .sum::<usize>()
@@ -112,6 +116,7 @@ impl Inkling2Exl3Moe {
         let (vram_ptrs, _) = pool.build_exl3_slot_tables(ctx, stream, opts.exl3_k2)?;
 
         Ok(Self {
+            ctx: Arc::clone(ctx),
             pool,
             scales,
             exl3,
@@ -131,6 +136,7 @@ impl Inkling2Exl3Moe {
             skipped_cold: Vec::with_capacity(MAX_DEMAND_KEYS),
             fwd_opts: ForwardOpts::default(),
             stats_base: PoolStats::default(),
+            reap_profile: None,
         })
     }
 
@@ -185,12 +191,13 @@ impl Inkling2Exl3Moe {
         let base = layer_idx * cfg.num_experts;
         let layer_map = self.pool.dev_map_ptr() + (base * 4) as u64;
         let slots = cfg.top_k + 1;
-        let opts = if is_decode_step && rows <= DECODE_ROWS {
+        let reap_active = self.reap_profile.is_some();
+        let opts = if !reap_active && is_decode_step && rows <= DECODE_ROWS {
             self.fwd_opts
         } else {
             ForwardOpts::default()
         };
-        let mass_gate = is_decode_step && opts.nvme_mass > 0.0;
+        let mass_gate = !reap_active && is_decode_step && opts.nvme_mass > 0.0;
         self.route(
             cfg,
             stream,
@@ -200,7 +207,7 @@ impl Inkling2Exl3Moe {
             layer_map,
             opts,
         )?;
-        if rows > DECODE_ROWS {
+        if rows > DECODE_ROWS || reap_active {
             self.read_routes(stream, rows * slots, true)?;
             self.stream_prefill(cfg, stream, base, rows, input)?;
         } else {
@@ -469,7 +476,7 @@ impl Inkling2Exl3Moe {
             .enumerate()
         {
             for (&expert, &weight) in picks[..cfg.top_k].iter().zip(weights) {
-                if expert >= 0 && weight != 0.0 {
+                if expert >= 0 && (weight != 0.0 || self.reap_profile.is_some()) {
                     let expert = expert as usize;
                     pf.tokens[expert].push((row as i32, weight));
                     self.pool.expert_hits[base + expert] += 1;
@@ -505,13 +512,21 @@ impl Inkling2Exl3Moe {
         self.pool.record_pf_vram_hits(pf.vram.len());
         self.pool
             .pf_sync_vram_scales(stream, &pf.vram_scales, &mut self.scales)?;
+        if base == 0 {
+            if let Some(ref mut profile) = self.reap_profile {
+                profile.add_tokens(rows as u64);
+            }
+        }
         let mut waves = PrefillWaves {
+            ctx: &self.ctx,
             stream,
             exl3: &self.exl3,
+            base,
             input,
             out,
             tokens: &pf.tokens,
             tiles: &mut pf.tiles,
+            reap_profile: self.reap_profile.as_mut(),
         };
         waves.emit(&vram_view, &pf.vram)?;
 
@@ -578,9 +593,22 @@ pub(crate) fn validate_pack(
         )
         .into());
     }
+    for l in 0..pack.layers {
+        let live_l = pack.layer_live_count(l);
+        if live_l < cfg.top_k {
+            return Err(format!(
+                "Inkling-2 pruned pack layer {l} has {live_l} live experts, fewer than top_k={}",
+                cfg.top_k
+            )
+            .into());
+        }
+    }
     let mut present = 0;
     let mut first_missing = None;
     for e in &pack.entries {
+        if e.is_pruned() {
+            continue;
+        }
         for (j, projection) in ["gate", "up", "down"].iter().enumerate() {
             let key = format!("model.llm.layers.{}.mlp.experts.{}.{projection}_proj", e.layer, e.expert);
             let c = e.components[j];
@@ -736,9 +764,12 @@ impl PrefillScratch {
                 pair_row: Vec::with_capacity(PREFILL_PAIRS),
                 pair_slot: Vec::with_capacity(PREFILL_PAIRS),
                 pair_wt: Vec::with_capacity(PREFILL_PAIRS),
+                pair_key: Vec::with_capacity(PREFILL_PAIRS),
                 tile_slot: Vec::with_capacity(PREFILL_TILES),
                 tile_off: Vec::with_capacity(PREFILL_TILES),
                 tile_cnt: Vec::with_capacity(PREFILL_TILES),
+                reap_l2: Vec::new(),
+                reap_max: Vec::new(),
             },
         })
     }
@@ -750,18 +781,24 @@ struct PrefillTiles {
     pair_row: Vec<i32>,
     pair_slot: Vec<i32>,
     pair_wt: Vec<f32>,
+    pair_key: Vec<usize>,
     tile_slot: Vec<i32>,
     tile_off: Vec<i32>,
     tile_cnt: Vec<i32>,
+    reap_l2: Vec<f32>,
+    reap_max: Vec<f32>,
 }
 
 struct PrefillWaves<'a> {
+    ctx: &'a Arc<CudaContext>,
     stream: &'a Stream,
     exl3: &'a Exl3MoeKernels,
+    base: usize,
     input: CuDevicePtr,
     out: CuDevicePtr,
     tokens: &'a [Vec<(i32, f32)>],
     tiles: &'a mut PrefillTiles,
+    reap_profile: Option<&'a mut ReapProfile>,
 }
 
 impl PrefillWaves<'_> {
@@ -805,6 +842,7 @@ impl PrefillWaves<'_> {
                     self.tiles.pair_row.push(row);
                     self.tiles.pair_slot.push(slot as i32);
                     self.tiles.pair_wt.push(weight);
+                    self.tiles.pair_key.push(self.base + expert);
                 }
             }
         }
@@ -816,25 +854,58 @@ impl PrefillWaves<'_> {
         if t.pair_row.is_empty() {
             return Ok(());
         }
-        let result = self.exl3.run_prefill_wave(
-            self.stream,
-            view,
-            &mut t.sc,
-            t.seq,
-            self.input,
-            view.dims,
-            self.out,
-            &t.pair_row,
-            &t.pair_slot,
-            &t.pair_wt,
-            &t.tile_slot,
-            &t.tile_off,
-            &t.tile_cnt,
-        );
+        let result = if let Some(ref mut profile) = self.reap_profile {
+            let res = self.exl3.run_prefill_wave_reap(
+                self.ctx,
+                self.stream,
+                view,
+                &mut t.sc,
+                t.seq,
+                self.input,
+                view.dims,
+                self.out,
+                &t.pair_row,
+                &t.pair_slot,
+                &t.pair_wt,
+                &t.tile_slot,
+                &t.tile_off,
+                &t.tile_cnt,
+                &mut t.reap_l2,
+                &mut t.reap_max,
+            );
+            if res.is_ok() {
+                for p in 0..t.pair_row.len() {
+                    profile.observe(
+                        t.pair_key[p],
+                        t.pair_wt[p],
+                        t.reap_l2[p],
+                        t.reap_max[p],
+                    );
+                }
+            }
+            res
+        } else {
+            self.exl3.run_prefill_wave(
+                self.stream,
+                view,
+                &mut t.sc,
+                t.seq,
+                self.input,
+                view.dims,
+                self.out,
+                &t.pair_row,
+                &t.pair_slot,
+                &t.pair_wt,
+                &t.tile_slot,
+                &t.tile_off,
+                &t.tile_cnt,
+            )
+        };
         t.seq = 1 - t.seq;
         t.pair_row.clear();
         t.pair_slot.clear();
         t.pair_wt.clear();
+        t.pair_key.clear();
         t.tile_slot.clear();
         t.tile_off.clear();
         t.tile_cnt.clear();
@@ -966,6 +1037,220 @@ mod tests {
 
         let err = validate_pack(&dir.0, &st_full, &path, &pack, &cfg).unwrap_err().to_string();
         assert!(err.contains("content differs") && err.contains("sampled SHA-256"), "{err}");
+    }
+
+    #[test]
+    fn pruned_slim_bundle_retains_live_width_and_provenance_sample_checks_s3() {
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "m3tis-inkling-slim-pruned-s3-{}",
+            std::process::id()
+        )));
+        fs::create_dir(&dir.0).unwrap();
+        fs::write(
+            dir.0.join("config.json"),
+            r#"{"model_type":"inkling2","num_hidden_layers":1,
+            "hidden_size":128,"n_routed_experts":2,"num_experts_per_tok":1,"intermediate_size":256}"#,
+        )
+        .unwrap();
+        let cfg = Inkling2Config::from_ckpt_dir(&dir.0).unwrap();
+        let orig_path = dir.0.join("experts.m3tis");
+        let two_bit = vec![0x11u8; 128 * 256 / 4];
+        let three_bit = vec![0x22u8; 128 * 256 * 3 / 8];
+        PackCatalog::write_v2(
+            &orig_path,
+            1,
+            2,
+            &[
+                (0, [(&two_bit, 2), (&three_bit, 3), (&two_bit, 2)]),
+                (1, [(&two_bit, 2), (&three_bit, 3), (&two_bit, 2)]),
+            ],
+        )
+        .unwrap();
+        let orig_pack = PackCatalog::open(&orig_path).unwrap();
+
+        fs::write(dir.0.join("model.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+        let mut st = SafetensorsIndex::open_dir(&dir.0).unwrap();
+        for e in 0..2 {
+            for projection in ["gate", "up", "down"] {
+                st.tensors.insert(
+                    format!("model.llm.layers.0.mlp.experts.{e}.{projection}_proj.mcg"),
+                    TensorLoc {
+                        shard_idx: 0,
+                        dtype: "I32".into(),
+                        shape: vec![],
+                        file_offset: 0,
+                        nbytes: 4,
+                    },
+                );
+            }
+        }
+        // Stride=2 samples components 0 (e0.gate), 2 (e0.down), 4 (e1.up).
+        let mut hash = Sha256::new();
+        hash.update(&two_bit[..1024]);
+        hash.update(&two_bit[..1024]);
+        hash.update(&three_bit[..1024]);
+        let sha256: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let index_path = dir.0.join(INDEX);
+        let index = format!(
+            r#"{{
+            "metadata":{{"m3tis_pack_bytes":{},"m3tis_pack_layers":1,"m3tis_pack_experts":2,
+                "m3tis_pack_k2":[4,6,4,4,6,4],"m3tis_pack_sample_stride":2,"m3tis_pack_sample_bytes":1024,
+                "m3tis_pack_sample_sha256":"{sha256}"}},
+            "weight_map":{{"model.llm.layers.0.mlp.experts.0.gate_proj.mcg":"model.safetensors"}}
+        }}"#,
+            orig_pack.file_bytes
+        );
+        fs::write(&index_path, &index).unwrap();
+
+        // Legitimate pruned copy (prunes expert 1, which owns sampled component 4) passes!
+        let pruned_path = dir.0.join("experts_pruned.m3tis");
+        PackCatalog::write_pruned_copy(&orig_path, &pruned_path, &[true, false], None).unwrap();
+        let pruned_pack = PackCatalog::open(&pruned_path).unwrap();
+        validate_pack(&dir.0, &st, &pruned_path, &pruned_pack, &cfg).unwrap();
+
+        // 1. Live k2 mismatch against bundle metadata MUST be rejected even with a tombstone.
+        fs::write(&index_path, index.replace("[4,6,4,4,6,4]", "[6,6,4,4,6,4]")).unwrap();
+        let err_k2 = validate_pack(&dir.0, &st, &pruned_path, &pruned_pack, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err_k2.contains("projection 0") && err_k2.contains("k2"), "{err_k2}");
+        fs::write(&index_path, &index).unwrap();
+
+        // 2. Modifying a live sampled byte in the pruned pack MUST be rejected.
+        let file = OpenOptions::new().write(true).open(&pruned_path).unwrap();
+        file.write_all_at(&[0xFF], pruned_pack.entries[0].components[2].offset)
+            .unwrap();
+        let err_mod = validate_pack(&dir.0, &st, &pruned_path, &pruned_pack, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err_mod.contains("live sampled bytes were modified"), "{err_mod}");
+
+        // 3. A foreign pruned pack built from different weights MUST be rejected.
+        let foreign_orig = dir.0.join("foreign_orig.m3tis");
+        let foreign_pruned = dir.0.join("foreign_pruned.m3tis");
+        let alt_two = vec![0x99u8; 128 * 256 / 4];
+        PackCatalog::write_v2(
+            &foreign_orig,
+            1,
+            2,
+            &[
+                (0, [(&alt_two, 2), (&three_bit, 3), (&alt_two, 2)]),
+                (1, [(&alt_two, 2), (&three_bit, 3), (&alt_two, 2)]),
+            ],
+        )
+        .unwrap();
+        PackCatalog::write_pruned_copy(&foreign_orig, &foreign_pruned, &[true, false], None)
+            .unwrap();
+        let foreign_pack = PackCatalog::open(&foreign_pruned).unwrap();
+        let err_for = validate_pack(&dir.0, &st, &foreign_pruned, &foreign_pack, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err_for.contains("source sampled SHA-256"), "{err_for}");
+
+        // 4. S13: when EVERY original stride-sampled position is pruned (e.g. stride=6 hits only
+        //    pruned expert 0 while live expert 1 survives), independent live-component sampling
+        //    must STILL catch replacing live expert 1's bytes!
+        let mut hash_s6 = Sha256::new();
+        hash_s6.update(&two_bit[..1024]); // comp 0 (expert 0 gate) is the ONLY sample at stride=6
+        let sha_s6: String = hash_s6.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let idx_s6 = format!(
+            r#"{{
+            "metadata":{{"m3tis_pack_bytes":{},"m3tis_pack_layers":1,"m3tis_pack_experts":2,
+                "m3tis_pack_k2":[4,6,4,4,6,4],"m3tis_pack_sample_stride":6,"m3tis_pack_sample_bytes":1024,
+                "m3tis_pack_sample_sha256":"{sha_s6}"}},
+            "weight_map":{{"model.llm.layers.0.mlp.experts.0.gate_proj.mcg":"model.safetensors"}}
+        }}"#,
+            orig_pack.file_bytes
+        );
+        fs::write(&index_path, &idx_s6).unwrap();
+        let pruned_s13_path = dir.0.join("experts_pruned_s13.m3tis");
+        PackCatalog::write_pruned_copy(&orig_path, &pruned_s13_path, &[false, true], None).unwrap();
+        let pruned_s13 = PackCatalog::open(&pruned_s13_path).unwrap();
+        validate_pack(&dir.0, &st, &pruned_s13_path, &pruned_s13, &cfg).unwrap();
+        // Mutating surviving expert 1's gate projection (live_comp_idx = 0) must be caught!
+        let file13 = OpenOptions::new().write(true).open(&pruned_s13_path).unwrap();
+        file13
+            .write_all_at(&[0xEE], pruned_s13.entries[1].components[0].offset)
+            .unwrap();
+        let err_s13 = validate_pack(&dir.0, &st, &pruned_s13_path, &pruned_s13, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err_s13.contains("live sampled bytes were modified"), "{err_s13}");
+
+        // 5. S16: when provenance exists AND every original sampled component survives
+        //    (stride=3 hits comp 0=e0.gate & comp 3=e1.gate; prune e0? no: use 3 experts,
+        //    stride=6 hits comp 0=e0.gate and comp 6=e2.gate, prune e1!), mutating comp 6
+        //    (original sample #1, which is live_comp_idx=3 != 0 mod 6!) MUST STILL be rejected!
+        let dir16 = TempDir(std::env::temp_dir().join(format!(
+            "m3tis-inkling-slim-pruned-s16-{}",
+            std::process::id()
+        )));
+        fs::create_dir(&dir16.0).unwrap();
+        fs::write(
+            dir16.0.join("config.json"),
+            r#"{"model_type":"inkling2","num_hidden_layers":1,
+            "hidden_size":128,"n_routed_experts":3,"num_experts_per_tok":1,"intermediate_size":256}"#,
+        )
+        .unwrap();
+        let cfg16 = Inkling2Config::from_ckpt_dir(&dir16.0).unwrap();
+        let orig16 = dir16.0.join("experts.m3tis");
+        PackCatalog::write_v2(
+            &orig16,
+            1,
+            3,
+            &[
+                (0, [(&two_bit, 2), (&three_bit, 3), (&two_bit, 2)]),
+                (1, [(&two_bit, 2), (&three_bit, 3), (&two_bit, 2)]),
+                (2, [(&two_bit, 2), (&three_bit, 3), (&two_bit, 2)]),
+            ],
+        )
+        .unwrap();
+        let orig16_pack = PackCatalog::open(&orig16).unwrap();
+        fs::write(dir16.0.join("model.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+        let mut st16 = SafetensorsIndex::open_dir(&dir16.0).unwrap();
+        for e in 0..3 {
+            for projection in ["gate", "up", "down"] {
+                st16.tensors.insert(
+                    format!("model.llm.layers.0.mlp.experts.{e}.{projection}_proj.mcg"),
+                    TensorLoc {
+                        shard_idx: 0,
+                        dtype: "I32".into(),
+                        shape: vec![],
+                        file_offset: 0,
+                        nbytes: 4,
+                    },
+                );
+            }
+        }
+        let mut h16 = Sha256::new();
+        h16.update(&two_bit[..1024]); // comp 0 (e0.gate)
+        h16.update(&two_bit[..1024]); // comp 6 (e2.gate)
+        let sha16: String = h16.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(
+            dir16.0.join(INDEX),
+            format!(
+                r#"{{
+            "metadata":{{"m3tis_pack_bytes":{},"m3tis_pack_layers":1,"m3tis_pack_experts":3,
+                "m3tis_pack_k2":[4,6,4,4,6,4,4,6,4],"m3tis_pack_sample_stride":6,"m3tis_pack_sample_bytes":1024,
+                "m3tis_pack_sample_sha256":"{sha16}"}},
+            "weight_map":{{"model.llm.layers.0.mlp.experts.0.gate_proj.mcg":"model.safetensors"}}
+        }}"#,
+                orig16_pack.file_bytes
+            ),
+        )
+        .unwrap();
+        let pruned16_path = dir16.0.join("experts_pruned.m3tis");
+        // Prune expert 1 -> comp 0 (e0.gate) and comp 6 (e2.gate) both survive!
+        PackCatalog::write_pruned_copy(&orig16, &pruned16_path, &[true, false, true], None).unwrap();
+        let pruned16 = PackCatalog::open(&pruned16_path).unwrap();
+        validate_pack(&dir16.0, &st16, &pruned16_path, &pruned16, &cfg16).unwrap();
+        // Mutate e2.gate (orig comp 6, compacted live_comp_idx=3 -> NOT on compacted stride=6!).
+        let f16 = OpenOptions::new().write(true).open(&pruned16_path).unwrap();
+        f16.write_all_at(&[0xDD], pruned16.entries[2].components[0].offset).unwrap();
+        let err16 = validate_pack(&dir16.0, &st16, &pruned16_path, &pruned16, &cfg16)
+            .unwrap_err()
+            .to_string();
+        assert!(err16.contains("sampled SHA-256"), "{err16}");
     }
 
     #[test]
@@ -1148,5 +1433,193 @@ mod tests {
         );
         moe.reset_stats();
         assert_eq!(moe.stats().disk_bytes, 0);
+    }
+
+    #[test]
+    fn gpu_inkling_reap_calibration_and_pruned_pack_end_to_end() {
+        const E: usize = 32;
+        const K: usize = 4;
+        const D: usize = 128;
+        const ROWS: usize = 24;
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("m3tis-inkling-reap-{}", std::process::id())),
+        );
+        std::fs::create_dir(&dir.0).unwrap();
+        std::fs::write(
+            dir.0.join("config.json"),
+            r#"{"model_type":"inkling2","num_hidden_layers":1,
+            "hidden_size":128,"n_routed_experts":32,"num_experts_per_tok":4,"intermediate_size":128}"#,
+        )
+        .unwrap();
+        let cfg = Inkling2Config::from_ckpt_dir(&dir.0).unwrap();
+        let path = dir.0.join("experts.m3tis");
+        let mut seed = 0x51a7_3c91_b2e4_7d03u64;
+        let trellises: Vec<[Vec<u8>; 3]> = (0..E)
+            .map(|_| {
+                std::array::from_fn(|_| {
+                    (0..D * D / 16)
+                        .flat_map(|_| {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            (seed as u32).to_le_bytes()
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        let payloads: Vec<_> = trellises
+            .iter()
+            .enumerate()
+            .map(|(key, components)| (key as u32, components.each_ref().map(|c| (c.as_slice(), 2))))
+            .collect();
+        PackCatalog::write_v2(&path, 1, E, &payloads).unwrap();
+
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let ops = Inkling2OpsKernels::load(&ctx).unwrap();
+        let scale_bits = [0x3c00u16, 0x3c00, 0x3c00, 0x4000, 0x3c00, 0x2000];
+        let make_scales = || {
+            let mut scales = Exl3HostScales::alloc(&ctx, E, D, D).unwrap();
+            for (s, bits) in scale_bits.into_iter().enumerate() {
+                for bytes in scales.ram_slice_mut(s).chunks_exact_mut(2) {
+                    bytes.copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            scales
+        };
+        let opts = LoadOptions {
+            vram_gib: Some(0.05),
+            ram_gib: 0.05,
+            ..LoadOptions::default()
+        };
+        let pack = PackCatalog::open(&path).unwrap();
+        let mut moe =
+            Inkling2Exl3Moe::open(&ctx, &stream, &path, &pack, &cfg, &opts, ROWS, make_scales())
+                .unwrap();
+
+        let x: Vec<_> = (0..D)
+            .map(|i| f32_to_bf16(((i * 53 % 179) as f32 - 89.0) / 64.0))
+            .collect();
+        let xf: Vec<_> = x
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(b) << 16))
+            .collect();
+        let s = scale_bits.map(|bits| [bits; D]);
+        let expected: Vec<Vec<f32>> = trellises
+            .iter()
+            .map(|[g, u, d]| {
+                let gate = reference_exl3_matvec(&xf, g, 4, &s[0], &s[2], D, D);
+                let up = reference_exl3_matvec(&xf, u, 4, &s[1], &s[3], D, D);
+                let mid: Vec<_> = gate
+                    .into_iter()
+                    .zip(up)
+                    .map(|(g, u)| {
+                        let (g, u) = (f64::from(g), f64::from(u));
+                        (4.0 * (g / 4.0).tanh() / (1.0 + (-g).exp()) * 25.0 * (u / 25.0).tanh())
+                            as f32
+                    })
+                    .collect();
+                reference_exl3_matvec(&mid, d, 4, &s[4], &s[5], D, D)
+            })
+            .collect();
+
+        let input = ctx.alloc_device(ROWS * D * 2).unwrap();
+        let out_plain = ctx.alloc_device(ROWS * D * 2).unwrap();
+        let out_reap = ctx.alloc_device(ROWS * D * 2).unwrap();
+        let logits = ctx.alloc_device(ROWS * E * 4).unwrap();
+        let x_rep = x.repeat(ROWS);
+        unsafe {
+            stream
+                .htod_async(input.ptr(), x_rep.as_ptr().cast(), input.len())
+                .unwrap();
+        }
+        let mut host_logits = vec![-6.0f32; ROWS * E];
+        for (r, row) in host_logits.chunks_exact_mut(E).enumerate() {
+            let start = (r % 4) * K;
+            for k in 0..K {
+                row[start + k] = 1.0 + 0.1 * k as f32;
+            }
+        }
+        unsafe {
+            stream
+                .htod_async(logits.ptr(), host_logits.as_ptr().cast(), ROWS * E * 4)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        // 1. Plain vs REAP-calibrated streaming prefill must match bit-for-bit and record exact stats.
+        moe.forward(&cfg, &stream, &ops, 0, logits.ptr(), 0, input.ptr(), out_plain.ptr(), ROWS, false)
+            .unwrap();
+        moe.reap_profile = Some(ReapProfile::new(1, E));
+        moe.forward(&cfg, &stream, &ops, 0, logits.ptr(), 0, input.ptr(), out_reap.ptr(), ROWS, false)
+            .unwrap();
+        let mut plain_h = vec![0u16; ROWS * D];
+        let mut reap_h = vec![0u16; ROWS * D];
+        unsafe {
+            stream.dtoh_async(plain_h.as_mut_ptr().cast(), out_plain.ptr(), ROWS * D * 2).unwrap();
+            stream.dtoh_async(reap_h.as_mut_ptr().cast(), out_reap.ptr(), ROWS * D * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(plain_h, reap_h, "REAP calibration altered prefill output");
+
+        let prof = moe.reap_profile.take().unwrap();
+        assert_eq!(prof.total_tokens, ROWS as u64);
+        for e in 0..16 {
+            assert_eq!(prof.stats[e].count, (ROWS / 4) as u64);
+            let ref_l2 = expected[e].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+            let got_l2 = prof.stats[e].ean_sum / prof.stats[e].count as f64;
+            assert!((got_l2 - ref_l2).abs() / ref_l2.max(1e-6) < 0.01, "e={e}: got={got_l2} ref={ref_l2}");
+            let ref_max = expected[e].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!((prof.stats[e].max_activation - ref_max).abs() < 0.05, "e={e}: max got={} ref={ref_max}", prof.stats[e].max_activation);
+        }
+        for e in 16..E {
+            assert_eq!(prof.stats[e].count, 0);
+        }
+
+        // 2. Prune experts 16..32 into a tombstoned pack and verify router masking + decode & prefill.
+        let live_mask: Vec<bool> = (0..E).map(|e| e < 16).collect();
+        let pruned_path = dir.0.join("experts_pruned.m3tis");
+        PackCatalog::write_pruned_copy(&path, &pruned_path, &live_mask, None).unwrap();
+        let pruned_pack = PackCatalog::open(&pruned_path).unwrap();
+        assert!(pruned_pack.has_pruned());
+        assert_eq!(pruned_pack.live_experts(), 16);
+
+        let mut moe_pruned = Inkling2Exl3Moe::open(
+            &ctx, &stream, &pruned_path, &pruned_pack, &cfg, &opts, ROWS, make_scales(),
+        )
+        .unwrap();
+        let mut bias_h = vec![0.0f32; E];
+        for e in 16..E {
+            bias_h[e] = f32::NEG_INFINITY;
+        }
+        let d_bias = ctx.alloc_device(E * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_bias.ptr(), bias_h.as_ptr().cast(), E * 4).unwrap();
+        }
+        // Give pruned experts huge logits (+20.0) so unmasked routing would fail closed!
+        let mut hostile_logits = vec![0.0f32; ROWS * E];
+        for row in hostile_logits.chunks_exact_mut(E) {
+            for e in 0..4 {
+                row[e] = 2.0;
+            }
+            for e in 16..E {
+                row[e] = 20.0;
+            }
+        }
+        unsafe {
+            stream.htod_async(logits.ptr(), hostile_logits.as_ptr().cast(), ROWS * E * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        // Decode (1 row) and prefill (ROWS) must both avoid pruned experts completely.
+        moe_pruned
+            .forward(&cfg, &stream, &ops, 0, logits.ptr(), d_bias.ptr(), input.ptr(), out_reap.ptr(), 1, true)
+            .unwrap();
+        moe_pruned
+            .forward(&cfg, &stream, &ops, 0, logits.ptr(), d_bias.ptr(), input.ptr(), out_reap.ptr(), ROWS, false)
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert!(moe_pruned.pool.expert_hits[16..E].iter().all(|&h| h == 0));
+        assert!(moe_pruned.pool.expert_hits[0..4].iter().all(|&h| h > 0));
     }
 }

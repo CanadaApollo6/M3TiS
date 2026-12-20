@@ -144,6 +144,7 @@ mod tests {
                     components: [span(w[0]), span(w[1]), span(w[2])],
                 })
                 .collect(),
+            pruned_provenance: None,
         }
     }
 

@@ -4866,6 +4866,8 @@ pub struct Qwen35MoeModel {
     final_norm: DeviceBuf,
     lm_head: DenseWeight,
     pub moe: Option<MoeRuntime>,
+    d_live_mask: Option<DeviceBuf>,
+    pub(crate) reap_profile: Option<m3tis_format::reap::ReapProfile>,
     pub all_experts_in_vram: bool,
     pub all_experts_in_vram_plus_ram: bool,
     pub drafter: Option<DFlashGenDrafter>,
@@ -5861,6 +5863,12 @@ impl Qwen35MoeModel {
 
                 let mut pool = TieredExpertPool::open(ctx, pack_path, vram_gib, ram_gib, opts.ram_policy, opts.sqpoll)?;
                 pool.catalog.require_exl3()?;
+                crate::engine::validate_pack_live_experts(
+                    &pool.catalog,
+                    cfg.num_experts_per_tok,
+                    "Qwen3.5",
+                )?;
+                let live_experts = pool.catalog.live_experts();
                 initial_pack_meta = Some(fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())));
                 let vram_slots = pool.vram_slots();
                 let mut scales = Exl3ScaleBank::alloc(ctx, total_experts, vram_slots, d, cfg.moe_intermediate_size)?;
@@ -5880,17 +5888,17 @@ impl Qwen35MoeModel {
                 let (_vram_hot_slots_pre, _vram_cold_slots_pre) = pool.vram_hot_cold_slots();
                 let (ram_hot_slots_pre, ram_cold_slots_pre) = pool.ram_hot_cold_slots();
                 let ram_slots_total = ram_hot_slots_pre + ram_cold_slots_pre;
-                let fits_vram_plus_ram = vram_slots + ram_slots_total >= total_experts;
-                let do_prewarm_vram = opts.prewarm_vram || vram_slots >= total_experts || fits_vram_plus_ram;
-                let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && vram_slots < total_experts;
+                let fits_vram_plus_ram = vram_slots + ram_slots_total >= live_experts;
+                let do_prewarm_vram = opts.prewarm_vram || vram_slots >= live_experts || fits_vram_plus_ram;
+                let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && vram_slots < live_experts;
                 let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if do_prewarm_vram {
                     pool.prewarm_vram(&compute_stream, &mut scales, true, do_prewarm_ram)?
                 } else {
                     (0, 0, 0.0)
                 };
 
-                let all_vram = vram_slots >= total_experts && prewarm_loaded == total_experts;
-                let all_vram_ram = !all_vram && (prewarm_loaded + prewarm_ram_loaded == total_experts);
+                let all_vram = vram_slots >= live_experts && prewarm_loaded == live_experts;
+                let all_vram_ram = !all_vram && (prewarm_loaded + prewarm_ram_loaded == live_experts);
 
                 let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
                 let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
@@ -6030,13 +6038,19 @@ impl Qwen35MoeModel {
                 } else {
                     String::new()
                 };
-                let moe_route_suffix = if !cfg.is_dense
+                let pruned_hash = moe
+                    .as_ref()
+                    .map_or(0u64, |m| m.pool.catalog.pruned_mask_hash());
+                let mut moe_route_suffix = if !cfg.is_dense
                     && (cfg.num_experts_per_tok != cfg.k_train || moe_norm_k != 0)
                 {
                     format!(":topk={}:nk={}", cfg.num_experts_per_tok, moe_norm_k)
                 } else {
                     String::new()
                 };
+                if pruned_hash != 0 {
+                    moe_route_suffix.push_str(&format!(":reap={pruned_hash:016x}"));
+                }
                 let fp_str = format!(
                     "qwen35v3:dense={}:l={}:d={}:v={}:e={}:hq={}:hkv={}:lkh={}:lvh={}:pack={}:{}:{:016x}:cfg={:016x}:w={:016x}:sm={:016x}:wp={}:hp={}{}{}:lora={}:{:016x}:drm={}:dr={:016x}:drcfg={:016x}:drcap={}:kv={}:vis={}",
                     cfg.is_dense as u8,
@@ -6108,6 +6122,21 @@ impl Qwen35MoeModel {
         } else {
             std::env::var_os("M3TIS_NO_NGRAM_COPY").is_none()
         };
+        let d_live_mask = if let Some(ref mr) = moe {
+            if mr.pool.catalog.has_pruned() {
+                let mask = mr.pool.catalog.live_mask_u8();
+                let buf = ctx.alloc_device(mask.len())?;
+                unsafe {
+                    compute_stream.htod_async(buf.ptr(), mask.as_ptr(), mask.len())?;
+                }
+                compute_stream.synchronize()?;
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok((
             Self {
                 ctx: Arc::clone(ctx),
@@ -6119,6 +6148,8 @@ impl Qwen35MoeModel {
                 final_norm,
                 lm_head,
                 moe,
+                d_live_mask,
+                reap_profile: None,
                 all_experts_in_vram,
                 all_experts_in_vram_plus_ram,
                 drafter,
@@ -6300,56 +6331,89 @@ impl Qwen35MoeModel {
     /// automatically splitting into sub-waves that respect `pf_sc.max_pairs` and `pf_sc.max_tiles`.
     #[allow(clippy::too_many_arguments)]
     fn run_prefill_exps_subwaved(
-        &self,
+        &mut self,
         view: &Exl3ExpertsView,
         pf_sc: &mut Exl3PrefillScratch,
         wave_idx: &mut usize,
         x_bf16: CuDevicePtr,
         out_f32: CuDevicePtr,
-        items: &[(i32, &[(i32, f32)])],
+        items: &[(i32, usize, &[(i32, f32)])],
     ) -> Result<(), Box<dyn Error>> {
         let d = self.cfg.hidden_size;
         let max_p = pf_sc.max_pairs;
         let max_t = pf_sc.max_tiles;
         let mut p_row: Vec<i32> = Vec::with_capacity(max_p.min(4096));
         let mut p_slot: Vec<i32> = Vec::with_capacity(max_p.min(4096));
+        let mut p_key: Vec<usize> = Vec::with_capacity(max_p.min(4096));
         let mut p_wt: Vec<f32> = Vec::with_capacity(max_p.min(4096));
         let mut t_slot: Vec<i32> = Vec::with_capacity(max_t.min(512));
         let mut t_off: Vec<i32> = Vec::with_capacity(max_t.min(512));
         let mut t_cnt: Vec<i32> = Vec::with_capacity(max_t.min(512));
+        let mut reap_l2: Vec<f32> = Vec::new();
+        let mut reap_max: Vec<f32> = Vec::new();
 
-        let flush = |exl3: &Exl3MoeKernels,
+        let flush = |ctx: &Arc<CudaContext>,
+                     exl3: &Exl3MoeKernels,
                      stream: &Stream,
+                     reap_profile: &mut Option<m3tis_format::reap::ReapProfile>,
                      pf_sc: &mut Exl3PrefillScratch,
                      wave_idx: &mut usize,
                      p_row: &mut Vec<i32>,
                      p_slot: &mut Vec<i32>,
+                     p_key: &mut Vec<usize>,
                      p_wt: &mut Vec<f32>,
                      t_slot: &mut Vec<i32>,
                      t_off: &mut Vec<i32>,
-                     t_cnt: &mut Vec<i32>|
+                     t_cnt: &mut Vec<i32>,
+                     reap_l2: &mut Vec<f32>,
+                     reap_max: &mut Vec<f32>|
          -> Result<(), Box<dyn Error>> {
             if p_row.is_empty() {
                 return Ok(());
             }
-            exl3.run_prefill_wave(
-                stream,
-                view,
-                pf_sc,
-                *wave_idx,
-                x_bf16,
-                d,
-                out_f32,
-                p_row,
-                p_slot,
-                p_wt,
-                t_slot,
-                t_off,
-                t_cnt,
-            )?;
+            if let Some(profile) = reap_profile.as_mut() {
+                exl3.run_prefill_wave_reap(
+                    ctx,
+                    stream,
+                    view,
+                    pf_sc,
+                    *wave_idx,
+                    x_bf16,
+                    d,
+                    out_f32,
+                    p_row,
+                    p_slot,
+                    p_wt,
+                    t_slot,
+                    t_off,
+                    t_cnt,
+                    reap_l2,
+                    reap_max,
+                )?;
+                for i in 0..p_key.len() {
+                    profile.observe(p_key[i], p_wt[i], reap_l2[i], reap_max[i]);
+                }
+            } else {
+                exl3.run_prefill_wave(
+                    stream,
+                    view,
+                    pf_sc,
+                    *wave_idx,
+                    x_bf16,
+                    d,
+                    out_f32,
+                    p_row,
+                    p_slot,
+                    p_wt,
+                    t_slot,
+                    t_off,
+                    t_cnt,
+                )?;
+            }
             *wave_idx += 1;
             p_row.clear();
             p_slot.clear();
+            p_key.clear();
             p_wt.clear();
             t_slot.clear();
             t_off.clear();
@@ -6357,7 +6421,7 @@ impl Qwen35MoeModel {
             Ok(())
         };
 
-        for &(slot, list) in items {
+        for &(slot, key, list) in items {
             let mut pos = 0usize;
             while pos < list.len() {
                 let rem_p = max_p - p_row.len();
@@ -6365,16 +6429,21 @@ impl Qwen35MoeModel {
                 let left = list.len() - pos;
                 if rem_p == 0 || rem_t == 0 || (!p_row.is_empty() && rem_p < 16 && left >= 16) {
                     flush(
+                        &self.ctx,
                         &self.exl3,
                         &self.compute_stream,
+                        &mut self.reap_profile,
                         pf_sc,
                         wave_idx,
                         &mut p_row,
                         &mut p_slot,
+                        &mut p_key,
                         &mut p_wt,
                         &mut t_slot,
                         &mut t_off,
                         &mut t_cnt,
+                        &mut reap_l2,
+                        &mut reap_max,
                     )?;
                     continue;
                 }
@@ -6385,16 +6454,21 @@ impl Qwen35MoeModel {
                 }
                 if take == 0 {
                     flush(
+                        &self.ctx,
                         &self.exl3,
                         &self.compute_stream,
+                        &mut self.reap_profile,
                         pf_sc,
                         wave_idx,
                         &mut p_row,
                         &mut p_slot,
+                        &mut p_key,
                         &mut p_wt,
                         &mut t_slot,
                         &mut t_off,
                         &mut t_cnt,
+                        &mut reap_l2,
+                        &mut reap_max,
                     )?;
                     continue;
                 }
@@ -6402,6 +6476,7 @@ impl Qwen35MoeModel {
                 for &(r, w) in &list[pos..pos + take] {
                     p_row.push(r);
                     p_slot.push(slot);
+                    p_key.push(key);
                     p_wt.push(w);
                 }
                 let mut off = 0usize;
@@ -6416,16 +6491,21 @@ impl Qwen35MoeModel {
             }
         }
         flush(
+            &self.ctx,
             &self.exl3,
             &self.compute_stream,
+            &mut self.reap_profile,
             pf_sc,
             wave_idx,
             &mut p_row,
             &mut p_slot,
+            &mut p_key,
             &mut p_wt,
             &mut t_slot,
             &mut t_off,
             &mut t_cnt,
+            &mut reap_l2,
+            &mut reap_max,
         )?;
         Ok(())
     }
@@ -6496,6 +6576,16 @@ impl Qwen35MoeModel {
                     d,
                     true,
                 )?;
+                if let Some(ref d_mask) = self.d_live_mask {
+                    self.ops.mask_router_logits(
+                        &self.compute_stream,
+                        ms.router_logits.ptr(),
+                        d_mask.at(l * e_cnt),
+                        m,
+                        e_cnt + 1,
+                        e_cnt,
+                    )?;
+                }
                 self.ops.block_shared_route(
                     &self.compute_stream,
                     ms.router_logits.ptr(),
@@ -6570,6 +6660,16 @@ impl Qwen35MoeModel {
                     d,
                     true,
                 )?;
+                if let Some(ref d_mask) = self.d_live_mask {
+                    self.ops.mask_router_logits(
+                        &self.compute_stream,
+                        ms.router_logits.ptr(),
+                        d_mask.at(l * e_cnt),
+                        m,
+                        e_cnt + 1,
+                        e_cnt,
+                    )?;
+                }
                 self.ops.route_remap_group_calibrated(
                     &self.compute_stream,
                     ms.router_logits.ptr(),
@@ -6616,6 +6716,16 @@ impl Qwen35MoeModel {
                     d,
                     true,
                 )?;
+                if let Some(ref d_mask) = self.d_live_mask {
+                    self.ops.mask_router_logits(
+                        &self.compute_stream,
+                        ms.router_logits.ptr(),
+                        d_mask.at(l * e_cnt),
+                        m,
+                        e_cnt,
+                        e_cnt,
+                    )?;
+                }
                 self.ops.softmax_topk_calibrated(
                     &self.compute_stream,
                     ms.router_logits.ptr(),
@@ -6682,6 +6792,16 @@ impl Qwen35MoeModel {
                 d,
                 true,
             )?;
+            if let Some(ref d_mask) = self.d_live_mask {
+                self.ops.mask_router_logits(
+                    &self.compute_stream,
+                    ms.router_logits.ptr(),
+                    d_mask.at(l * e_cnt),
+                    m,
+                    e_cnt,
+                    e_cnt,
+                )?;
+            }
             let use_biased = !use_solospec_block_shared
                 && m <= st.verify_max_rows
                 && !self.all_experts_in_vram
@@ -9623,6 +9743,16 @@ impl Qwen35MoeModel {
                         d,
                         true,
                     )?;
+                    if let Some(ref d_mask) = self.d_live_mask {
+                        self.ops.mask_router_logits(
+                            &self.compute_stream,
+                            ms.router_logits.ptr(),
+                            d_mask.at(l * e_cnt),
+                            m,
+                            e_cnt,
+                            e_cnt,
+                        )?;
+                    }
                     self.ops.softmax_topk_calibrated(
                         &self.compute_stream,
                         ms.router_logits.ptr(),
@@ -9669,11 +9799,12 @@ impl Qwen35MoeModel {
                 let ms = st.moe.as_mut().unwrap();
                 let picks = &ms.h_macro_picks.as_mut().unwrap().as_i32_mut()[..p_cnt];
                 let wts = &ms.h_macro_wts.as_mut().unwrap().as_f32_mut()[..p_cnt];
+                let keep_zero_w = self.reap_profile.is_some();
                 for r in 0..n {
                     for k in 0..top_k {
                         let pe = picks[r * top_k + k];
                         let w = wts[r * top_k + k];
-                        if pe >= 0 && (pe as usize) < e_cnt && w != 0.0 {
+                        if pe >= 0 && (pe as usize) < e_cnt && (w != 0.0 || keep_zero_w) {
                             by_exp[pe as usize].push((r as i32, w));
                         }
                     }
@@ -9720,9 +9851,9 @@ impl Qwen35MoeModel {
                     mr.pool.record_pf_vram_hits(vram_exps.len());
                     Self::vram_view_for(mr, &self.cfg)
                 };
-                let items: Vec<(i32, &[(i32, f32)])> = vram_exps
+                let items: Vec<(i32, usize, &[(i32, f32)])> = vram_exps
                     .iter()
-                    .map(|&(pe, _, vslot)| (vslot as i32, by_exp[pe].as_slice()))
+                    .map(|&(pe, key, vslot)| (vslot as i32, key, by_exp[pe].as_slice()))
                     .collect();
                 let ms = st.moe.as_mut().unwrap();
                 self.run_prefill_exps_subwaved(
@@ -9764,10 +9895,10 @@ impl Qwen35MoeModel {
                         )?;
                     }
                     let slot_base = buf * 8;
-                    let items: Vec<(i32, &[(i32, f32)])> = chunk
+                    let items: Vec<(i32, usize, &[(i32, f32)])> = chunk
                         .iter()
                         .enumerate()
-                        .map(|(i, &(pe, _))| ((slot_base + i) as i32, by_exp[pe].as_slice()))
+                        .map(|(i, &(pe, key))| ((slot_base + i) as i32, key, by_exp[pe].as_slice()))
                         .collect();
                     {
                         let ms = st.moe.as_mut().unwrap();
@@ -9813,10 +9944,10 @@ impl Qwen35MoeModel {
                             }
                         }
                         let slot_base = buf * 8;
-                        let items: Vec<(i32, &[(i32, f32)])> = chunk
+                        let items: Vec<(i32, usize, &[(i32, f32)])> = chunk
                             .iter()
                             .enumerate()
-                            .map(|(i, &(pe, _))| ((slot_base + i) as i32, by_exp[pe].as_slice()))
+                            .map(|(i, &(pe, key))| ((slot_base + i) as i32, key, by_exp[pe].as_slice()))
                             .collect();
                         {
                             let ms = st.moe.as_mut().unwrap();
@@ -9859,6 +9990,9 @@ impl Qwen35MoeModel {
             if let Some(t) = t_tp {
                 prof_taps += t.elapsed().as_secs_f64();
             }
+        }
+        if let Some(ref mut profile) = self.reap_profile {
+            profile.add_tokens(n as u64);
         }
 
         // 3. Optional final norm + lm_head on the last token row `n - 1`
@@ -10357,7 +10491,8 @@ impl Qwen35MoeModel {
             let mut best_snap: Option<usize> = None;
             let mut live_exact = false;
 
-            if st.prefix_cache_slots > 0
+            if self.reap_profile.is_none()
+                && st.prefix_cache_slots > 0
                 && st.live_is_exact
                 && !st.live_tokens.is_empty()
                 && st.live_tokens.len() <= prompt_tokens.len()
@@ -10375,28 +10510,34 @@ impl Qwen35MoeModel {
                     live_exact = true;
                 }
             }
-            for (idx, snap) in st.snapshots.iter().enumerate() {
-                let n = snap.tokens.len();
-                let usable = n < prompt_tokens.len()
-                    || (n == prompt_tokens.len() && snap.last_logits.is_some());
-                if usable
-                    && n > best_cached
-                    && prompt_tokens.starts_with(&snap.tokens)
-                    && vision_prefix_keys_compatible(n, &snap.vision_spans, &req_vision_keys)
-                {
-                    best_cached = n;
-                    best_snap = Some(idx);
-                    live_exact = false;
+            if self.reap_profile.is_none() {
+                for (idx, snap) in st.snapshots.iter().enumerate() {
+                    let n = snap.tokens.len();
+                    let usable = n < prompt_tokens.len()
+                        || (n == prompt_tokens.len() && snap.last_logits.is_some());
+                    if usable
+                        && n > best_cached
+                        && prompt_tokens.starts_with(&snap.tokens)
+                        && vision_prefix_keys_compatible(n, &snap.vision_spans, &req_vision_keys)
+                    {
+                        best_cached = n;
+                        best_snap = Some(idx);
+                        live_exact = false;
+                    }
                 }
             }
-            let disk_best = st.prefix_disk.as_ref().and_then(|d| {
-                d.find_best_keys(
-                    prompt_tokens,
-                    &req_vision_keys,
-                    st.max_ctx.saturating_sub(1),
-                    true,
-                )
-            });
+            let disk_best = if self.reap_profile.is_none() {
+                st.prefix_disk.as_ref().and_then(|d| {
+                    d.find_best_keys(
+                        prompt_tokens,
+                        &req_vision_keys,
+                        st.max_ctx.saturating_sub(1),
+                        true,
+                    )
+                })
+            } else {
+                None
+            };
             let disk_len = disk_best.map_or(0, |(_, n)| n);
 
             let mut restored_logits = None;
@@ -10629,7 +10770,7 @@ impl Qwen35MoeModel {
                     let chunk_mrope_ptr: CuDevicePtr = d_mrope_buf
                         .as_ref()
                         .map_or(0, |b| b.ptr() + ((off - best_cached) * 3 * 4) as u64);
-                    if st.pf_macro_batch > 0 && chunk_len > VERIFY_MAX_ROWS {
+                    if st.pf_macro_batch > 0 && (chunk_len > VERIFY_MAX_ROWS || self.reap_profile.is_some()) {
                         self.forward_macro_prefill(
                             st,
                             &prompt_tokens[off..end],
@@ -10687,7 +10828,7 @@ impl Qwen35MoeModel {
                     }
                     off = end;
 
-                    if hit_sys_boundary {
+                    if hit_sys_boundary && self.reap_profile.is_none() {
                         self.compute_stream.synchronize()?;
                         if let Some(ref mut dr) = self.drafter {
                             dr.flush_ctx_log(&mut st.drafter_ctx_log);
@@ -10715,7 +10856,7 @@ impl Qwen35MoeModel {
                 st.live_logits = None;
             }
             // Save end-of-prompt snapshot for repeated queries / multi-turn tool continuation
-            if prompt_tokens.len() >= 16 {
+            if self.reap_profile.is_none() && prompt_tokens.len() >= 16 {
                 if let Some(ref mut dr) = self.drafter {
                     dr.flush_ctx_log(&mut st.drafter_ctx_log);
                 }
@@ -10757,7 +10898,7 @@ impl Qwen35MoeModel {
             .into());
         }
         validate_vision_spans(prompt_tokens.len(), self.cfg.hidden_size, vision_spans)?;
-        if max_tokens == 0 {
+        if max_tokens == 0 && self.reap_profile.is_none() {
             return Ok(GenerateResult {
                 generated_tokens: Vec::new(),
                 decode_steps: 0,
@@ -10774,6 +10915,19 @@ impl Qwen35MoeModel {
         let (first_logits, prefix_cached_tokens, prefix_from_disk) =
             self.prefill_cached(st, prompt_tokens, vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
+        if max_tokens == 0 {
+            return Ok(GenerateResult {
+                generated_tokens: Vec::new(),
+                decode_steps: 0,
+                finish_reason: "length",
+                prompt_tokens: prompt_tokens.len(),
+                prefix_cached_tokens,
+                prefix_from_disk,
+                prefill_secs,
+                decode_secs: 0.0,
+                spec_stats: SpecDecodeStats::default(),
+            });
+        }
 
         let dice_seed = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed };
         let mut rng = dice_seed;
@@ -14158,6 +14312,36 @@ impl InferenceEngine for Qwen35MoeEngine {
 
     fn expert_hits(&self) -> &[u64] {
         self.model.moe.as_ref().map_or(&[], |m| &m.pool.zipf_hits)
+    }
+
+    fn set_reap_calibration(&mut self, enable: bool) -> Result<(), Box<dyn Error>> {
+        if self.model.cfg.is_dense {
+            return Err("REAP calibration requires an MoE model (this checkpoint is dense)".into());
+        }
+        let mr = self
+            .model
+            .moe
+            .as_ref()
+            .ok_or("MoE pool unavailable for REAP calibration")?;
+        if enable {
+            if self.state.pf_macro_batch == 0 {
+                return Err("REAP calibration on Qwen3.5 MoE requires --prefill-batch > 0".into());
+            }
+            self.model.reap_profile = Some(
+                m3tis_format::reap::ReapProfile::new(
+                    mr.pool.catalog.layers,
+                    mr.pool.catalog.experts_per_layer,
+                )
+                .with_top_k(self.model.cfg.num_experts_per_tok),
+            );
+        } else {
+            self.model.reap_profile = None;
+        }
+        Ok(())
+    }
+
+    fn take_reap_profile(&mut self) -> Option<m3tis_format::reap::ReapProfile> {
+        self.model.reap_profile.take()
     }
 
     fn health(&self) -> EngineHealth {

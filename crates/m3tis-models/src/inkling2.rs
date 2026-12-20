@@ -2145,6 +2145,36 @@ impl Inkling2LoopEngine {
             load_summary.prewarm_ram_loaded = load_summary.ram_slots;
             backend
         };
+        // Mask pruned experts in router bias AFTER M3TISWGT load/save so disk weight caches stay unmutated.
+        if let Inkling2MoeBackend::TieredExl3(ref moe) = moe_backend {
+            if moe.pool.catalog.has_pruned() {
+                let mut host_bias = vec![0.0f32; cfg.num_experts];
+                for (l, ld) in layer_dense.iter().enumerate() {
+                    unsafe {
+                        stream.dtoh_async(
+                            host_bias.as_mut_ptr() as *mut u8,
+                            ld.router_bias.ptr(),
+                            cfg.num_experts * 4,
+                        )?;
+                    }
+                    stream.synchronize()?;
+                    let base = l * cfg.num_experts;
+                    for e in 0..cfg.num_experts {
+                        if moe.pool.catalog.entries[base + e].is_pruned() {
+                            host_bias[e] = f32::NEG_INFINITY;
+                        }
+                    }
+                    unsafe {
+                        stream.htod_async(
+                            ld.router_bias.ptr(),
+                            host_bias.as_ptr() as *const u8,
+                            cfg.num_experts * 4,
+                        )?;
+                    }
+                    stream.synchronize()?;
+                }
+            }
+        }
         load_summary.load_secs = t0.elapsed().as_secs_f64();
         let any_pinned = matches!(&moe_backend, Inkling2MoeBackend::ResidentNvfp4 { layers, .. }
             if layers.iter().any(ExpertWeights::is_pinned));
@@ -2219,8 +2249,13 @@ impl Inkling2LoopEngine {
                         // The pool owns the descriptor for the loaded pack.
                         let fd = unsafe { BorrowedFd::borrow_raw(moe.pool.pack_fd()) };
                         let meta = fs::File::from(fd.try_clone_to_owned()?).metadata()?;
-                        format!("exl3-mcg:{}:{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(),
-                            meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+                        let mut tag = format!("exl3-mcg:{}:{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(),
+                            meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec());
+                        let ph = moe.pool.catalog.pruned_mask_hash();
+                        if ph != 0 {
+                            tag.push_str(&format!(":reap={ph:016x}"));
+                        }
+                        tag
                     }
                 };
                 let vis_tag = vision_spec
@@ -4830,6 +4865,10 @@ impl Inkling2LoopEngine {
         Ok(())
     }
 
+    fn reap_calibration_active(&self) -> bool {
+        matches!(&self.moe_backend, Inkling2MoeBackend::TieredExl3(moe) if moe.reap_profile.is_some())
+    }
+
     /// Prefill `prompt` leveraging live GPU state, Host-RAM snapshots, and optional NVMe disk
     /// prefix cache, returning `(last_logits, cached_tokens, loaded_from_disk)`.
     fn prefill_prompt_cached(
@@ -4851,13 +4890,15 @@ impl Inkling2LoopEngine {
         validate_vision_spans(prompt.len(), self.cfg.hidden, vision_spans)?;
 
         // Compare Live GPU > Host-RAM snapshots > NVMe disk snapshots (tie preference: Live > RAM > Disk).
+        let reap_active = self.reap_calibration_active();
         let req_vision_keys: Vec<VisionSpanKey> =
             vision_spans.iter().map(VisionSpanKey::from_span).collect();
         let mut best_len = 0usize;
         let mut best_ram_idx: Option<usize> = None;
         let mut live_selected = false;
 
-        if self.prefix_slots > 0
+        if !reap_active
+            && self.prefix_slots > 0
             && self.live_state_valid
             && !self.cached_tokens.is_empty()
             && self.cur_pos == self.cached_tokens.len()
@@ -4876,23 +4917,28 @@ impl Inkling2LoopEngine {
                 live_selected = true;
             }
         }
-        for (i, snap) in self.prefix_cache.iter().enumerate() {
-            let n = snap.tokens.len();
-            let usable = n < prompt.len() || (n == prompt.len() && snap.last_logits.is_some());
-            if usable
-                && n > best_len
-                && prompt.starts_with(&snap.tokens)
-                && vision_prefix_keys_compatible(n, &snap.vision_spans, &req_vision_keys)
-            {
-                best_len = n;
-                best_ram_idx = Some(i);
-                live_selected = false;
+        if !reap_active {
+            for (i, snap) in self.prefix_cache.iter().enumerate() {
+                let n = snap.tokens.len();
+                let usable = n < prompt.len() || (n == prompt.len() && snap.last_logits.is_some());
+                if usable
+                    && n > best_len
+                    && prompt.starts_with(&snap.tokens)
+                    && vision_prefix_keys_compatible(n, &snap.vision_spans, &req_vision_keys)
+                {
+                    best_len = n;
+                    best_ram_idx = Some(i);
+                    live_selected = false;
+                }
             }
         }
-        let disk_best = self
-            .prefix_disk
-            .as_ref()
-            .and_then(|d| d.find_best_keys(prompt, &req_vision_keys, self.max_ctx, true));
+        let disk_best = if !reap_active {
+            self.prefix_disk
+                .as_ref()
+                .and_then(|d| d.find_best_keys(prompt, &req_vision_keys, self.max_ctx, true))
+        } else {
+            None
+        };
         let disk_len = disk_best.map_or(0, |(_, n)| n);
 
         let mut restored = 0usize;
@@ -4981,7 +5027,8 @@ impl Inkling2LoopEngine {
         let max_rows = self.scratch.max_rows;
         // Preserve a RAM-only pre-final-token snapshot when `prefix_slots >= 2` so follow-ups
         // diverging at the final token keep a warm RAM prefix hit with zero extra NVMe writes.
-        let split_body = self.prefix_slots >= 2
+        let split_body = !reap_active
+            && self.prefix_slots >= 2
             && remaining.len() > 1
             && prompt.len() >= 17
             && !vision_spans.iter().any(|sp| {
@@ -5037,7 +5084,7 @@ impl Inkling2LoopEngine {
             self.live_logits_tokens.clear();
             self.live_logits = None;
         }
-        if prompt.len() >= 16 {
+        if !reap_active && prompt.len() >= 16 {
             let _ = self.save_prefix_snapshot(Some(logits.clone()));
         }
         Ok((logits, restored, from_disk))
@@ -6025,6 +6072,35 @@ impl InferenceEngine for Inkling2LoopEngine {
         }
     }
 
+    fn set_reap_calibration(&mut self, enable: bool) -> Result<(), Box<dyn Error>> {
+        match &mut self.moe_backend {
+            Inkling2MoeBackend::ResidentNvfp4 { .. } => {
+                Err("REAP calibration requires a tiered EXL3 pack on Inkling-2".into())
+            }
+            Inkling2MoeBackend::TieredExl3(moe) => {
+                if enable {
+                    moe.reap_profile = Some(
+                        m3tis_format::reap::ReapProfile::new(
+                            moe.pool.catalog.layers,
+                            moe.pool.catalog.experts_per_layer,
+                        )
+                        .with_top_k(self.cfg.top_k),
+                    );
+                } else {
+                    moe.reap_profile = None;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn take_reap_profile(&mut self) -> Option<m3tis_format::reap::ReapProfile> {
+        match &mut self.moe_backend {
+            Inkling2MoeBackend::ResidentNvfp4 { .. } => None,
+            Inkling2MoeBackend::TieredExl3(moe) => moe.reap_profile.take(),
+        }
+    }
+
     fn health(&self) -> EngineHealth {
         let ls = &self.load_summary;
         let (ram_slots, vram_am_pinned, ram_am_pinned) = match &self.moe_backend {
@@ -6079,7 +6155,8 @@ impl InferenceEngine for Inkling2LoopEngine {
             .into());
         }
         validate_vision_spans(prompt.len(), self.cfg.hidden, req.vision_spans)?;
-        if req.max_tokens == 0 {
+        let reap_active = self.reap_calibration_active();
+        if req.max_tokens == 0 && !reap_active {
             return Ok(GenerateResult {
                 generated_tokens: Vec::new(),
                 decode_steps: 0,
@@ -6097,6 +6174,19 @@ impl InferenceEngine for Inkling2LoopEngine {
         let (logits, restored, prefix_from_disk) =
             self.prefill_prompt_cached(prompt, req.vision_spans)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
+        if req.max_tokens == 0 {
+            return Ok(GenerateResult {
+                generated_tokens: Vec::new(),
+                decode_steps: 0,
+                prompt_tokens: prompt.len(),
+                prefix_cached_tokens: restored,
+                prefix_from_disk,
+                prefill_secs,
+                decode_secs: 0.0,
+                finish_reason: "length",
+                spec_stats: SpecDecodeStats::default(),
+            });
+        }
 
         let dice_seed = if req.seed == 0 {
             0x9E37_79B9_7F4A_7C15u64

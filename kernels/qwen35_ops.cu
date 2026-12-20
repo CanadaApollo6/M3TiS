@@ -75,6 +75,12 @@ __device__ __forceinline__ unsigned long long sort_warp_descending(unsigned long
     return x;
 }
 
+// Order-preserving bit key for non-negative finite probabilities; masked/negative sentinels map
+// to 0u so live experts (including +0.0f -> 0x80000000u) strictly outrank pruned entries.
+__device__ __forceinline__ unsigned int prob_sort_bits(float p) {
+    return (p >= 0.0f && isfinite(p)) ? (__float_as_uint(p) | 0x80000000u) : 0u;
+}
+
 // For 512-way routing, eight warps sort independent 64-expert lists. Three
 // merges produce the ten winners. Probability and expert ID form a total order.
 // Each thread of the 256-thread block passes the probabilities of experts tid and
@@ -83,8 +89,8 @@ __device__ __forceinline__ unsigned long long sort_keys_512(float p0, float p1) 
     using Key = unsigned long long;
     __shared__ Key ranked[2][8][16];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    Key a = (Key(__float_as_uint(p0)) << 9) | (511 - tid);
-    Key b = (Key(__float_as_uint(p1)) << 9) | (255 - tid);
+    Key a = (Key(prob_sort_bits(p0)) << 9) | (511 - tid);
+    Key b = (Key(prob_sort_bits(p1)) << 9) | (255 - tid);
     a = sort_warp_descending<false>(a);
     b = sort_warp_descending<false>(b);
     a = sort_warp_descending<true>(max(a, __shfl_xor_sync(0xffffffff, b, 31)));
@@ -107,7 +113,7 @@ __device__ __forceinline__ unsigned long long sort_keys_512(float p0, float p1) 
 __device__ __forceinline__ int store_top10(unsigned long long key, const float* probs, int* picks, float* weights) {
     const int lane = threadIdx.x & 31;
     const int e = 511 - int(key & 511);
-    const float p = probs[e];
+    const float p = fmaxf(probs[e], 0.f);
     float sum = 0.f;
     #pragma unroll
     for (int i = 0; i < 10; ++i) sum += __shfl_sync(0xffffffffu, p, i);
@@ -131,7 +137,7 @@ __device__ __forceinline__ unsigned long long sort_keys_256(float p0) {
     using Key = unsigned long long;
     __shared__ Key ranked[2][8][16];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    Key a = (Key(__float_as_uint(p0)) << 8) | (255 - tid);
+    Key a = (Key(prob_sort_bits(p0)) << 8) | (255 - tid);
     a = sort_warp_descending<false>(a);
     if (lane < 16) ranked[0][warp][lane] = a;
     __syncthreads();
@@ -150,7 +156,7 @@ __device__ __forceinline__ unsigned long long sort_keys_256(float p0) {
 __device__ __forceinline__ int store_top8(unsigned long long key, const float* probs, int* picks, float* weights) {
     const int lane = threadIdx.x & 31;
     const int e = 255 - int(key & 255);
-    const float p = probs[e];
+    const float p = fmaxf(probs[e], 0.f);
     float sum = 0.f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) sum += __shfl_sync(0xffffffffu, p, i);
@@ -214,9 +220,14 @@ __device__ __forceinline__ void softmax_topk_row(const float* __restrict__ lr, i
 
     float local_sum = 0.0f;
     for (int e = tid; e < E; e += 256) {
-        const float p = expf(load_logit<Coherent>(lr + e) - max_v);
-        probs[e] = p;
-        local_sum += p;
+        const float lg = load_logit<Coherent>(lr + e);
+        if (isinf(lg) && lg < 0.0f) {
+            probs[e] = -2.0f;
+        } else {
+            const float p = expf(lg - max_v);
+            probs[e] = p;
+            local_sum += p;
+        }
     }
     local_sum = warp_sum(local_sum);
     if (lane == 0) smem_v[warp] = local_sum;
@@ -229,12 +240,12 @@ __device__ __forceinline__ void softmax_topk_row(const float* __restrict__ lr, i
     __syncthreads();
     const float inv_sum = smem_inv;
     for (int e = tid; e < E; e += 256) {
-        probs[e] *= inv_sum;
+        if (probs[e] >= 0.0f) probs[e] *= inv_sum;
     }
     const int32_t eff_norm_k = (norm_k > 0) ? min(norm_k, E) : top_k;
     if (E == 512 && top_k == 10 && eff_norm_k == 10) {
-        // Each thread just normalized its two entries. Preserve the general router's
-        // handling of nonfinite probabilities as well as its original tie order.
+        // Each thread just normalized its two entries. Masked sentinels (-2.0) map to key 0u
+        // inside sort_keys_512 so pruned rows stay on the fast warp-bitonic selector.
         if (__syncthreads_and(isfinite(probs[tid]) && isfinite(probs[tid + 256]))) {
             select_top10(probs, out_picks + r * 10, out_wts + r * 10);
             if (miss_map && warp == 0) record_misses(out_picks + r * 10, top_k, E, miss_map, missing);
@@ -2472,6 +2483,24 @@ __global__ void __launch_bounds__(128) m3tis_qwen35_gqa_flash_tc_gated(
 
 // 7. FP32 Softmax + Top-K + Renormalize Router (supports E <= 1024, e.g. 256 for 35B/122B, 512 for 397B).
 // Launch: grid(rows, 1, 1), block(256, 1, 1)
+// Mask structurally pruned experts (`live_mask[e] == 0`) to `-INFINITY` in `logits[rows, stride]`
+// before softmax/top-k routing. Only launched when a REAP-pruned pack is loaded.
+__global__ void m3tis_qwen35_mask_router_logits(
+    float* __restrict__ logits,
+    const uint8_t* __restrict__ live_mask,
+    int32_t rows,
+    int32_t stride,
+    int32_t E
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    float* lr = logits + (size_t)r * (size_t)stride;
+    const float neg_inf = -__int_as_float(0x7f800000);
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        if (live_mask[e] == 0) lr[e] = neg_inf;
+    }
+}
+
 __global__ void m3tis_qwen35_softmax_topk(
     const float* __restrict__ logits, // [rows, E]
     int32_t* __restrict__ out_picks,  // [rows, top_k]
@@ -2730,8 +2759,9 @@ __global__ void __launch_bounds__(512) m3tis_qwen35_route_remap_group(
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int e = (i << 5) + lane;
-            const float ex = (e < E) ? __expf(p[i] - max_v) : 0.0f;
-            p[i] = (e < E) ? ex : -2.0f;
+            const bool alive = (e < E) && !(isinf(p[i]) && p[i] < 0.0f);
+            const float ex = alive ? __expf(p[i] - max_v) : 0.0f;
+            p[i] = alive ? ex : -2.0f;
             local_sum += ex;
         }
     } else {
@@ -2739,8 +2769,9 @@ __global__ void __launch_bounds__(512) m3tis_qwen35_route_remap_group(
         for (int i = 0; i < 16; ++i) {
             if (i < n_it) {
                 const int e = (i << 5) + lane;
-                const float ex = (e < E) ? __expf(p[i] - max_v) : 0.0f;
-                p[i] = (e < E) ? ex : -2.0f;
+                const bool alive = (e < E) && !(isinf(p[i]) && p[i] < 0.0f);
+                const float ex = alive ? __expf(p[i] - max_v) : 0.0f;
+                p[i] = alive ? ex : -2.0f;
                 local_sum += ex;
             } else {
                 p[i] = -2.0f;
@@ -2751,12 +2782,12 @@ __global__ void __launch_bounds__(512) m3tis_qwen35_route_remap_group(
     if (E <= 256) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            if (((i << 5) + lane) < E) p[i] *= inv_sum;
+            if (((i << 5) + lane) < E && p[i] >= 0.0f) p[i] *= inv_sum;
         }
     } else {
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            if (i < n_it && ((i << 5) + lane) < E) p[i] *= inv_sum;
+            if (i < n_it && ((i << 5) + lane) < E && p[i] >= 0.0f) p[i] *= inv_sum;
         }
     }
 
@@ -2956,9 +2987,14 @@ __global__ void m3tis_qwen35_softmax_topk_biased(
 
     float local_sum = 0.0f;
     for (int e = tid; e < E; e += 256) {
-        const float p = expf(lr[e] - max_v);
-        probs[e] = p;
-        local_sum += p;
+        const float lg = lr[e];
+        if (isinf(lg) && lg < 0.0f) {
+            probs[e] = -2.0f;
+        } else {
+            const float p = expf(lg - max_v);
+            probs[e] = p;
+            local_sum += p;
+        }
     }
     local_sum = m3tis_q35::warp_sum(local_sum);
     if (lane == 0) smem_v[warp] = local_sum;
@@ -2971,7 +3007,7 @@ __global__ void m3tis_qwen35_softmax_topk_biased(
     __syncthreads();
     const float inv_sum = smem_inv;
     for (int e = tid; e < E; e += 256) {
-        probs[e] *= inv_sum;
+        if (probs[e] >= 0.0f) probs[e] *= inv_sum;
     }
     __syncthreads();
 
@@ -5404,15 +5440,16 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_block_shared_route(
 
     for (int e = tid; e < E; e += 256) {
         sh_pool[e] = 0.0f;
-        const bool ok = (layer_map == nullptr || vram_only == 0)
+        const bool alive = !(isinf(logits[e]) && logits[e] < 0.0f);
+        const bool ok = alive && ((layer_map == nullptr || vram_only == 0)
             ? true
-            : (layer_map[e] >= 0 && layer_map[e] < vram_slots);
+            : (layer_map[e] >= 0 && layer_map[e] < vram_slots));
         sh_elig[e] = ok ? 1u : 0u;
     }
     if (tid < 6) s_res[tid] = -1;
     __syncthreads();
 
-    // Count eligible experts; if `vram_only` finds 0 VRAM experts on a cold layer, fall back to all.
+    // Count eligible experts; if `vram_only` finds 0 VRAM experts on a cold layer, fall back to all live experts.
     {
         int cnt = 0;
         for (int e = tid; e < E; e += 256) cnt += (int)sh_elig[e];
@@ -5428,8 +5465,20 @@ __global__ void __launch_bounds__(256) m3tis_qwen35_block_shared_route(
         const int32_t elig0 = s_elig_cnt;
         __syncthreads();
         if (elig0 == 0) {
-            for (int e = tid; e < E; e += 256) sh_elig[e] = 1u;
-            if (tid == 0) s_elig_cnt = E;
+            int live_cnt = 0;
+            for (int e = tid; e < E; e += 256) {
+                const bool alive = !(isinf(logits[e]) && logits[e] < 0.0f);
+                sh_elig[e] = alive ? 1u : 0u;
+                live_cnt += alive ? 1 : 0;
+            }
+            live_cnt = (int)m3tis_q35::warp_sum((float)live_cnt);
+            if (lane == 0) sm_i[warp] = live_cnt;
+            __syncthreads();
+            if (tid == 0) {
+                int tot = 0;
+                for (int w = 0; w < 8; ++w) tot += sm_i[w];
+                s_elig_cnt = tot;
+            }
             __syncthreads();
         }
     }

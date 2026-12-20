@@ -1087,29 +1087,37 @@ fn classify_cold_experts(
 ) -> (Vec<bool>, [usize; 3]) {
     let mut is_cold: Vec<_> = strides
         .clone()
-        .map(|widths| (0..3).all(|p| widths[p] < hot_strides[p]))
+        .map(|widths| widths[0] > 0 && (0..3).all(|p| widths[p] < hot_strides[p]))
         .collect();
     if !is_cold.iter().any(|&cold| cold) {
         // Some mixed layouts share one projection width across every expert.
         let max_sum = strides
             .clone()
+            .filter(|w| w[0] > 0)
             .map(|widths| widths.iter().sum::<usize>())
             .max()
             .unwrap_or(0);
         for (cold, widths) in is_cold.iter_mut().zip(strides.clone()) {
-            *cold = widths.iter().sum::<usize>() < max_sum;
+            *cold = widths[0] > 0 && widths.iter().sum::<usize>() < max_sum;
         }
     }
     let mut cold_strides = [0; 3];
+    let mut live_count = 0usize;
+    let mut cold_count = 0usize;
     for (cold, widths) in is_cold.iter().zip(strides) {
+        if widths[0] > 0 {
+            live_count += 1;
+        }
         if *cold {
+            cold_count += 1;
             for p in 0..3 {
                 cold_strides[p] = cold_strides[p].max(widths[p]);
             }
         }
     }
     // Per-projection maxima can come from different experts and erase the savings.
-    if is_cold.iter().all(|&cold| cold)
+    if cold_count == 0
+        || cold_count == live_count
         || cold_strides.iter().sum::<usize>() >= hot_strides.iter().sum()
     {
         is_cold.fill(false);
@@ -1119,18 +1127,20 @@ fn classify_cold_experts(
 }
 
 /// Optimal continuous-width cold-slab threshold selector for pruned `V4Mxfp4` packs.
-/// Picks the size threshold maximizing saved slot bytes across all compact experts.
+/// Picks the size threshold maximizing saved slot bytes across all compact live experts.
 fn classify_cold_experts_mxfp4(
     strides: impl Iterator<Item = [usize; 3]>,
     hot_strides: [usize; 3],
 ) -> (Vec<bool>, [usize; 3]) {
     let all: Vec<[usize; 3]> = strides.collect();
     let hot_sum: usize = hot_strides.iter().sum();
-    if all.is_empty() || hot_sum == 0 {
+    let live_count = all.iter().filter(|w| w[0] > 0).count();
+    if live_count == 0 || hot_sum == 0 {
         return (vec![false; all.len()], [0; 3]);
     }
     let mut distinct_sums: Vec<usize> = all
         .iter()
+        .filter(|w| w[0] > 0)
         .map(|w| w.iter().sum::<usize>())
         .filter(|&s| s < hot_sum)
         .collect();
@@ -1146,7 +1156,7 @@ fn classify_cold_experts_mxfp4(
         let mut count = 0usize;
         let mut cmax = [0usize; 3];
         for w in &all {
-            if w.iter().sum::<usize>() <= thresh {
+            if w[0] > 0 && w.iter().sum::<usize>() <= thresh {
                 count += 1;
                 for p in 0..3 {
                     cmax[p] = cmax[p].max(w[p]);
@@ -1155,7 +1165,7 @@ fn classify_cold_experts_mxfp4(
         }
         let csum: usize = cmax.iter().sum();
         if count == 0
-            || count == all.len()
+            || count == live_count
             || csum >= hot_sum
             || (0..3).any(|p| cmax[p] > hot_strides[p])
         {
@@ -1173,7 +1183,7 @@ fn classify_cold_experts_mxfp4(
     }
     let is_cold = all
         .iter()
-        .map(|w| w.iter().sum::<usize>() <= best_thresh)
+        .map(|w| w[0] > 0 && w.iter().sum::<usize>() <= best_thresh)
         .collect();
     (is_cold, best_cold)
 }
@@ -1681,8 +1691,19 @@ impl TieredExpertPool {
         let ram_bytes_budget = ram_bytes_budget.saturating_sub(staging_bytes);
 
         let epl = catalog.experts_per_layer;
-        let cold_by_layer: Vec<_> = is_cold.chunks(epl).map(|row| row.iter().filter(|&&x| x).count()).collect();
-        let hot_by_layer: Vec<_> = cold_by_layer.iter().map(|&n| epl - n).collect();
+        let mut cold_by_layer = vec![0usize; catalog.layers];
+        let mut hot_by_layer = vec![0usize; catalog.layers];
+        for (k, entry) in catalog.entries.iter().enumerate() {
+            if entry.is_pruned() {
+                continue;
+            }
+            let l = k / epl;
+            if is_cold[k] {
+                cold_by_layer[l] += 1;
+            } else {
+                hot_by_layer[l] += 1;
+            }
+        }
         let budget_mode = if is_mxfp4 && matches!(slot_mode, SlotMode::LayerWide) {
             SlotMode::ProportionalMxfp4
         } else {
@@ -1777,21 +1798,27 @@ impl TieredExpertPool {
         let dev_map = ctx.alloc_device(map_bytes)?;
 
         // Per-slot EXL3 k2 tables (2 * bits) for gate/up/down -> hot slots prefilled with hot bits, cold with cold bits!
+        let first_live_k2 = catalog
+            .entries
+            .iter()
+            .find(|e| !e.is_pruned())
+            .map(|e| e.components.map(|c| c.k2))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pack has zero live experts"))?;
         let first_hot_k2 = catalog
             .entries
             .iter()
             .enumerate()
-            .find(|&(k, _)| !is_cold[k])
+            .find(|&(k, e)| !e.is_pruned() && !is_cold[k])
             .map(|(_, e)| e.components.map(|c| c.k2))
-            .unwrap_or_else(|| catalog.entries[0].components.map(|c| c.k2));
+            .unwrap_or(first_live_k2);
         let first_cold_k2 = catalog
             .entries
             .iter()
             .enumerate()
-            .find(|&(k, _)| is_cold[k])
+            .find(|&(k, e)| !e.is_pruned() && is_cold[k])
             .map(|(_, e)| e.components.map(|c| c.k2))
             .unwrap_or(first_hot_k2);
-        let is_mixed = catalog.entries.iter().any(|e| {
+        let is_mixed = catalog.entries.iter().filter(|e| !e.is_pruned()).any(|e| {
             e.components[0].k2 != first_hot_k2[0]
                 || e.components[1].k2 != first_hot_k2[1]
                 || e.components[2].k2 != first_hot_k2[2]
@@ -1841,7 +1868,7 @@ impl TieredExpertPool {
             pf_stage_ptrs_v.push(d_ptrs);
             let d_k2_buf = ctx.alloc_device(PF_STAGE_SLOTS * 4)?;
             if !is_mixed {
-                let uni = catalog.entries[0].components[p].k2 as i32;
+                let uni = first_hot_k2[p] as i32;
                 let init_k2 = vec![uni; PF_STAGE_SLOTS];
                 unsafe {
                     copy_stream.htod_async(d_k2_buf.ptr(), init_k2.as_ptr() as *const u8, PF_STAGE_SLOTS * 4)?;
@@ -2134,8 +2161,11 @@ impl TieredExpertPool {
         let mut boundaries = vec![0];
         for i in 0..layers {
             let start = keys.len();
-            keys.extend((i * width..(i + 1) * width).filter(|&key|
-                self.vram_cache.peek(key).is_none() && self.ram_cache.peek(key).is_none()));
+            keys.extend((i * width..(i + 1) * width).filter(|&key| {
+                !self.catalog.entries[key].is_pruned()
+                    && self.vram_cache.peek(key).is_none()
+                    && self.ram_cache.peek(key).is_none()
+            }));
             keys[start..].sort_unstable_by_key(|&key| self.catalog.entries[key].components[0].offset);
             boundaries.push(keys.len());
         }
@@ -2189,10 +2219,37 @@ impl TieredExpertPool {
             return Ok(0);
         }
         let n = self.catalog.experts_per_layer;
-        let keys: Vec<_> = (0..n).collect();
+        let keys: Vec<_> = (0..n)
+            .filter(|&k| !self.catalog.entries[k].is_pruned())
+            .collect();
+        let loaded = keys.len();
         self.demand_with_scales(stream, 0, n, &keys, scales)?;
         stream.synchronize()?;
-        Ok(n)
+        Ok(loaded)
+    }
+
+    fn ensure_live_keys(&self, keys: &[usize]) -> io::Result<()> {
+        for &key in keys {
+            match self.catalog.entries.get(key) {
+                Some(e) if !e.is_pruned() => {}
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("cannot load structurally pruned expert key {key}"),
+                    ));
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "expert key {key} out of bounds (total {})",
+                            self.catalog.entries.len()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -2592,6 +2649,14 @@ impl TieredExpertPool {
             if count >= limit {
                 break;
             }
+            if self
+                .catalog
+                .entries
+                .get(key)
+                .is_none_or(|e| e.is_pruned())
+            {
+                continue;
+            }
             if self.vram_cache.peek(key).is_some()
                 || self.ram_cache.peek(key).is_some()
                 || self.ram_cache.pending(key).is_some()
@@ -2717,6 +2782,7 @@ impl TieredExpertPool {
         scales: &mut scales::Exl3ScaleBank,
         skipped_cold_out: &mut Vec<usize>,
     ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+        self.ensure_live_keys(all_keys)?;
         if self.spec.count > 0 {
             self.poll_spec_prefetch(false)?;
         }
@@ -3026,6 +3092,8 @@ impl TieredExpertPool {
         scales: &mut scales::Exl3ScaleBank,
         skipped_cold_out: &mut Vec<usize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.ensure_live_keys(all_keys)?;
+        self.ensure_live_keys(strict_keys)?;
         if self.spec.count > 0 {
             self.poll_spec_prefetch(false)?;
         }
@@ -3065,6 +3133,8 @@ impl TieredExpertPool {
         cpu_keys: &[usize],
         scales: &mut scales::Exl3ScaleBank,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.ensure_live_keys(gpu_keys)?;
+        self.ensure_live_keys(cpu_keys)?;
         self.stats.cpu_hits += cpu_keys.len() as u64;
         if gpu_keys.is_empty() {
             if !cpu_keys.is_empty() {
@@ -3093,6 +3163,9 @@ impl TieredExpertPool {
         let mut vram = [0; 2];
         let mut ram = [0; 2];
         for &key in keys {
+            if self.catalog.entries.get(key).is_none_or(|e| e.is_pruned()) {
+                return false;
+            }
             let cold = usize::from(self.vram_cache.is_cold[key]);
             vram[cold] += 1;
             if self.vram_cache.peek(key).is_none() {
@@ -3161,6 +3234,7 @@ impl TieredExpertPool {
         if keys.is_empty() {
             return Ok(());
         }
+        self.ensure_live_keys(keys)?;
         // 1. Score speculative prefetch hits and non-blockingly reap early completions!
         if self.spec.count > 0 {
             for i in 0..self.spec.count {
@@ -3417,6 +3491,9 @@ impl TieredExpertPool {
             if n_cands >= cap {
                 break;
             }
+            if self.catalog.entries.get(k).is_none_or(|e| e.is_pruned()) {
+                continue;
+            }
             if self.vram_cache.peek(k).is_none() && self.ram_cache.peek(k).is_some() {
                 cands[n_cands] = k;
                 n_cands += 1;
@@ -3645,6 +3722,7 @@ impl TieredExpertPool {
         if keys.is_empty() {
             return Ok(());
         }
+        self.ensure_live_keys(keys)?;
         if self.pf_copy_armed[buf] {
             self.pf_copy_done[buf].synchronize()?;
             self.pf_copy_armed[buf] = false;
@@ -3807,6 +3885,7 @@ impl TieredExpertPool {
         if keys.is_empty() {
             return Ok(());
         }
+        self.ensure_live_keys(keys)?;
         if self.pf_compute_armed[buf] {
             self.copy_stream.wait(&self.pf_compute_done[buf])?;
         }
@@ -3967,6 +4046,15 @@ impl TieredExpertPool {
         if items.is_empty() {
             return Ok(());
         }
+        for &(key, _) in items {
+            if self.catalog.entries.get(key).is_none_or(|e| e.is_pruned()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("attempted to stage pruned or out-of-range expert key {key}"),
+                )
+                .into());
+            }
+        }
         if self.pf_compute_armed[buf] {
             self.copy_stream.wait(&self.pf_compute_done[buf])?;
         }
@@ -4050,6 +4138,9 @@ impl TieredExpertPool {
         let pin_first = self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
         for k in 0..total {
             let e = &self.catalog.entries[k];
+            if e.is_pruned() {
+                continue;
+            }
             let is_c = self.vram_cache.is_cold[k];
             // Tie-break equal zipf_rank by expert_idx-major so every layer receives an equal share of VRAM!
             let sort_key = (pin_first && k >= epl, e.zipf_rank, (k % epl) as u32, (k / epl) as u32);
@@ -4419,6 +4510,7 @@ impl TieredExpertPool {
         active_keys: &[usize],
         scales: &mut scales::Exl3ScaleBank,
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        self.ensure_live_keys(active_keys)?;
         self.vram_cache.release();
         self.vram_cache.protect(active_keys)?;
         let mut vram_hits = Vec::with_capacity(active_keys.len());
@@ -5107,5 +5199,57 @@ mod tests {
                 "pruned residency {prn_cov} < unpruned {unp_cov} at {vram_g} GiB VRAM"
             );
         }
+    }
+
+    #[test]
+    fn pool_sizes_to_live_experts_skips_pruned_prewarm_and_rejects_pruned_demand() {
+        let pid = std::process::id();
+        let src = std::env::temp_dir().join(format!("m3tis_cache_reap_src_{pid}.m3tis"));
+        let dst = std::env::temp_dir().join(format!("m3tis_cache_reap_dst_{pid}.m3tis"));
+        let buf = vec![0x5Au8; 4096];
+        let payloads: Vec<_> = (0..8u32)
+            .map(|i| (i, [(&buf[..], 3u8), (&buf[..], 3u8), (&buf[..], 3u8)]))
+            .collect();
+        PackCatalog::write_v2(&src, 2, 4, &payloads).unwrap();
+        // Prune 50% of experts (keep keys 0, 2, 5, 7; prune 1, 3, 4, 6).
+        let live = [true, false, true, false, false, true, false, true];
+        PackCatalog::write_pruned_copy(&src, &dst, &live, None).unwrap();
+
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let mut pool = TieredExpertPool::open(&ctx, &dst, 0.25, 0.25, EvictionPolicy::TwoQLfu, false)
+            .expect("open pruned pool");
+        assert!(pool.catalog.has_pruned());
+        assert_eq!(pool.catalog.live_experts(), 4);
+        // Pool slots cap at live_experts (4), not total_experts (8), and uniform pruned pack is not mixed.
+        assert_eq!(pool.vram_slots(), 4);
+        assert_eq!(pool.ram_hot_cold_slots(), (4, 0));
+        assert!(!pool.is_mixed_bitwidth());
+
+        let (vram_loaded, ram_loaded, _) = pool.prewarm_vram_raw(&stream, true, true).unwrap();
+        assert_eq!(vram_loaded, 4);
+        assert_eq!(ram_loaded, 0);
+        for (k, &is_live) in live.iter().enumerate() {
+            assert_eq!(pool.vram_cache.peek(k).is_some(), is_live, "key {k}");
+        }
+        // Speculative prefetch skips pruned keys cleanly without error.
+        assert_eq!(pool.start_spec_prefetch(&[1, 3, 4, 6], 4).unwrap(), 0);
+        // Demand, can_demand, budget/hybrid demand, and prefill/ahead staging fail closed on pruned keys.
+        assert!(!pool.can_demand(&[0, 1]));
+        assert!(pool.can_demand(&[0, 2]));
+        assert!(pool.demand(&stream, 0, 4, &[0, 1]).is_err());
+        assert!(pool.pf_submit_nvme_wave(0, &[3]).is_err());
+        assert!(pool.pf_stage_htod_from_ahead_raw(&stream, 0, &[(1, 0)], None).is_err());
+        let mut scales = scales::Exl3ScaleBank::alloc(&ctx, 8, pool.vram_slots(), 128, 128).unwrap();
+        let mut skipped = Vec::new();
+        assert!(pool.demand_with_scales_budget(&stream, 0, 4, &[1], &[], true, &mut scales, &mut skipped).is_err());
+        assert!(pool.demand_with_scales_hybrid(&stream, 0, 4, &[], &[1], &mut scales).is_err());
+        assert_eq!(pool.stats.cpu_hits, 0, "rejected hybrid demand must not increment cpu_hits");
+        assert_eq!(pool.stats.nvme_tail_skipped, 0, "rejected budget demand must not increment skipped");
+        // Live demand succeeds cleanly.
+        pool.demand(&stream, 0, 4, &[0, 2]).unwrap();
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
     }
 }

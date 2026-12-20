@@ -67,6 +67,7 @@ pub struct Qwen35Ops {
     gqa_split_part_m4: CudaFunction,
     gqa_split_reduce_gated: CudaFunction,
     gqa_flash_tc_gated: CudaFunction,
+    mask_router_logits: CudaFunction,
     softmax_topk: CudaFunction,
     q4_route_one: CudaFunction,
     route_remap_group: CudaFunction,
@@ -185,6 +186,7 @@ impl Qwen35Ops {
             gqa_split_part_m4: module.function("m3tis_qwen35_gqa_split_part_m4")?,
             gqa_split_reduce_gated: module.function("m3tis_qwen35_gqa_split_reduce_gated")?,
             gqa_flash_tc_gated: module.function("m3tis_qwen35_gqa_flash_tc_gated")?,
+            mask_router_logits: module.function("m3tis_qwen35_mask_router_logits")?,
             softmax_topk: module.function("m3tis_qwen35_softmax_topk")?,
             q4_route_one: q4f(format!("m3tis_qwen4_route_one{r_suf}"))?,
             route_remap_group: module.function("m3tis_qwen35_route_remap_group")?,
@@ -2295,6 +2297,36 @@ impl Qwen35Ops {
         unsafe {
             self.route_remap_group
                 .launch((1, 1, 1), ((rows * 32) as u32, 1, 1), 0, stream, &mut args)
+        }
+    }
+
+    /// Mask structurally pruned experts (`live_mask[e] == 0`) to `-INFINITY` in `logits[rows, stride]`
+    /// before softmax top-k routing. Only invoked when a REAP-pruned pack is active.
+    pub fn mask_router_logits(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        mut live_mask: CuDevicePtr,
+        rows: usize,
+        stride: usize,
+        experts: usize,
+    ) -> Result<()> {
+        if rows == 0 || experts == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut s_i = stride as i32;
+        let mut e_i = experts as i32;
+        let mut args: [*mut c_void; 5] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut live_mask as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut s_i as *mut _ as *mut c_void,
+            &mut e_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.mask_router_logits
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
         }
     }
 
@@ -7183,6 +7215,140 @@ mod tests {
                 got_none[r],
                 (1e-7f32).ln()
             );
+        }
+    }
+
+    #[test]
+    fn reap_router_mask_excludes_pruned_experts_even_under_underflow_and_matches_sliced_softmax() {
+        let ctx = CudaContext::new(0).expect("CUDA ctx");
+        let stream = ctx.stream().expect("stream");
+        let ops = Qwen35Ops::load(&ctx).expect("load Qwen35Ops");
+        let rr = crate::RouterRemapKernels::load(&ctx).expect("load RouterRemapKernels");
+
+        // 256-expert Qwen3.5 softmax routing: prune half (including 0, 1, 2 with huge logits + underflow row!).
+        let (rows, e_cnt, top_k) = (2usize, 256usize, 8usize);
+        let mut live_mask = vec![1u8; e_cnt];
+        for e in (0..e_cnt).step_by(2) {
+            live_mask[e] = 0; // prune all even experts (128 live odd experts)
+        }
+        let mut logits = vec![0.0f32; rows * e_cnt];
+        for e in 0..e_cnt {
+            // Row 0: normal logits with pruned evens having huge +100.0 logits!
+            logits[e] = if live_mask[e] == 0 { 100.0 } else { (e as f32) * 0.03 - 4.0 };
+            // Row 1: extreme underflow! Only 1 live expert has logit +200.0; all other live experts
+            // are -200.0 so expf(-400) == 0.0 — pruned even experts must STILL never tie or get picked!
+            logits[e_cnt + e] = if live_mask[e] == 0 {
+                500.0
+            } else if e == 255 {
+                200.0
+            } else {
+                -200.0
+            };
+        }
+        let d_log = ctx.alloc_device(logits.len() * 4).unwrap();
+        let d_mask = ctx.alloc_device(e_cnt).unwrap();
+        let d_picks = ctx.alloc_device(rows * top_k * 4).unwrap();
+        let d_wts = ctx.alloc_device(rows * top_k * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_log.ptr(), logits.as_ptr() as *const u8, logits.len() * 4).unwrap();
+            stream.htod_async(d_mask.ptr(), live_mask.as_ptr(), e_cnt).unwrap();
+        }
+        ops.mask_router_logits(&stream, d_log.ptr(), d_mask.ptr(), rows, e_cnt, e_cnt).unwrap();
+
+        // 1. softmax_topk_calibrated (256 experts, top_k=8)
+        ops.softmax_topk_calibrated(&stream, d_log.ptr(), d_picks.ptr(), d_wts.ptr(), rows, e_cnt, top_k, 0)
+            .unwrap();
+        let mut got_p = vec![0i32; rows * top_k];
+        let mut got_w = vec![0.0f32; rows * top_k];
+        unsafe {
+            stream.dtoh_async(got_p.as_mut_ptr() as *mut u8, d_picks.ptr(), got_p.len() * 4).unwrap();
+            stream.dtoh_async(got_w.as_mut_ptr() as *mut u8, d_wts.ptr(), got_w.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for (i, &p) in got_p.iter().enumerate() {
+            assert_eq!(live_mask[p as usize], 1, "softmax_topk picked pruned expert {p} at {i}");
+        }
+        // Row 0 must match exact sliced softmax over live experts!
+        let live_ids: Vec<usize> = (0..e_cnt).filter(|&e| live_mask[e] == 1).collect();
+        let mut sl_log = vec![0.0f32; live_ids.len()];
+        for (idx, &e) in live_ids.iter().enumerate() {
+            sl_log[idx] = logits[e];
+        }
+        let d_sl_log = ctx.alloc_device(sl_log.len() * 4).unwrap();
+        let d_sl_p = ctx.alloc_device(top_k * 4).unwrap();
+        let d_sl_w = ctx.alloc_device(top_k * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_sl_log.ptr(), sl_log.as_ptr() as *const u8, sl_log.len() * 4).unwrap();
+        }
+        ops.softmax_topk_calibrated(&stream, d_sl_log.ptr(), d_sl_p.ptr(), d_sl_w.ptr(), 1, live_ids.len(), top_k, 0)
+            .unwrap();
+        let mut sl_p = vec![0i32; top_k];
+        let mut sl_w = vec![0.0f32; top_k];
+        unsafe {
+            stream.dtoh_async(sl_p.as_mut_ptr() as *mut u8, d_sl_p.ptr(), sl_p.len() * 4).unwrap();
+            stream.dtoh_async(sl_w.as_mut_ptr() as *mut u8, d_sl_w.ptr(), sl_w.len() * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for k in 0..top_k {
+            assert_eq!(got_p[k] as usize, live_ids[sl_p[k] as usize]);
+            assert_eq!(got_w[k].to_bits(), sl_w[k].to_bits());
+        }
+
+        // 2. softmax_topk_biased_calibrated (even with residency_bias > 0!)
+        let mut h_map = vec![-1i32; e_cnt];
+        for (slot, &e) in live_ids.iter().enumerate() {
+            h_map[e] = slot as i32;
+        }
+        let d_map = ctx.alloc_device(e_cnt * 4).unwrap();
+        unsafe { stream.htod_async(d_map.ptr(), h_map.as_ptr() as *const u8, e_cnt * 4).unwrap(); }
+        ops.softmax_topk_biased_calibrated(
+            &stream, d_log.ptr(), d_map.ptr(), d_picks.ptr(), d_wts.ptr(),
+            rows, e_cnt, top_k, 0.25, 2, 0.0, 4, 0,
+        ).unwrap();
+        unsafe { stream.dtoh_async(got_p.as_mut_ptr() as *mut u8, d_picks.ptr(), got_p.len() * 4).unwrap(); }
+        stream.synchronize().unwrap();
+        for &p in &got_p {
+            assert_eq!(live_mask[p as usize], 1, "softmax_topk_biased picked pruned expert {p}");
+        }
+
+        // 3. route_remap_group_calibrated (0-sync all-VRAM path!)
+        let d_uids = ctx.alloc_device(rows * top_k * 4).unwrap();
+        let d_ucnt = ctx.alloc_device(4).unwrap();
+        let d_mem = ctx.alloc_device(rows * top_k * rows * 4).unwrap();
+        ops.route_remap_group_calibrated(
+            &stream, d_log.ptr(), e_cnt, d_map.ptr(), d_picks.ptr(), d_wts.ptr(),
+            d_uids.ptr(), d_ucnt.ptr(), d_mem.ptr(), 0, rows, e_cnt, top_k, live_ids.len(), 0,
+        ).unwrap();
+        unsafe { stream.dtoh_async(got_p.as_mut_ptr() as *mut u8, d_picks.ptr(), got_p.len() * 4).unwrap(); }
+        stream.synchronize().unwrap();
+        for &slot in &got_p {
+            assert!((0..live_ids.len() as i32).contains(&slot), "route_remap_group emitted invalid slot {slot}");
+        }
+
+        // 4. RouterRemapKernels::sigmoid_topk_residency with -INFINITY bias (GLM-5.3 / Inkling-2-Small)
+        let mut sbias = vec![0.05f32; e_cnt];
+        for e in (0..e_cnt).step_by(2) {
+            sbias[e] = f32::NEG_INFINITY;
+        }
+        let d_sbias = ctx.alloc_device(e_cnt * 4).unwrap();
+        let d_sp = ctx.alloc_device(rows * (top_k + 1) * 4).unwrap();
+        let d_sw = ctx.alloc_device(rows * (top_k + 1) * 4).unwrap();
+        unsafe {
+            stream.htod_async(d_log.ptr(), logits.as_ptr() as *const u8, logits.len() * 4).unwrap();
+            stream.htod_async(d_sbias.ptr(), sbias.as_ptr() as *const u8, e_cnt * 4).unwrap();
+        }
+        rr.sigmoid_topk_residency(
+            &stream, d_log.ptr(), d_sbias.ptr(), d_sp.ptr(), d_sw.ptr(),
+            rows as i32, e_cnt as i32, top_k as i32, 1.0, 0.0, 4, -1, d_map.ptr(), 0.25, 2,
+        ).unwrap();
+        let mut got_sp = vec![0i32; rows * (top_k + 1)];
+        unsafe { stream.dtoh_async(got_sp.as_mut_ptr() as *mut u8, d_sp.ptr(), got_sp.len() * 4).unwrap(); }
+        stream.synchronize().unwrap();
+        for r in 0..rows {
+            for k in 0..top_k {
+                let p = got_sp[r * (top_k + 1) + k];
+                assert_eq!(live_mask[p as usize], 1, "sigmoid_topk_residency picked pruned expert {p} on row {r}");
+            }
         }
     }
 }

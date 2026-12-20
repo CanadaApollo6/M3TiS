@@ -55,6 +55,11 @@ impl PrefixCache {
                     u8::from(weights.dspark.is_some()),
                     u8::from(weights.has_flashindexer),
                 ]);
+                let pruned_hash = pool.catalog.pruned_mask_hash();
+                if pruned_hash != 0 {
+                    h.update(b"reap");
+                    h.update(&pruned_hash.to_le_bytes());
+                }
                 DiskPrefixStore::open(dir.clone(), DiskEngineKind::Ernie55, h.finish(), cap)
             };
             match open() {

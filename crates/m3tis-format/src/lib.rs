@@ -12,6 +12,8 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
 pub mod ark_gdn;
@@ -21,6 +23,7 @@ pub mod image;
 pub mod json;
 pub mod lora;
 pub mod moe_guardrail;
+pub mod reap;
 pub mod safetensors;
 pub mod tokenizer;
 mod zero_kernels;
@@ -30,6 +33,20 @@ pub const MAGIC_V1: &[u8; 8] = b"M3TISPK1";
 pub const MAGIC_V2: &[u8; 8] = b"M3TISPK2";
 pub const MAGIC_V3: &[u8; 8] = b"M3TISPK3";
 pub const MAGIC_V4: &[u8; 8] = b"M3TISPK4";
+/// Indexed header flag (bytes `56..60`): pack contains 0-byte pruned expert tombstones.
+pub const PACK_FLAG_HAS_PRUNED: u32 = 1 << 0;
+/// Indexed header flag (bytes `56..60`): header bytes `64..144` carry unpruned source provenance.
+pub const PACK_FLAG_PRUNED_PROVENANCE: u32 = 1 << 1;
+
+/// Cryptographic provenance tying a compacted pruned pack back to its unpruned source pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrunedPackProvenance {
+    pub src_file_bytes: u64,
+    pub sample_stride: u32,
+    pub sample_bytes: u32,
+    pub src_sample_sha256: [u8; 32],
+    pub live_sample_sha256: [u8; 32],
+}
 
 #[inline]
 pub const fn align_4k(n: usize) -> usize {
@@ -73,6 +90,12 @@ pub struct ExpertEntry {
 }
 
 impl ExpertEntry {
+    /// True when this expert was structurally pruned (0-byte tombstone in a REAP-pruned pack).
+    #[inline]
+    pub fn is_pruned(&self) -> bool {
+        self.components[0].aligned_len == 0
+    }
+
     /// Total 4K-aligned disk bytes for this expert across all 3 projections.
     #[inline]
     pub fn total_disk_bytes(&self) -> usize {
@@ -84,6 +107,9 @@ impl ExpertEntry {
     /// True when all 3 projections are stored back-to-back contiguously in the `.m3tis` file.
     #[inline]
     pub fn is_contiguous(&self) -> bool {
+        if self.is_pruned() {
+            return false;
+        }
         let c = &self.components;
         c[0].offset + c[0].aligned_len as u64 == c[1].offset
             && c[1].offset + c[1].aligned_len as u64 == c[2].offset
@@ -96,16 +122,68 @@ pub struct PackCatalog {
     pub version: PackVersion,
     pub layers: usize,
     pub experts_per_layer: usize,
-    /// Maximum 4K-aligned component stride across all experts (slab slot stride in RAM & VRAM).
+    /// Maximum 4K-aligned component stride across all live experts (slab slot stride in RAM & VRAM).
     pub max_strides: [usize; 3],
     pub file_bytes: u64,
     pub entries: Vec<ExpertEntry>,
+    pub pruned_provenance: Option<PrunedPackProvenance>,
 }
 
 impl PackCatalog {
     #[inline]
     pub fn total_experts(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Number of non-pruned (live) experts stored in this pack.
+    #[inline]
+    pub fn live_experts(&self) -> usize {
+        self.entries.iter().filter(|e| !e.is_pruned()).count()
+    }
+
+    /// True when at least one expert in this pack is structurally pruned.
+    #[inline]
+    pub fn has_pruned(&self) -> bool {
+        self.entries.iter().any(|e| e.is_pruned())
+    }
+
+    /// Number of live (non-pruned) experts in `layer`.
+    #[inline]
+    pub fn layer_live_count(&self, layer: usize) -> usize {
+        let base = layer.saturating_mul(self.experts_per_layer);
+        let end = base.saturating_add(self.experts_per_layer).min(self.entries.len());
+        self.entries[base..end].iter().filter(|e| !e.is_pruned()).count()
+    }
+
+    /// Flat `[layers * experts_per_layer]` byte mask (`1` = live, `0` = pruned).
+    pub fn live_mask_u8(&self) -> Vec<u8> {
+        self.entries
+            .iter()
+            .map(|e| u8::from(!e.is_pruned()))
+            .collect()
+    }
+
+    /// Deterministic 64-bit hash of the pruned-expert mask for prefix-cache isolation.
+    /// Returns `0` for unpruned packs so existing unpruned `M3TISPFX` v2 hashes are unchanged.
+    pub fn pruned_mask_hash(&self) -> u64 {
+        if !self.has_pruned() {
+            return 0;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, byte: u8| {
+            *h ^= byte as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for b in (self.layers as u32).to_le_bytes() {
+            mix(&mut h, b);
+        }
+        for b in (self.experts_per_layer as u32).to_le_bytes() {
+            mix(&mut h, b);
+        }
+        for e in &self.entries {
+            mix(&mut h, u8::from(!e.is_pruned()));
+        }
+        if h == 0 { 1 } else { h }
     }
 
     #[inline]
@@ -234,6 +312,7 @@ impl PackCatalog {
             max_strides: [s0, s1, s2],
             file_bytes,
             entries,
+            pruned_provenance: None,
         })
     }
 
@@ -256,6 +335,50 @@ impl PackCatalog {
             read_u64_le(hdr, 40) as usize,
             read_u64_le(hdr, 48) as usize,
         ];
+        let flags = read_u32_le(hdr, 56);
+        let allowed_flags = PACK_FLAG_HAS_PRUNED | PACK_FLAG_PRUNED_PROVENANCE;
+        if (flags & !allowed_flags) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported .m3tis header flags {flags:#x}"),
+            ));
+        }
+        let allow_pruned = (flags & PACK_FLAG_HAS_PRUNED) != 0;
+        let has_provenance = (flags & PACK_FLAG_PRUNED_PROVENANCE) != 0;
+        if has_provenance && !allow_pruned {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PACK_FLAG_PRUNED_PROVENANCE requires PACK_FLAG_HAS_PRUNED",
+            ));
+        }
+        let pruned_provenance = if has_provenance {
+            let src_file_bytes = read_u64_le(hdr, 64);
+            let sample_stride = read_u32_le(hdr, 72);
+            let sample_bytes = read_u32_le(hdr, 76);
+            if src_file_bytes == 0
+                || sample_stride == 0
+                || sample_bytes == 0
+                || sample_bytes > (1 << 20)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid pruned pack provenance header parameters",
+                ));
+            }
+            let mut src_sample_sha256 = [0u8; 32];
+            let mut live_sample_sha256 = [0u8; 32];
+            src_sample_sha256.copy_from_slice(&hdr[80..112]);
+            live_sample_sha256.copy_from_slice(&hdr[112..144]);
+            Some(PrunedPackProvenance {
+                src_file_bytes,
+                sample_stride,
+                sample_bytes,
+                src_sample_sha256,
+                live_sample_sha256,
+            })
+        } else {
+            None
+        };
         let total = layers
             .checked_mul(experts_per_layer)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expert count overflow"))?;
@@ -267,6 +390,7 @@ impl PackCatalog {
         if total == 0
             || total.checked_mul(REC_BYTES).map(|n| n as u64) != Some(toc_bytes)
             || toc_end > file_bytes
+            || max_strides.iter().any(|&s| s == 0 || !is_4k_aligned(s as u64))
             || (mxfp4 && (toc_offset < SECTOR_BYTES as u64 || !is_4k_aligned(toc_offset)))
         {
             return Err(invalid_toc());
@@ -274,9 +398,7 @@ impl PackCatalog {
         if mxfp4
             && (layers > u16::MAX as usize + 1
                 || experts_per_layer > u16::MAX as usize + 1
-                || max_strides
-                    .iter()
-                    .any(|&s| s > u32::MAX as usize || !is_4k_aligned(s as u64)))
+                || max_strides.iter().any(|&s| s > u32::MAX as usize))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -287,6 +409,7 @@ impl PackCatalog {
         let mut toc = vec![0u8; toc_bytes as usize];
         f.read_exact(&mut toc)?;
         let mut entries = Vec::with_capacity(total);
+        let mut layer_live = vec![0usize; layers];
         for key in 0..total {
             let rec = &toc[key * REC_BYTES..(key + 1) * REC_BYTES];
             let mut comps = [ComponentSpan {
@@ -295,18 +418,24 @@ impl PackCatalog {
                 aligned_len: 0,
                 k2: 0,
             }; 3];
+            let mut zero_comps = 0usize;
             for p in 0..3 {
                 let offset = read_u64_le(rec, p * 8);
                 let len = read_u32_le(rec, 24 + p * 4) as usize;
                 let aligned_len = read_u32_le(rec, 36 + p * 4) as usize;
                 let width = rec[52 + p];
+                if offset == 0 && len == 0 && aligned_len == 0 && width == 0 {
+                    zero_comps += 1;
+                    continue;
+                }
                 let k2 = if version == PackVersion::V2MixedZipf {
                     width.saturating_mul(2)
                 } else {
                     width
                 };
                 let end = offset.saturating_add(aligned_len as u64);
-                if !(2..=16).contains(&k2) || !is_4k_aligned(offset)
+                if !(2..=16).contains(&k2)
+                    || !is_4k_aligned(offset)
                     || !is_4k_aligned(aligned_len as u64)
                     || len == 0
                     || len > aligned_len
@@ -331,6 +460,21 @@ impl PackCatalog {
                     k2,
                 };
             }
+            if zero_comps == 3 {
+                if !allow_pruned {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("pruned tombstone for expert {key} without PACK_FLAG_HAS_PRUNED"),
+                    ));
+                }
+            } else if zero_comps != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("partially pruned component record for expert {key}"),
+                ));
+            } else {
+                layer_live[key / experts_per_layer] += 1;
+            }
             let zipf_rank = read_u32_le(rec, 48);
             entries.push(ExpertEntry {
                 key,
@@ -340,6 +484,12 @@ impl PackCatalog {
                 components: comps,
             });
         }
+        if let Some((l, _)) = layer_live.iter().enumerate().find(|&(_, &cnt)| cnt == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("pack layer {l} has zero live experts"),
+            ));
+        }
         Ok(Self {
             version,
             layers,
@@ -347,7 +497,232 @@ impl PackCatalog {
             max_strides,
             file_bytes,
             entries,
+            pruned_provenance,
         })
+    }
+
+    /// Stream only the experts marked `true` in `live_mask` from `src_path` into a compact,
+    /// 4K-aligned `.m3tis` pack at `dst_path`, encoding pruned experts as 0-byte tombstones
+    /// (`PACK_FLAG_HAS_PRUNED`).
+    ///
+    /// Preserves `M3TISPK2`, `M3TISPK3`, and `M3TISPK4` versions verbatim (upgrading `M3TISPK1`
+    /// uniform inputs to `M3TISPK2` while preserving exact component widths).
+    pub fn write_pruned_copy(
+        src_path: &Path,
+        dst_path: &Path,
+        live_mask: &[bool],
+        zipf_ranks: Option<&[u32]>,
+    ) -> io::Result<Self> {
+        // Create missing destination parents before alias checks so `new_dir/../src.m3tis`
+        // resolves to the same inode as `src_path` instead of failing metadata lookup with ENOENT.
+        if let Some(parent) = dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        if src_path == dst_path {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write_pruned_copy destination must not alias source path",
+            ));
+        }
+        #[cfg(unix)]
+        if let (Ok(sm), Ok(dm)) = (std::fs::metadata(src_path), std::fs::metadata(dst_path)) {
+            if sm.dev() == dm.dev() && sm.ino() == dm.ino() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "write_pruned_copy destination aliases source inode",
+                ));
+            }
+        }
+        let src_cat = Self::open(src_path)?;
+        let total = src_cat.total_experts();
+        if live_mask.len() != total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("live_mask length {} != pack total_experts {total}", live_mask.len()),
+            ));
+        }
+        if let Some(ranks) = zipf_ranks {
+            if ranks.len() != total {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("zipf_ranks length {} != pack total_experts {total}", ranks.len()),
+                ));
+            }
+        }
+        let mut effective_live = vec![false; total];
+        let mut layer_live = vec![0usize; src_cat.layers];
+        for (key, (&keep, entry)) in live_mask.iter().zip(&src_cat.entries).enumerate() {
+            if keep && !entry.is_pruned() {
+                effective_live[key] = true;
+                layer_live[key / src_cat.experts_per_layer] += 1;
+            }
+        }
+        if let Some((l, _)) = layer_live.iter().enumerate().find(|&(_, &cnt)| cnt == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot prune all live experts from layer {l}"),
+            ));
+        }
+        let has_pruned = effective_live.iter().any(|&v| !v);
+        let (out_magic, width_is_whole_bits) = match src_cat.version {
+            PackVersion::V1Uniform | PackVersion::V2MixedZipf => (MAGIC_V2, true),
+            PackVersion::V3HalfBit => (MAGIC_V3, false),
+            PackVersion::V4Mxfp4 => (MAGIC_V4, false),
+        };
+
+        const REC_BYTES: usize = 64;
+        let toc_offset = SECTOR_BYTES as u64;
+        let toc_bytes = (total * REC_BYTES) as u64;
+        let data_start = align_4k((toc_offset + toc_bytes) as usize) as u64;
+        let mut toc = vec![0u8; toc_bytes as usize];
+        let mut max_strides = [0usize; 3];
+        let mut cursor = data_start;
+
+        for (key, entry) in src_cat.entries.iter().enumerate() {
+            let rec = &mut toc[key * REC_BYTES..(key + 1) * REC_BYTES];
+            let rank = zipf_ranks.map_or(entry.zipf_rank, |r| r[key]);
+            rec[48..52].copy_from_slice(&rank.to_le_bytes());
+            if !effective_live[key] {
+                continue;
+            }
+            for p in 0..3 {
+                let c = entry.components[p];
+                if width_is_whole_bits && (c.k2 % 2 != 0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("cannot encode odd half-bit width k2={} in V2 pack", c.k2),
+                    ));
+                }
+                let width_byte = if width_is_whole_bits { c.k2 / 2 } else { c.k2 };
+                max_strides[p] = max_strides[p].max(c.aligned_len);
+                rec[p * 8..(p + 1) * 8].copy_from_slice(&cursor.to_le_bytes());
+                rec[24 + p * 4..28 + p * 4].copy_from_slice(&(c.len as u32).to_le_bytes());
+                rec[36 + p * 4..40 + p * 4].copy_from_slice(&(c.aligned_len as u32).to_le_bytes());
+                rec[52 + p] = width_byte;
+                cursor = cursor.checked_add(c.aligned_len as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "pruned pack offset overflow")
+                })?;
+            }
+        }
+
+        let mut hdr = [0u8; SECTOR_BYTES];
+        hdr[0..8].copy_from_slice(out_magic);
+        hdr[8..12].copy_from_slice(&(src_cat.layers as u32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&(src_cat.experts_per_layer as u32).to_le_bytes());
+        hdr[16..24].copy_from_slice(&toc_offset.to_le_bytes());
+        hdr[24..32].copy_from_slice(&toc_bytes.to_le_bytes());
+        for p in 0..3 {
+            hdr[32 + p * 8..40 + p * 8].copy_from_slice(&(max_strides[p] as u64).to_le_bytes());
+        }
+        let mut src_f = File::open(src_path)?;
+        let mut flags = if has_pruned { PACK_FLAG_HAS_PRUNED } else { 0 };
+        if has_pruned && !src_cat.has_pruned() {
+            let (sample_stride, sample_bytes) = detect_sibling_sample_params(src_path);
+            let mut h_src = crate::image::Sha256::new();
+            let mut h_live = crate::image::Sha256::new();
+            let mut sbuf = vec![0u8; sample_bytes];
+            let mut live_comp_idx = 0usize;
+            for (comp_idx, (key, c)) in src_cat
+                .entries
+                .iter()
+                .flat_map(|e| e.components.iter().map(move |c| (e.key, c)))
+                .enumerate()
+            {
+                let in_src_sample = comp_idx % sample_stride == 0;
+                let in_live_sample = if effective_live[key] {
+                    let take = live_comp_idx % sample_stride == 0;
+                    live_comp_idx += 1;
+                    take
+                } else {
+                    false
+                };
+                if !in_src_sample && !in_live_sample {
+                    continue;
+                }
+                let n = c.len.min(sample_bytes);
+                #[cfg(unix)]
+                src_f.read_exact_at(&mut sbuf[..n], c.offset)?;
+                #[cfg(not(unix))]
+                {
+                    src_f.seek(SeekFrom::Start(c.offset))?;
+                    src_f.read_exact(&mut sbuf[..n])?;
+                }
+                if in_src_sample {
+                    h_src.update(&sbuf[..n]);
+                }
+                if in_live_sample {
+                    h_live.update(&sbuf[..n]);
+                }
+            }
+            let src_sha = h_src.finalize();
+            let live_sha = h_live.finalize();
+            flags |= PACK_FLAG_PRUNED_PROVENANCE;
+            hdr[64..72].copy_from_slice(&src_cat.file_bytes.to_le_bytes());
+            hdr[72..76].copy_from_slice(&(sample_stride as u32).to_le_bytes());
+            hdr[76..80].copy_from_slice(&(sample_bytes as u32).to_le_bytes());
+            hdr[80..112].copy_from_slice(&src_sha);
+            hdr[112..144].copy_from_slice(&live_sha);
+        }
+        hdr[56..60].copy_from_slice(&flags.to_le_bytes());
+
+        let mut dst_f = io::BufWriter::with_capacity(64 * 1024 * 1024, File::create(dst_path)?);
+        dst_f.write_all(&hdr)?;
+        dst_f.write_all(&toc)?;
+        let pad_after_toc = (data_start - (toc_offset + toc_bytes)) as usize;
+        if pad_after_toc > 0 {
+            dst_f.write_all(&vec![0u8; pad_after_toc])?;
+        }
+        let mut copy_buf = vec![0u8; 16 * 1024 * 1024];
+        let mut key = 0usize;
+        while key < total {
+            if !effective_live[key] {
+                key += 1;
+                continue;
+            }
+            let entry = &src_cat.entries[key];
+            if entry.is_contiguous() {
+                // Coalesce adjacent live contiguous experts into one sequential read to avoid HDD seeks.
+                let start_off = entry.components[0].offset;
+                let mut run_bytes = entry.total_disk_bytes();
+                let mut next_k = key + 1;
+                while next_k < total && effective_live[next_k] {
+                    let ne = &src_cat.entries[next_k];
+                    if ne.is_contiguous()
+                        && ne.components[0].offset == start_off + run_bytes as u64
+                        && run_bytes + ne.total_disk_bytes() <= 64 * 1024 * 1024
+                    {
+                        run_bytes += ne.total_disk_bytes();
+                        next_k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                src_f.seek(SeekFrom::Start(start_off))?;
+                let mut left = run_bytes;
+                while left > 0 {
+                    let take = left.min(copy_buf.len());
+                    src_f.read_exact(&mut copy_buf[..take])?;
+                    dst_f.write_all(&copy_buf[..take])?;
+                    left -= take;
+                }
+                key = next_k;
+            } else {
+                for c in &entry.components {
+                    src_f.seek(SeekFrom::Start(c.offset))?;
+                    let mut left = c.aligned_len;
+                    while left > 0 {
+                        let take = left.min(copy_buf.len());
+                        src_f.read_exact(&mut copy_buf[..take])?;
+                        dst_f.write_all(&copy_buf[..take])?;
+                        left -= take;
+                    }
+                }
+                key += 1;
+            }
+        }
+        dst_f.flush()?;
+        drop(dst_f);
+        Self::open(dst_path)
     }
 
     /// Write a valid `.m3tis` v2 mixed-bitwidth container (used by tests & the future Zipf 3b/2b packer).
@@ -425,6 +800,37 @@ fn read_u32_le(buf: &[u8], off: usize) -> u32 {
 #[inline]
 fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+fn detect_sibling_sample_params(src_path: &Path) -> (usize, usize) {
+    const DEFAULT_STRIDE: usize = 256;
+    const DEFAULT_BYTES: usize = 4096;
+    let Some(dir) = src_path.parent() else {
+        return (DEFAULT_STRIDE, DEFAULT_BYTES);
+    };
+    let Ok(raw) = std::fs::read(dir.join("model.safetensors.index.json")) else {
+        return (DEFAULT_STRIDE, DEFAULT_BYTES);
+    };
+    let Ok(parsed) = crate::json::parse_json(&raw) else {
+        return (DEFAULT_STRIDE, DEFAULT_BYTES);
+    };
+    let Some(meta) = parsed.get("metadata") else {
+        return (DEFAULT_STRIDE, DEFAULT_BYTES);
+    };
+    let stride = meta
+        .get("m3tis_pack_sample_stride")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v >= 1.0 && v.fract() == 0.0)
+        .map(|v| v as usize);
+    let bytes = meta
+        .get("m3tis_pack_sample_bytes")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v >= 1.0 && v <= (1 << 20) as f64 && v.fract() == 0.0)
+        .map(|v| v as usize);
+    match (stride, bytes) {
+        (Some(s), Some(b)) => (s, b),
+        _ => (DEFAULT_STRIDE, DEFAULT_BYTES),
+    }
 }
 
 #[cfg(test)]
@@ -558,5 +964,117 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn pruned_v4_and_v2_roundtrip_and_rejects_malformed_tombstones() {
+        let pid = std::process::id();
+        let src_v4 = std::env::temp_dir().join(format!("m3tis_v4_src_{pid}.m3tis"));
+        let dst_v4 = std::env::temp_dir().join(format!("m3tis_v4_pruned_{pid}.m3tis"));
+        std::fs::write(&src_v4, v4_fixture()).unwrap();
+
+        // Keep expert 0 in layer 0 and expert 3 (local 1) in layer 1; prune keys 1 and 2.
+        let pruned = PackCatalog::write_pruned_copy(
+            &src_v4,
+            &dst_v4,
+            &[true, false, false, true],
+            Some(&[0, 3, 2, 1]),
+        )
+        .unwrap();
+        assert_eq!(pruned.version, PackVersion::V4Mxfp4);
+        assert!(pruned.has_pruned());
+        let prov = pruned.pruned_provenance.expect("pruned provenance recorded");
+        assert_eq!(prov.src_file_bytes, std::fs::metadata(&src_v4).unwrap().len());
+        assert_eq!(prov.sample_stride, 256);
+        assert_eq!(prov.sample_bytes, 4096);
+        assert_eq!(pruned.total_experts(), 4);
+        assert_eq!(pruned.live_experts(), 2);
+        assert_eq!(pruned.layer_live_count(0), 1);
+        assert_eq!(pruned.layer_live_count(1), 1);
+        assert_eq!(pruned.live_mask_u8(), vec![1, 0, 0, 1]);
+        assert_ne!(pruned.pruned_mask_hash(), 0);
+        assert!(pruned.file_bytes < std::fs::metadata(&src_v4).unwrap().len());
+        assert!(pruned.entries[1].is_pruned());
+        assert!(pruned.entries[2].is_pruned());
+        assert!(!pruned.entries[0].is_pruned());
+        assert!(!pruned.entries[3].is_pruned());
+
+        // Verify surviving expert bytes match original verbatim.
+        let mut f = File::open(&dst_v4).unwrap();
+        for key in [0usize, 3] {
+            for p in 0..3 {
+                let mut data = [0u8; 3];
+                f.seek(SeekFrom::Start(pruned.entries[key].components[p].offset))
+                    .unwrap();
+                f.read_exact(&mut data).unwrap();
+                assert_eq!(data, [key as u8, p as u8, 0x7f]);
+            }
+        }
+
+        // S7: aliasing source path or symlink must fail WITHOUT truncating source.
+        let src_len_before = std::fs::metadata(&src_v4).unwrap().len();
+        assert_eq!(
+            PackCatalog::write_pruned_copy(&src_v4, &src_v4, &[true, false, false, true], None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        #[cfg(unix)]
+        {
+            let link = std::env::temp_dir().join(format!("m3tis_v4_link_{pid}.m3tis"));
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&src_v4, &link).unwrap();
+            assert_eq!(
+                PackCatalog::write_pruned_copy(&src_v4, &link, &[true, false, false, true], None)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            let _ = std::fs::remove_file(&link);
+        }
+        // S7: parent-traversal through an initially absent directory (`new_dir/../src`) must also be rejected!
+        let new_sub = std::env::temp_dir().join(format!("m3tis_v4_newsub_{pid}"));
+        let _ = std::fs::remove_dir_all(&new_sub);
+        let traversal = new_sub.join("..").join(src_v4.file_name().unwrap());
+        assert_eq!(
+            PackCatalog::write_pruned_copy(&src_v4, &traversal, &[true, false, false, true], None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let _ = std::fs::remove_dir_all(&new_sub);
+        assert_eq!(std::fs::metadata(&src_v4).unwrap().len(), src_len_before);
+
+        // Pruning an entire layer must fail.
+        assert!(PackCatalog::write_pruned_copy(&src_v4, &dst_v4, &[false, false, true, true], None).is_err());
+
+        // Clearing PACK_FLAG_HAS_PRUNED while tombstones exist must fail.
+        let mut raw = std::fs::read(&dst_v4).unwrap();
+        raw[56..60].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&dst_v4, &raw).unwrap();
+        assert!(PackCatalog::open(&dst_v4).is_err());
+
+        // Provenance flag without HAS_PRUNED must fail.
+        raw[56..60].copy_from_slice(&PACK_FLAG_PRUNED_PROVENANCE.to_le_bytes());
+        std::fs::write(&dst_v4, &raw).unwrap();
+        assert!(PackCatalog::open(&dst_v4).is_err());
+
+        // Unknown header flag bit must fail.
+        raw[56..60].copy_from_slice(&(PACK_FLAG_HAS_PRUNED | (1 << 2)).to_le_bytes());
+        std::fs::write(&dst_v4, &raw).unwrap();
+        assert!(PackCatalog::open(&dst_v4).is_err());
+
+        // Partial tombstone (1 of 3 components zeroed) must fail.
+        raw[56..60].copy_from_slice(&PACK_FLAG_HAS_PRUNED.to_le_bytes());
+        let toc_off = read_u64_le(&raw, 16) as usize;
+        raw[toc_off..toc_off + 8].copy_from_slice(&0u64.to_le_bytes());
+        raw[toc_off + 24..toc_off + 28].copy_from_slice(&0u32.to_le_bytes());
+        raw[toc_off + 36..toc_off + 40].copy_from_slice(&0u32.to_le_bytes());
+        raw[toc_off + 52] = 0;
+        std::fs::write(&dst_v4, &raw).unwrap();
+        assert!(PackCatalog::open(&dst_v4).is_err());
+
+        let _ = std::fs::remove_file(&src_v4);
+        let _ = std::fs::remove_file(&dst_v4);
     }
 }

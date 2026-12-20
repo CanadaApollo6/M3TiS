@@ -261,6 +261,7 @@ mod tests {
                 max_strides: [4096; 3],
                 file_bytes: 8192,
                 entries,
+                pruned_provenance: None,
             }
         };
 

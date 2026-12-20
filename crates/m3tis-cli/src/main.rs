@@ -11,6 +11,7 @@
 
 mod exl3_pack;
 mod pack_v2;
+mod reap_cmd;
 mod launcher;
 mod live_stats;
 mod pi;
@@ -90,6 +91,7 @@ fn main() {
         "forward-check" => cmd_forward_check(&args[2..]),
         "pack" => cmd_pack(&args[2..]),
         "pack-v2" => cmd_pack_v2(&args[2..]),
+        "reap" => reap_cmd::run(&args[2..]),
         _ => {
             print_usage();
             std::process::exit(2);
@@ -143,6 +145,7 @@ fn print_usage() {
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-budget 0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--batch 1..=8] [--temp 0.0] [--suffixes \"a|b\"] [--warm-runs 1] [--save-zipf <path>]");
     eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30] [--dense-prefix 0] [--protect-address-layers | --no-protect-address-layers] [--force]");
+    eprintln!("  m3tis reap <calibrate|prune|info> ...  (Cerebras REAP calibration-based structural MoE expert pruning)");
 }
 
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
@@ -785,6 +788,19 @@ fn cmd_info(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         cat.max_strides,
         cat.file_bytes as f64 / (1u64 << 30) as f64
     );
+    if cat.has_pruned() {
+        let live = cat.live_experts();
+        let total = cat.total_experts();
+        let pruned = total - live;
+        println!(
+            "  REAP: {}/{} live ({} pruned, {:.2}%) | mask_hash={:016x}",
+            live,
+            total,
+            pruned,
+            100.0 * pruned as f64 / total.max(1) as f64,
+            cat.pruned_mask_hash()
+        );
+    }
     Ok(())
 }
 

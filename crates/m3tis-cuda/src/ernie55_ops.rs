@@ -349,6 +349,7 @@ kernels! {
     mxfp4_moe_down_reduce_batched => "mxfp4_moe_down_reduce_batched",
     mxfp4_moe_pf_gate_up_situ => "mxfp4_moe_pf_gate_up_situ",
     mxfp4_moe_pf_down => "mxfp4_moe_pf_down",
+    mxfp4_moe_pf_down_reap => "mxfp4_moe_pf_down_reap",
     dequant_fp8_block128_to_bf16 => "dequant_fp8_block128_to_bf16",
     linear_fp8_block128 => "linear_fp8_block128",
     linear_fp8_scalar => "linear_fp8_scalar",
@@ -599,6 +600,62 @@ impl Ernie55Ops {
             down.slots,
             Arg::Stride(down.stride as u64)
         )
+    }
+
+    /// REAP calibration sibling of [`Self::mxfp4_moe_pf_down`]: writes identical weighted `out`
+    /// while accumulating exact unweighted FP32 `||f_e(t)||_2^2` into `reap_sq` and order-preserving
+    /// IEEE-754 `max_d f_e(t)_d` into `reap_max_ord` BEFORE multiplying by `weights` or casting to BF16.
+    /// Callers must zero `reap_sq` and `reap_max_ord` before launching.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp4_moe_pf_down_reap(
+        &self,
+        s: &Stream,
+        mid: Bf16,
+        down: ExpertMatrix,
+        g: ExpertGroups,
+        weights: F32,
+        out: Bf16,
+        reap_sq: F32,
+        reap_max_ord: I32,
+    ) -> Result<()> {
+        ensure(g.groups <= 65535, "too many expert groups")?;
+        ensure(mid.ptr % 16 == 0, "MXFP4 inputs need 16-byte alignment")?;
+        call!(
+            self.mxfp4_moe_pf_down_reap,
+            s,
+            (down.rows / 16, g.groups, g.routes.div_ceil(16).min(32)),
+            32,
+            mid.read([g.routes, down.cols])?,
+            down.read()?,
+            g.slots.read([g.groups])?,
+            g.offsets.read([g.groups + 1])?,
+            g.active.read([1])?,
+            weights.read([g.routes])?,
+            out.write([g.routes, down.rows])?,
+            reap_sq.write([g.routes])?,
+            reap_max_ord.write([g.routes])?,
+            g.routes,
+            down.rows,
+            down.cols,
+            down.slots,
+            Arg::Stride(down.stride as u64)
+        )
+    }
+
+    /// Decode an order-preserving IEEE-754 `atomicMax` bit pattern produced by
+    /// [`Self::mxfp4_moe_pf_down_reap`] back into `f32`.
+    #[inline]
+    pub fn decode_ordered_f32(ord: u32) -> f32 {
+        if ord == 0 {
+            0.0
+        } else {
+            let bits = if (ord & 0x8000_0000) != 0 {
+                ord & 0x7FFF_FFFF
+            } else {
+                !ord
+            };
+            f32::from_bits(bits)
+        }
     }
 
     pub fn dequant_fp8_block128_to_bf16(
@@ -3279,5 +3336,142 @@ mod tests {
                 .is_err()
         );
         assert!(ExpertMatrix::new(g.v(), n as _, k as _, n * k / 2).is_err());
+    }
+
+    #[test]
+    fn ernie55_split_router_masks_pruned_bias_and_reap_route_stats_matches_cpu() {
+        let gpu = Gpu::new();
+        let (s, op) = (&gpu.s, &gpu.op);
+        let (t, e, topk) = (2usize, 16usize, 4usize);
+        let mut logits = vec![0.0f32; t * 2 * e];
+        for i in 0..logits.len() {
+            logits[i] = ((i * 19 + 5) % 31) as f32 * 0.2 - 3.0;
+        }
+        // Make pruned experts 0, 3, 7 have giant logits so an unmasked router would pick them!
+        for r in 0..t {
+            for &pe in &[0usize, 3, 7] {
+                logits[r * 2 * e + pe] = 50.0;
+                logits[r * 2 * e + e + pe] = 50.0;
+            }
+        }
+        let mut bias = vec![0.1f32; e];
+        for &pe in &[0usize, 3, 7] {
+            bias[pe] = f32::NEG_INFINITY;
+        }
+        let scale: Vec<f32> = (0..e).map(|i| 1.0 + (i as f32) * 0.05).collect();
+        let d_log = gpu.put(&logits);
+        let d_bias = gpu.put(&bias);
+        let d_scale = gpu.put(&scale);
+        let d_ids = gpu.put(&vec![0i32; t * topk]);
+        let d_wts = gpu.put(&vec![0.0f32; t * topk]);
+        op.split_router(s, d_log.v(), d_bias.v(), d_scale.v(), d_ids.v(), d_wts.v(), t as u32, e as u32, topk as u32)
+            .unwrap();
+        let got_ids = gpu.get(&d_ids);
+        let got_wts = gpu.get(&d_wts);
+        for &id in &got_ids {
+            assert!(!matches!(id, 0 | 3 | 7), "pruned expert {id} selected");
+        }
+        // Verify exact match against physically sliced live experts.
+        let live: Vec<usize> = (0..e).filter(|i| !matches!(i, 0 | 3 | 7)).collect();
+        let mut sl_log = Vec::new();
+        for r in 0..t {
+            for &i in &live { sl_log.push(logits[r * 2 * e + i]); }
+            for &i in &live { sl_log.push(logits[r * 2 * e + e + i]); }
+        }
+        let sl_bias: Vec<f32> = live.iter().map(|&i| bias[i]).collect();
+        let sl_scale: Vec<f32> = live.iter().map(|&i| scale[i]).collect();
+        let d_sl_log = gpu.put(&sl_log);
+        let d_sl_bias = gpu.put(&sl_bias);
+        let d_sl_scale = gpu.put(&sl_scale);
+        let d_sl_ids = gpu.put(&vec![0i32; t * topk]);
+        let d_sl_wts = gpu.put(&vec![0.0f32; t * topk]);
+        op.split_router(s, d_sl_log.v(), d_sl_bias.v(), d_sl_scale.v(), d_sl_ids.v(), d_sl_wts.v(), t as u32, live.len() as u32, topk as u32)
+            .unwrap();
+        let sl_ids = gpu.get(&d_sl_ids);
+        let sl_wts = gpu.get(&d_sl_wts);
+        for i in 0..t * topk {
+            assert_eq!(got_ids[i] as usize, live[sl_ids[i] as usize]);
+            assert_eq!(got_wts[i].to_bits(), sl_wts[i].to_bits());
+        }
+
+        // S1: mxfp4_moe_pf_down_reap collects exact FP32 unweighted L2 & max BEFORE weighting/BF16 cast.
+        // Identical expert input + weights under gates [1.0, 0.1, 0.3, 0.0] must yield BIT-IDENTICAL stats,
+        // and an all-negative expert output must preserve its negative maximum.
+        let (rows_n, cols_k) = (64usize, 64usize);
+        let packed_bytes = rows_n * cols_k / 2 + rows_n * (cols_k / 32);
+        let stride = packed_bytes.next_multiple_of(4096);
+        let mut slab = vec![0u8; 2 * stride];
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for b in &mut slab[..rows_n * cols_k / 2] {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (rng >> 32) as u8;
+        }
+        for s_b in &mut slab[rows_n * cols_k / 2..packed_bytes] {
+            *s_b = 127; // scale = 1.0
+        }
+        for b in &mut slab[stride..stride + rows_n * cols_k / 2] {
+            *b = 0x99; // two -0.5 nibbles
+        }
+        for s_b in &mut slab[stride + rows_n * cols_k / 2..stride + packed_bytes] {
+            *s_b = 127;
+        }
+        let d_slab = gpu.put(&slab);
+        let down_mat = ExpertMatrix::new(d_slab.v(), rows_n as u32, cols_k as u32, stride).unwrap();
+
+        let routes = 5usize;
+        let x_pos: Vec<f64> = (0..cols_k).map(|i| 0.25 + ((i % 7) as f64) * 0.1).collect();
+        let mut mid_vals = Vec::with_capacity(routes * cols_k);
+        for _ in 0..routes {
+            mid_vals.extend_from_slice(&x_pos);
+        }
+        let d_mid = gpu.bf(&mid_vals);
+        let gate_wts = [1.0f32, 0.1, 0.3, 0.0, 0.0];
+        let d_rw = gpu.put(&gate_wts);
+        let d_slots = gpu.put(&[0i32, 1i32]);
+        let d_offs = gpu.put(&[0i32, 4i32, 5i32]);
+        let d_act = gpu.put(&[2i32]);
+        let gr = ExpertGroups {
+            slots: d_slots.v(),
+            offsets: d_offs.v(),
+            active: d_act.v(),
+            groups: 2,
+            routes: routes as u32,
+        };
+        let d_out_plain = gpu.zeros::<u16>(routes * rows_n);
+        let d_out_reap = gpu.zeros::<u16>(routes * rows_n);
+        let d_sq = gpu.put(&vec![0.0f32; routes]);
+        let d_ord = gpu.put(&vec![0i32; routes]);
+        op.mxfp4_moe_pf_down(s, d_mid.v(), down_mat, gr, d_rw.v(), d_out_plain.v())
+            .unwrap();
+        op.mxfp4_moe_pf_down_reap(
+            s,
+            d_mid.v(),
+            down_mat,
+            gr,
+            d_rw.v(),
+            d_out_reap.v(),
+            d_sq.v(),
+            d_ord.v(),
+        )
+        .unwrap();
+        assert_eq!(
+            gpu.get(&d_out_plain),
+            gpu.get(&d_out_reap),
+            "REAP down epilogue must produce bit-identical BF16 outputs"
+        );
+        let sq = gpu.get(&d_sq);
+        let ord = gpu.get(&d_ord);
+        let l2: Vec<f32> = sq.iter().map(|&v| v.max(0.0).sqrt()).collect();
+        let mx: Vec<f32> = ord
+            .iter()
+            .map(|&v| Ernie55Ops::decode_ordered_f32(v as u32))
+            .collect();
+        assert!(l2[0] > 1.0, "expected non-trivial L2, got {}", l2[0]);
+        for r in 1..4 {
+            assert_eq!(l2[r].to_bits(), l2[0].to_bits(), "gate-dependent L2 drift at route {r}");
+            assert_eq!(mx[r].to_bits(), mx[0].to_bits(), "gate-dependent max drift at route {r}");
+        }
+        assert!(l2[4] > 1.0, "zero-gate route must keep unweighted L2, got {}", l2[4]);
+        assert!(mx[4] < -1.0, "all-negative route must preserve negative max, got {}", mx[4]);
     }
 }

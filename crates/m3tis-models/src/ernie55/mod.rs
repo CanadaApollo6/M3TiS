@@ -28,6 +28,7 @@ use m3tis_cuda::glm_ops::GlmOpsKernels;
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::nvfp4_moe::Nvfp4MoeKernels;
 use m3tis_cuda::{CudaContext, DeviceBuf, Stream};
+use m3tis_format::reap::ReapProfile;
 use m3tis_format::{PackCatalog, PackVersion};
 use std::error::Error;
 use std::path::Path;
@@ -72,6 +73,8 @@ pub struct Ernie55Engine {
     chunk_rows: usize,
     prefix_cache: PrefixCache,
     summary: LoadSummary,
+    reap_profile: Option<ReapProfile>,
+    reap_bufs: Option<(DeviceBuf, DeviceBuf)>,
 }
 
 impl Ernie55Engine {
@@ -86,10 +89,12 @@ impl Ernie55Engine {
             || catalog
                 .entries
                 .iter()
+                .filter(|entry| !entry.is_pruned())
                 .flat_map(|entry| entry.components)
                 .any(|part| part.len != EXPERT_COMPONENT_BYTES)
+            || (0..catalog.layers).any(|l| catalog.layer_live_count(l) < TOP_K)
         {
-            return Err("ERNIE-5.5 requires a native MXFP4 pack with at least 42 layers of 512 2048×2048 experts".into());
+            return Err("ERNIE-5.5 requires a native MXFP4 pack with at least 42 layers of 512 2048×2048 experts (at least top_k live per layer)".into());
         }
         Ok(())
     }
@@ -114,10 +119,12 @@ impl Ernie55Engine {
             || catalog
                 .entries
                 .iter()
+                .filter(|entry| !entry.is_pruned())
                 .flat_map(|entry| entry.components)
                 .any(|part| part.len != EXPERT_COMPONENT_BYTES)
+            || (0..catalog.layers).any(|l| catalog.layer_live_count(l) < TOP_K)
         {
-            return Err("ERNIE-5.5 requires a native MXFP4 pack with at least 42 layers of 512 2048×2048 experts".into());
+            return Err("ERNIE-5.5 requires a native MXFP4 pack with at least 42 layers of 512 2048×2048 experts (at least top_k live per layer)".into());
         }
         let chunk_rows = opts.max_chunk_rows.clamp(1, PREFILL_ROWS).min(opts.max_ctx);
         let stream = ctx.stream()?;
@@ -140,6 +147,35 @@ impl Ernie55Engine {
             opts,
             catalog.layers >= FIRST_DRAFT_PACK_LAYER + DRAFT_LAYERS,
         )?;
+        // Mask pruned experts in router bias AFTER WeightLoader::load so M3TISWGT caches stay unmutated.
+        if catalog.has_pruned() {
+            let mask_bias = |bias_buf: &DeviceBuf, pack_layer: usize| -> Result<()> {
+                let mut host = download::<f32>(&stream, bias_buf, EXPERTS)?;
+                let base = pack_layer * EXPERTS;
+                let mut changed = false;
+                for e in 0..EXPERTS {
+                    if catalog.entries[base + e].is_pruned() {
+                        host[e] = f32::NEG_INFINITY;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    upload(&stream, bias_buf, &host)?;
+                    stream.synchronize()?;
+                }
+                Ok(())
+            };
+            for (l, layer) in weights.dense.layers.iter().enumerate() {
+                if let self::weights::FeedForward::Moe(ref moe) = layer.ffn {
+                    mask_bias(&moe.bias, l - 1)?;
+                }
+            }
+            if let Some(ref dspark_w) = weights.dspark {
+                for (dl, layer) in dspark_w.layers.iter().enumerate() {
+                    mask_bias(&layer.moe.bias, FIRST_DRAFT_PACK_LAYER + dl)?;
+                }
+            }
+        }
         let (before_state, _) = ctx.mem_info()?;
         let state = Ernie55State::new(ctx, &stream, &cfg, opts.max_ctx)?;
         let dspark = weights
@@ -242,6 +278,8 @@ impl Ernie55Engine {
             chunk_rows,
             prefix_cache,
             summary,
+            reap_profile: None,
+            reap_bufs: None,
         })
     }
 
@@ -307,6 +345,25 @@ impl InferenceEngine for Ernie55Engine {
     fn expert_hits(&self) -> &[u64] {
         &self.pool.expert_hits
     }
+    fn set_reap_calibration(&mut self, enable: bool) -> Result<()> {
+        if enable {
+            self.reap_profile = Some(
+                ReapProfile::new(
+                    self.pool.catalog.layers,
+                    self.pool.catalog.experts_per_layer,
+                )
+                .with_top_k(TOP_K),
+            );
+        } else {
+            self.reap_profile = None;
+            self.reap_bufs = None;
+        }
+        Ok(())
+    }
+    fn take_reap_profile(&mut self) -> Option<ReapProfile> {
+        self.reap_bufs = None;
+        self.reap_profile.take()
+    }
     fn health(&self) -> EngineHealth {
         EngineHealth {
             arch: self.arch().as_str(),
@@ -357,14 +414,39 @@ impl InferenceEngine for Ernie55Engine {
             ..Default::default()
         };
         let limit = req.max_tokens.min(self.max_ctx() - prompt.len());
-        if limit == 0 {
+        let reap_active = self.reap_profile.is_some();
+        if limit == 0 && !reap_active {
             return Ok(result);
         }
         self.apply_forward_options(req.fwd_opts);
         let start = Instant::now();
-        let generation = self.prepare_prefix(prompt).and_then(|hit| {
-            self.generate_from_prefix(prompt, hit, req, limit, start, on_token, &mut result)
-        });
+        let generation = if reap_active {
+            self.state.reset();
+            if let Some(draft) = &mut self.dspark {
+                draft.reset();
+            }
+            if limit == 0 {
+                self.forward_prefill(prompt).and_then(|()| {
+                    self.stream.synchronize()?;
+                    result.prefill_secs = start.elapsed().as_secs_f64();
+                    Ok(())
+                })
+            } else {
+                self.generate_from_prefix(
+                    prompt,
+                    PrefixHit::default(),
+                    req,
+                    limit,
+                    start,
+                    on_token,
+                    &mut result,
+                )
+            }
+        } else {
+            self.prepare_prefix(prompt).and_then(|hit| {
+                self.generate_from_prefix(prompt, hit, req, limit, start, on_token, &mut result)
+            })
+        };
         if generation.is_err() {
             let _ = self.stream.synchronize();
             self.state.reset();
@@ -393,7 +475,9 @@ impl Ernie55Engine {
         result.prefix_cached_tokens = hit.tokens;
         result.prefix_from_disk = hit.disk;
         result.prefill_secs = start.elapsed().as_secs_f64();
-        self.save_prefix(hit)?;
+        if self.reap_profile.is_none() {
+            self.save_prefix(hit)?;
+        }
         if std::env::var_os("M3TIS_ERNIE55_TRACE_LOGITS").is_some() {
             let scores = download::<f32>(&self.stream, &self.state.last_logits, VOCAB)?;
             let mut top: Vec<_> = scores.into_iter().enumerate().collect();

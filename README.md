@@ -2,7 +2,7 @@
 
 **M3TiS** is a zero-dependency Rust, C++, and CUDA inference engine for large sparse Mixture-of-Experts and dense hybrid language models on single-GPU consumer workstations. It treats GPU VRAM, pinned host RAM, and NVMe storage (`O_DIRECT` via dual Linux `io_uring` rings) as one exclusive 3-tier memory hierarchy — running **27B to 594B** models on a single **NVIDIA RTX 3090 (24 GiB)** with 64 GiB DDR5 and one NVMe SSD.
 
-- **Zero third-party Rust crates** · 7 workspace crates · 27 CUDA/C++ files (`sm_86` + AVX2/F16C) · 6 ZeroLang-verified x86-64 leaves (`1,791` B in read-only `.text`) · 523 default tests (`compute-sanitizer` memcheck & racecheck clean)
+- **Zero third-party Rust crates** · 7 workspace crates · 27 CUDA/C++ files (`sm_86` + AVX2/F16C) · 6 ZeroLang-verified x86-64 leaves (`1,791` B in read-only `.text`) · 537 default tests (`compute-sanitizer` memcheck & racecheck clean)
 - **Full local stack** · OpenAI-compatible HTTP/SSE server (`m3tis serve`), interactive TUI + [Pi](https://pi.dev) launcher (`metis`), and an ACP v1 local coding agent (`m3tis acp` + `m3tis tool`)
 - **Long-context & multimodal** · On-demand `0 MiB`-idle vision (`Qwen3-VL`, `Inkling-2`, `Pixtral`, `Muse-Glimmer ViT-G/14`) with bounded host-RAM LRU vision caching, `B=2..8` shared-prefix batching, Split GPU+CPU DDR5 Cold-KV (`--kv-tier ddr5`, `0 MiB` cold VRAM), Block-Exit [Ark-GDN](https://github.com/CanadaApollo6/ark-gdn) V3/V4 + Selective Readers up to 256K (`M3TISPFX` v2 reload + TC prefill), StrataFlux-KV (`kvarn2`), MFlashKV NVMe offload, AKV cache engineering, SoloSpec self-speculation, DICE `temp>0` speculation, and HybridSpec dynamic verification
 
@@ -127,6 +127,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 - **Exclusive VRAM ↔ Pinned RAM ↔ NVMe pool (`m3tis-cache`, `m3tis-io`).** Routed experts never duplicate across tiers. Split 3-bit hot / 2-bit cold slabs (`M3TISPK1`–`M3TISPK4`), sampled-LFU eviction, zero-NVMe PCIe RAM swap, layer-ahead NVMe prefetch, and `O_DIRECT` + `FS_NOCOW_FL` `io_uring` rings keep cold storage off the critical path.
 - **Direct `cp.async` EXL3, QAD `fractional_q4` (W4A8), NVFP4/MXFP8, MXFP4 & native FP8 TC (`kernels/`).** Unmodified EXL3 trellis projections (`1b..8b`, MCG and `mul1` — [QTIP](https://arxiv.org/abs/2406.11235), [QuIP#](https://arxiv.org/abs/2402.04396), [ExLlamaV3](https://github.com/turboderp-org/exllamav3)) run directly on `sm_86` with fused `FWHT128 + svh` (`0 ULP` `m=1` vs `m=2..8`). Native `fractional_q4` (`gs=256`) loads directly from safetensors with zero repacking for QAD W4A8 (`__dp4a` GEMV + `mma.m16n8k32.s8` Tensor Cores). Non-EXL3 weights fuse PEFT [LoRA](https://arxiv.org/abs/2106.09685) deltas on GPU and persist in `~/.cache/m3tis/packed-weights` (`M3TISWGT` v1) over double-buffered `O_DIRECT` DMA.
 - **Mistral 5 per-expert MXFP4 and dense/shared dead-neuron pruning (`m3tis pack --prune-dead`).** In Clamped-ReLU² models, `m3tis pack --prune-dead [--prune-dead-exp <1..=254>]` (default `112`, UE8M0 block scale `< 2^-15`) compacts each routed expert independently to a multiple of `32` without changing the `M3TISPK4` file format (`-31.39 GiB` / `-15.2%` on `Mistral 5 Flash`, `-0.80 GB` on `Mistral 5 Nano`). Rows of `w1` gather without re-quantization, and `w2` uses densest-block hole-filling so intact 32-column blocks copy verbatim. CUDA decode and WMMA prefill kernels execute per-expert widths over proportional split hot/cold `V4Mxfp4` slabs in `m3tis-cache`. BF16 dense and shared-expert FFNs prune dead rows at load (`Q4` `gs=64` aligned, disabled via `M3TIS_MISTRAL5_PRUNE_DENSE_EXP=0`), cached in `M3TISWGT` and fingerprinted in `M3TISPFX`.
+- **Calibration-based REAP structural MoE expert pruning (`m3tis reap <calibrate|prune|info>`).** Implements Router-weighted Expert Activation Pruning ([Lasby et al., 2025](https://arxiv.org/abs/2510.13999); [CerebrasResearch/reap](https://github.com/CerebrasResearch/reap)) across Qwen3.5 MoE, Inkling-2 EXL3, ERNIE-5.5 MXFP4, and GLM-5.3 without duplicating dense safetensors. Zero-VRAM-overhead sibling CUDA epilogues record exact unweighted FP32 `||f_e(t)||_2` and `max_d f_e(t)_d` (`M3TISRP1` profiles with calibrated `top_k` floor), `write_pruned_copy` emits compact 4K-aligned `.m3tis` packs with 0-byte tombstones (`PACK_FLAG_HAS_PRUNED`) and cryptographic source/live provenance (`PACK_FLAG_PRUNED_PROVENANCE`), and routers mask pruned slots to `-INFINITY` strictly after `M3TISWGT` load/save while sizing VRAM/RAM pools strictly to live experts. On RTX 3090: `Ornith-1.5-35B-A3B` matches unpruned 10-task quality (`6/10`) at 25% (`-2.88 GiB` VRAM) and 35% (`-4.05 GiB` VRAM) REAP while frequency pruning drops to `3/10`; `Ornith-1.5-122B` shrinks `40.50 -> 30.38 GiB` (`-25%`), eliminating all spinning-HDD misses at 20 GiB RAM (`12.4–19.3 GB -> 0.00 GB/req`) for **`57.2–73.9 tok/s`** decode vs `5.1–9.0 tok/s` unpruned (**8.2–13.9×**, `3/3` math parity, no drafter).
 - **MoE Address-Block precision guardrail & test-time top-k calibration.** `pack-v2 --protect-address-layers` (enabled by default, surfaced on `/health`) keeps Encode (`L0`) and mid-late Address MoE layers at full precision to prevent hybrid retrieval collapse ([Zeng et al., 2026a](https://arxiv.org/abs/2611.01909)). Runtime `--moe-top-k` and `--moe-topk-norm-calibration token_alpha` implement unbiased per-token probability-mass rescaling ([Ebing et al., 2026](https://arxiv.org/abs/2612.13386)).
 - **Multi-lane `io_uring` PLE n-gram table.** Inspired by [`seppia/ple-aio`](https://github.com/zengjiajun0623/seppia/tree/ple-aio), Qwen4's 20–48 GiB n-gram embedding tables use a 4-way set-associative `RowCache`, 256-SQE registered-buffer `io_uring` lanes, and demand-preemptible cross-chunk prefetch (**11.8×** faster cold 16K gathers on `Flash-Next`).
 
@@ -159,7 +160,7 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 ### Build & Test
 ```bash
 cargo build --release
-cargo test --workspace -- --test-threads=1   # 523 default tests (0 memcheck/racecheck hazards)
+cargo test --workspace -- --test-threads=1   # 537 default tests (0 memcheck/racecheck hazards)
 ```
 
 ### Pick, Pull & Serve
@@ -199,6 +200,12 @@ Endpoints on `m3tis serve`: `GET /health`, `GET /stats`, `GET /v1/models`, `POST
 ./target/release/m3tis pack-v2 hot_3b.m3tis mixed_3b2b.m3tis \
 	--requant-cold-2b --dense-prefix 3 --zipf zipf_hits.bin --hot-frac 0.30
 
+# REAP calibration-based structural expert pruning (no dense safetensors duplication)
+./target/release/m3tis reap calibrate /path/to/Ornith-1.5-122B-M3TiS-v2 \
+	--corpus cal.txt --out ornith122b.reap --max-tokens 4096 --chunk 2048
+./target/release/m3tis reap prune /path/to/experts.m3tis ornith122b.reap \
+	experts_reap25.m3tis --ratio 0.25 --metric reap --preserve-outliers
+
 # Sync all catalog models into ~/.pi/agent/models.json for Pi (https://pi.dev)
 ./target/release/m3tis pi setup && ./target/release/m3tis pi launch --model qwen4-35b-a3b
 ```
@@ -229,6 +236,10 @@ m3tis pi [setup|launch|status] [--model <id>] [-- <pi args...>]
 m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force] [--prune-dead] [--prune-dead-exp <1..=254>]
 m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b)
       [--zipf <hits.bin>] [--hot-frac 0.30] [--dense-prefix 0] [--protect-address-layers | --no-protect-address-layers]
+m3tis reap calibrate <model|dir> [pack.m3tis] --corpus <file> --out <reap.bin> [--max-tokens 32768] [--chunk 2048]
+m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.0..1.0> [--metric reap|weighted_ean|ean_mean|frequency]
+      [--min-live <N>] [--preserve-outliers | --no-preserve-super] [--protect-address-layers] [--skip-layers <a,b..c>] [--global]
+m3tis reap info <reap.bin> [--ratio <0.0..1.0> ...]
 m3tis forward-check | bench-io | bench-pool | bench-moe | info ...
 ```
 
@@ -248,7 +259,7 @@ Presets: `exact` (bit-exact routing, no bias/pruning), `balanced` (`strict_k=3`,
 | `crates/m3tis-cache` | Exclusive 3-tier `VRAM ← RAM ← NVMe` expert pool, split slabs, sampled-LFU swap, AVX2 EXL3 fallback, `GlobalSparseKvPool` (MFlashKV), and `Ddr5KvPool` (Split GPU+CPU DDR5 Cold-KV). |
 | `crates/m3tis-models` | Eight engine modules (`glm53`, `qwen35_moe`, `dense_rope`, `qwen4_exp`, `inkling2`, `ernie55`, `mistral5`, `muse_glimmer`), DFlash/DSpark/SoloSpec/DICE/HybridSpec, on-demand vision, `M3TISPFX` v2, and `M3TISWGT` v1. |
 | `crates/m3tis-acp` | Local ACP v1 stdio coding-agent harness, pinned file tools, bash/Python REPL, code-mode MCP bridge, rolling AKV cache drops, and `pidfd` daemon manager. |
-| `crates/m3tis-cli` | `m3tis`/`metis` binary, 12-worker OpenAI HTTP/SSE server with `B=2..8` coalescing and LRU vision cache, catalog downloader/verifier, Pi integration, `pack`/`pack-v2`, and benchmarks. |
+| `crates/m3tis-cli` | `m3tis`/`metis` binary, 12-worker OpenAI HTTP/SSE server with `B=2..8` coalescing and LRU vision cache, catalog downloader/verifier, Pi integration, `pack`/`pack-v2`/`reap`, and benchmarks. |
 | `kernels/` | 21 CUDA `.cu` files (including pure-register `PRMT + LOP3.LUT` FP4 E2M1 dequant), 4 `.cuh` headers (`sm_86`), 2 AVX2 C++20 files (`exl3_cpu.cpp`, `ddr5_kv_cpu.cpp`), and 6 ZeroLang 0.13.0 verified x86-64 leaf bundles (`kernels/zero/`). |
 | `tools/` | `m3tis_pack.py`, `m3tis_bundle.py`, `m3tis_verify_hub.py`, `build_zero_bundles.py`, `qwen4_exp_bench.py`, and `render_readme_charts.py`. |
 
@@ -275,6 +286,7 @@ Presets: `exact` (bit-exact routing, no bias/pruning), `balanced` (`strict_k=3`,
   - Zeng, W. et al. (2026). *Who Asks, Who Answers: Linear Attention Builds the Query in Hybrid Language Models*. [arXiv:2611.01909](https://arxiv.org/abs/2611.01909) · [yuang-chen/LinearQuery](https://github.com/yuang-chen/LinearQuery)
   - Oh, J. et al. (2026). *Integral DeltaNet: Improved Linear Attention with Adaptive Memory Integration*. [arXiv:2611.32063](https://arxiv.org/abs/2611.32063)
   - Ebing, B. et al. (2026). *Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs*. [arXiv:2612.13386](https://arxiv.org/abs/2612.13386)
+  - Lasby, M. et al. (2025). *REAP the Experts: Why Pruning Prevails for One-Shot MoE Compression*. [arXiv:2510.13999](https://arxiv.org/abs/2510.13999) · [CerebrasResearch/reap](https://github.com/CerebrasResearch/reap)
 - **Quantization, Adapters & Async PLE I/O:**
   - Hu, E. J. et al. (2021). *LoRA: Low-Rank Adaptation of Large Language Models*. [arXiv:2106.09685](https://arxiv.org/abs/2106.09685)
   - Tseng, A. et al. (2024). *QuIP#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks* ([arXiv:2402.04396](https://arxiv.org/abs/2402.04396)) & *QTIP: Quantization with Trellises and Incoherence Processing* ([arXiv:2406.11235](https://arxiv.org/abs/2406.11235))

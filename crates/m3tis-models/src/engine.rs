@@ -514,6 +514,18 @@ pub trait InferenceEngine {
     fn apply_forward_options(&mut self, _opts: ForwardOpts) {}
     fn expert_hits(&self) -> &[u64];
     fn health(&self) -> EngineHealth;
+    /// Enable or disable calibration-based REAP saliency collection during prefill.
+    fn set_reap_calibration(&mut self, _enable: bool) -> Result<(), Box<dyn Error>> {
+        Err(format!(
+            "REAP calibration is not supported on '{}'",
+            self.arch().as_str()
+        )
+        .into())
+    }
+    /// Take the accumulated REAP calibration profile if calibration was enabled.
+    fn take_reap_profile(&mut self) -> Option<m3tis_format::reap::ReapProfile> {
+        None
+    }
     /// Optional `(open_think_id, close_think_id)` special token IDs if `<think>`/`</think>` are single tokens.
     fn think_token_ids(&self) -> Option<(i32, i32)>;
     fn generate_stream(
@@ -740,6 +752,28 @@ impl InferenceEngine for Glm53Engine {
 
     fn expert_hits(&self) -> &[u64] {
         &self.model.pool.expert_hits
+    }
+
+    fn set_reap_calibration(&mut self, enable: bool) -> Result<(), Box<dyn Error>> {
+        if enable {
+            if !self.state.has_prefill_state() {
+                return Err("REAP calibration on GLM-5.3 requires streaming prefill (--prefill-batch > 0)".into());
+            }
+            self.model.reap_profile = Some(
+                m3tis_format::reap::ReapProfile::new(
+                    self.model.pool.catalog.layers,
+                    self.model.pool.catalog.experts_per_layer,
+                )
+                .with_top_k(self.model.cfg.top_k),
+            );
+        } else {
+            self.model.reap_profile = None;
+        }
+        Ok(())
+    }
+
+    fn take_reap_profile(&mut self) -> Option<m3tis_format::reap::ReapProfile> {
+        self.model.reap_profile.take()
     }
 
     fn health(&self) -> EngineHealth {
@@ -977,6 +1011,24 @@ pub(crate) fn resolve_moe_routing(
 
 /// CPU-only prerequisite check mirroring [`open_engine`]'s architecture dispatch, config parsing,
 /// pack validation, and Ark-GDN adapter compatibility rules without touching CUDA.
+/// Validate that every MoE layer in `catalog` retains at least `top_k` live experts.
+pub(crate) fn validate_pack_live_experts(
+    catalog: &m3tis_format::PackCatalog,
+    top_k: usize,
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
+    for l in 0..catalog.layers {
+        let live_l = catalog.layer_live_count(l);
+        if live_l < top_k {
+            return Err(format!(
+                "{label} pruned pack layer {l} has {live_l} live experts, fewer than top_k={top_k}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub fn preflight_engine_cpu(
     ckpt_dir: &Path,
     pack_path: &Path,
@@ -1057,6 +1109,7 @@ pub fn preflight_engine_cpu(
                 )
                 .into());
             }
+            validate_pack_live_experts(&catalog, cfg.top_k, "GLM-5.3")?;
         }
         ModelArch::Qwen3 => {
             let cfg = crate::dense_rope::DenseRopeConfig::from_ckpt_dir(ckpt_dir, &st)?;
@@ -1091,7 +1144,7 @@ pub fn preflight_engine_cpu(
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             let cfg = crate::qwen35_moe::Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
             if !cfg.is_dense {
-                resolve_moe_routing(cfg.num_experts_per_tok, cfg.num_experts, opts)?;
+                let (eff_top_k, _) = resolve_moe_routing(cfg.num_experts_per_tok, cfg.num_experts, opts)?;
                 let catalog = m3tis_format::PackCatalog::open_exl3(pack_path)?;
                 if catalog.layers != cfg.num_hidden_layers
                     || catalog.experts_per_layer != cfg.num_experts
@@ -1105,6 +1158,7 @@ pub fn preflight_engine_cpu(
                     )
                     .into());
                 }
+                validate_pack_live_experts(&catalog, eff_top_k, "Qwen3.5")?;
             }
             if let Some(ark_dir) = opts.ark_gdn_dir.as_deref() {
                 let ad = m3tis_format::ark_gdn::ArkGdnAdapter::open(ark_dir)?;
@@ -1977,6 +2031,74 @@ mod tests {
         opts.disable_drafter = true;
         let err = preflight_engine_cpu(&q35_dir, Path::new(""), &opts).unwrap_err();
         assert!(err.to_string().contains("--no-drafter"), "{err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preflight_rejects_pruned_packs_below_active_top_k_s5() {
+        let base = std::env::temp_dir().join(format!(
+            "m3tis_preflight_reap_s5_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let qdir = base.join("qwen");
+        let gdir = base.join("glm");
+        fs::create_dir_all(&qdir).unwrap();
+        fs::create_dir_all(&gdir).unwrap();
+
+        // Empty minimal safetensors file so SafetensorsIndex::open_dir succeeds.
+        let empty_st = b"\x02\x00\x00\x00\x00\x00\x00\x00{}";
+        fs::write(qdir.join("model.safetensors"), empty_st).unwrap();
+        fs::write(gdir.join("model.safetensors"), empty_st).unwrap();
+
+        // Qwen3.5 MoE 1L x 16E, default top_k=8 (valid Qwen3.5 head_dim=256).
+        fs::write(
+            qdir.join("config.json"),
+            r#"{"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text","num_hidden_layers":1,"hidden_size":256,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":256,"vocab_size":128,"num_experts":16,"num_experts_per_tok":8,"moe_intermediate_size":128,"shared_expert_intermediate_size":128}}"#,
+        )
+        .unwrap();
+        // GLM-5.3 45L (3 dense + 42 MoE) x 288E, top_k=8.
+        fs::write(gdir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+
+        let payload = vec![0u8; 4096];
+        let q_full = base.join("q_full.m3tis");
+        let q_pruned = base.join("q_pruned.m3tis");
+        let q_entries: Vec<_> = (0..16u32)
+            .map(|k| (k, [(&payload[..], 3u8), (&payload[..], 3u8), (&payload[..], 3u8)]))
+            .collect();
+        m3tis_format::PackCatalog::write_v2(&q_full, 1, 16, &q_entries).unwrap();
+        // Keep only 4 live experts (< default top_k=8).
+        let q_mask: Vec<bool> = (0..16).map(|i| i < 4).collect();
+        m3tis_format::PackCatalog::write_pruned_copy(&q_full, &q_pruned, &q_mask, None).unwrap();
+
+        let mut opts = LoadOptions::default();
+        let err = preflight_engine_cpu(&qdir, &q_pruned, &opts).unwrap_err().to_string();
+        assert!(err.contains("4 live experts") && err.contains("top_k=8"), "{err}");
+
+        // With --moe-top-k 4, 4 live experts is valid; with --moe-top-k 5, rejected.
+        opts.moe_top_k = Some(4);
+        preflight_engine_cpu(&qdir, &q_pruned, &opts).unwrap();
+        opts.moe_top_k = Some(5);
+        let err5 = preflight_engine_cpu(&qdir, &q_pruned, &opts).unwrap_err().to_string();
+        assert!(err5.contains("4 live experts") && err5.contains("top_k=5"), "{err5}");
+
+        // GLM-5.3 pack with 42 x 288 experts where layer 0 has only 4 live experts (< top_k=8).
+        let g_full = base.join("g_full.m3tis");
+        let g_pruned = base.join("g_pruned.m3tis");
+        let g_entries: Vec<_> = (0..(42 * 288) as u32)
+            .map(|k| (k, [(&payload[..], 3u8), (&payload[..], 3u8), (&payload[..], 3u8)]))
+            .collect();
+        m3tis_format::PackCatalog::write_v2(&g_full, 42, 288, &g_entries).unwrap();
+        let mut g_mask = vec![true; 42 * 288];
+        for e in 4..288 {
+            g_mask[e] = false;
+        }
+        m3tis_format::PackCatalog::write_pruned_copy(&g_full, &g_pruned, &g_mask, None).unwrap();
+        let g_err = preflight_engine_cpu(&gdir, &g_pruned, &LoadOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(g_err.contains("4 live experts") && g_err.contains("top_k=8"), "{g_err}");
 
         let _ = fs::remove_dir_all(&base);
     }

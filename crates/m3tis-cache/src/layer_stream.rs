@@ -388,6 +388,7 @@ mod tests {
             max_strides: [comp_len; 3],
             file_bytes: off,
             entries,
+            pruned_provenance: None,
         };
         let mut streamer = LayerAheadStreamer::open(&ctx, &tmp, [comp_len; 3], 32).unwrap();
         let plan: Vec<usize> = (0..n_exp).collect();

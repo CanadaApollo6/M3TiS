@@ -132,7 +132,7 @@ __global__ void __launch_bounds__(128) m3tis_sigmoid_topk_dyntopk_f32(
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
         const int e = (c << 7) + tid;
-        if (e < E) {
+        if (e < E && (!bias || isfinite(bias[e]))) {
             float p = 1.0f / (1.0f + expf(-row_logits[e]));
             p_reg[c] = p;
             s_base[c] = bias ? (p + bias[e]) : p;

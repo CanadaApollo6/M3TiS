@@ -303,11 +303,12 @@ KERNEL m3tis_ernie55_map_expert_slots(const int *ids, const int *map, int *slots
 
 // Warp-level BF16 tensor core GEMM. Weights are [N,K], i.e. column-major for B.
 // Route weights multiply the down projection before the engine's sorted-slot reduction.
-template <bool Gate>
+template <bool Gate, bool Reap = false>
 static __device__ void grouped(const bf *x, const byte *w, const byte *up, const int *slots,
                                const int *offsets, const int *active, const int *tokens,
                                const float *weights, bf *out, int t, int routes, int n, int k,
-                               int capacity, size_t stride) {
+                               int capacity, size_t stride, float *reap_sq = nullptr,
+                               uint32_t *reap_max_ord = nullptr) {
     int group = blockIdx.y;
     if (group >= *active)
         return;
@@ -374,6 +375,24 @@ static __device__ void grouped(const bf *x, const byte *w, const byte *up, const
                 out[size_t(route) * n + blockIdx.x * 16 + i % 16] =
                     Gate ? situ(y[i], y_up[i], 4, 25) : (hit ? y[i] * weights[route] : 0.f);
         }
+        if constexpr (!Gate && Reap) {
+            if (lane < 16) {
+                int route = m + lane;
+                if (route < end) {
+                    float sq = 0.0f;
+                    float mx = -CUDART_INF_F;
+                    for (int c = 0; c < 16; ++c) {
+                        float v = hit ? y[lane * 16 + c] : 0.0f;
+                        sq = fmaf(v, v, sq);
+                        mx = fmaxf(mx, v);
+                    }
+                    atomicAdd(reap_sq + route, sq);
+                    uint32_t bits = __float_as_uint(mx);
+                    uint32_t ord = (bits & 0x80000000u) ? (~bits) : (bits | 0x80000000u);
+                    atomicMax(reap_max_ord + route, ord);
+                }
+            }
+        }
         __syncwarp();
     }
 }
@@ -382,14 +401,21 @@ KERNEL m3tis_mxfp4_moe_pf_gate_up_situ(const bf *x, const byte *gate, const byte
                                        const int *slots, const int *offsets, const int *active,
                                        const int *tokens, bf *mid, int t, int routes, int n, int k,
                                        int capacity, size_t stride) {
-    grouped<true>(x, gate, up, slots, offsets, active, tokens, nullptr, mid, t, routes, n, k,
-                  capacity, stride);
+    grouped<true, false>(x, gate, up, slots, offsets, active, tokens, nullptr, mid, t, routes, n, k,
+                         capacity, stride);
 }
 KERNEL m3tis_mxfp4_moe_pf_down(const bf *mid, const byte *down, const int *slots, const int *offsets,
                                const int *active, const float *weights, bf *out, int routes, int n,
                                int k, int capacity, size_t stride) {
-    grouped<false>(mid, down, nullptr, slots, offsets, active, nullptr, weights, out, 0, routes, n, k,
-                   capacity, stride);
+    grouped<false, false>(mid, down, nullptr, slots, offsets, active, nullptr, weights, out, 0,
+                          routes, n, k, capacity, stride);
+}
+KERNEL m3tis_mxfp4_moe_pf_down_reap(const bf *mid, const byte *down, const int *slots,
+                                    const int *offsets, const int *active, const float *weights,
+                                    bf *out, float *reap_sq, uint32_t *reap_max_ord, int routes,
+                                    int n, int k, int capacity, size_t stride) {
+    grouped<false, true>(mid, down, nullptr, slots, offsets, active, nullptr, weights, out, 0,
+                         routes, n, k, capacity, stride, reap_sq, reap_max_ord);
 }
 
 static __device__ void sinkhorn(float *c, float eps, int iterations) {
@@ -903,12 +929,14 @@ KERNEL m3tis_ernie55_split_router(const float *logits, const float *bias, const 
                                   int *ids, float *weights, int *ranks, int experts, int topk) {
     int t = blockIdx.x;
     __shared__ float scores[512], keys[512];
-    __shared__ bool selected[512];
+    __shared__ bool live[512], selected[512];
     __shared__ int order[512];
     for (int e = threadIdx.x; e < experts; e += blockDim.x) {
         const float *row = logits + size_t(t) * 2 * experts;
-        scores[e] = sigmoid(row[e]) + sigmoid(row[experts + e]);
-        keys[e] = scores[e] + bias[e];
+        float b = bias[e];
+        live[e] = isfinite(b);
+        scores[e] = live[e] ? (sigmoid(row[e]) + sigmoid(row[experts + e])) : 0.f;
+        keys[e] = live[e] ? (scores[e] + b) : -CUDART_INF_F;
         selected[e] = false;
     }
     __syncthreads();
@@ -920,7 +948,7 @@ KERNEL m3tis_ernie55_split_router(const float *logits, const float *bias, const 
         for (int j = 0; j < topk; ++j) {
             int best = -1;
             for (int e = 0; e < experts; ++e)
-                if (!selected[e] && (best < 0 || keys[e] > keys[best]))
+                if (live[e] && !selected[e] && (best < 0 || keys[e] > keys[best]))
                     best = e;
             cutoff = keys[best];
             selected[best] = true;
@@ -938,6 +966,7 @@ KERNEL m3tis_ernie55_split_router(const float *logits, const float *bias, const 
             }
     }
 }
+
 KERNEL m3tis_ernie55_multimax_f32(float *x, const float *r, const float *coeff, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n || x[i] == -CUDART_INF_F)

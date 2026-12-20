@@ -1308,6 +1308,60 @@ __global__ void m3tis_exl3_pf_down_scatter(
     }
 }
 
+// Calibration sibling of `m3tis_exl3_pf_down_scatter` for exact Cerebras REAP (`arXiv:2510.13999`)
+// saliency collection: computes identical weighted scatter-add into `out[row, :]` while also
+// accumulating each pair's unweighted `||f_e(t)||_2^2` into `pair_sq[p]` and order-preserving
+// IEEE-754 `max_d f_e(t)_d` into `pair_max_ord[p]`. Zero impact on production prefill!
+__global__ void m3tis_exl3_pf_down_scatter_reap(
+    const float* __restrict__ z,          // [P, D] fp32
+    const int32_t* __restrict__ pair_row, // [P]
+    const int32_t* __restrict__ pair_slot,// [P]
+    const float* __restrict__ pair_wt,    // [P]
+    const half* __restrict__ svh_d,       // [experts, D]
+    float* __restrict__ out,              // [B, D] fp32 (accumulated in-place!)
+    float* __restrict__ pair_sq,          // [P] fp32 (zero-initialized by caller)
+    uint32_t* __restrict__ pair_max_ord,  // [P] u32 (zero-initialized by caller)
+    int32_t D
+) {
+    const int p = blockIdx.x;
+    const int blk = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int col = blk * 128 + 4 * lane;
+    const int row = pair_row[p];
+    const int e = pair_slot[p];
+    const float w = pair_wt[p];
+
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = z[(size_t)p * (size_t)D + col + j];
+    m3tis_exl3::fwht128(v, lane);
+
+    const half* sv = svh_d + (size_t)e * (size_t)D + col;
+    float* dst = out + (size_t)row * (size_t)D + col;
+    float sq = 0.0f;
+    float mx = -__int_as_float(0x7f800000);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float u = v[j] * m3tis_exl3::HAD_SCALE * __half2float(sv[j]);
+        sq = fmaf(u, u, sq);
+        mx = fmaxf(mx, u);
+        atomicAdd(&dst[j], u * w);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffu, sq, off);
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    }
+    if (lane == 0) {
+        atomicAdd(&pair_sq[p], sq);
+        if (isfinite(mx)) {
+            uint32_t bits = __float_as_uint(mx);
+            uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+            atomicMax(&pair_max_ord[p], ord);
+        }
+    }
+}
+
 } // extern "C"
 
 // =================================================================================================

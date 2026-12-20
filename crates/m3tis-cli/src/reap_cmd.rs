@@ -1,0 +1,1134 @@
+//! `m3tis reap` — calibration-based structural MoE expert pruning (Cerebras REAP).
+//!
+//! Subcommands:
+//! - `m3tis reap calibrate <model|dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>`
+//! - `m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.25> [opts]`
+//! - `m3tis reap info <reap.bin> [--ratio <0.25> ...]`
+
+use crate::{parse_dense_exl3_mode, parse_weight_cache_opts, registry};
+use m3tis_cache::EvictionPolicy;
+use m3tis_cuda::CudaContext;
+use m3tis_format::reap::{ReapMetric, ReapPlanOpts, ReapProfile};
+use m3tis_format::tokenizer::BpeTokenizer;
+use m3tis_format::PackCatalog;
+use m3tis_models::engine::{open_engine, GenerateRequest, LoadOptions};
+use m3tis_models::glm53::ForwardOpts;
+use std::error::Error;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const CALIBRATE_USAGE: &str = "\
+usage: m3tis reap calibrate <model|checkpoint_dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>
+       [--max-tokens 32768] [--chunk 2048] [--ram-gib 12.0] [--vram-gib <f>]
+       [--prewarm] [--prewarm-ram] [--dense-exl3 | --no-dense-exl3]
+       [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--force]";
+
+const PRUNE_USAGE: &str = "\
+usage: m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.0..1.0>
+       [--metric reap|weighted_ean|ean_mean|frequency] [--min-live 8]
+       [--no-preserve-super] [--preserve-outliers]
+       [--protect-address-layers] [--dense-prefix 0]
+       [--skip-layers <a,b..c>] [--global] [--allow-unvisited-layers] [--force]";
+
+const INFO_USAGE: &str = "\
+usage: m3tis reap info <reap.bin> [--ratio <0.0..1.0>]
+       [--metric reap|weighted_ean|ean_mean|frequency] [--min-live 8]
+       [--no-preserve-super] [--preserve-outliers]
+       [--protect-address-layers] [--dense-prefix 0]
+       [--skip-layers <a,b..c>] [--global]";
+
+pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+    match args.first().map(String::as_str) {
+        Some("calibrate") => cmd_calibrate(&args[1..]),
+        Some("prune") => cmd_prune(&args[1..]),
+        Some("info") => cmd_info(&args[1..]),
+        Some("--help" | "-h" | "help") | None => {
+            eprintln!("REAP (Router-weighted Expert Activation Pruning) commands:");
+            eprintln!("  {CALIBRATE_USAGE}");
+            eprintln!("  {PRUNE_USAGE}");
+            eprintln!("  {INFO_USAGE}");
+            if args.is_empty() {
+                return Err("missing reap subcommand (expected calibrate, prune, or info)".into());
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "unknown reap subcommand '{other}' (expected calibrate, prune, or info)"
+        )
+        .into()),
+    }
+}
+
+fn next_val<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    usage: &str,
+) -> Result<&'a str, Box<dyn Error>> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}\n{usage}").into())
+}
+
+fn parse_layer_spec(spec: &str, max_layers: usize) -> Result<Vec<usize>, Box<dyn Error>> {
+    let mut layers = Vec::new();
+    for part in spec.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return Err(format!("empty layer entry in --skip-layers '{spec}'").into());
+        }
+        if let Some((a, b)) = tok.split_once("..") {
+            let start: usize = a
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid range start '{a}' in --skip-layers '{spec}'"))?;
+            let end: usize = b
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid range end '{b}' in --skip-layers '{spec}'"))?;
+            if start >= end {
+                return Err(
+                    format!("empty or reversed range '{tok}' in --skip-layers '{spec}'").into(),
+                );
+            }
+            if end > max_layers {
+                return Err(format!(
+                    "layer range '{tok}' exceeds pack layers ({max_layers})"
+                )
+                .into());
+            }
+            layers.extend(start..end);
+        } else {
+            let l: usize = tok
+                .parse()
+                .map_err(|_| format!("invalid layer index '{tok}' in --skip-layers '{spec}'"))?;
+            if l >= max_layers {
+                return Err(format!(
+                    "layer index {l} out of bounds for pack with {max_layers} layers"
+                )
+                .into());
+            }
+            layers.push(l);
+        }
+    }
+    layers.sort_unstable();
+    layers.dedup();
+    Ok(layers)
+}
+
+fn format_layer_ranges(layers: &[usize]) -> String {
+    if layers.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = layers[0];
+    let mut prev = layers[0];
+    for &l in &layers[1..] {
+        if l == prev + 1 {
+            prev = l;
+        } else {
+            if start == prev {
+                parts.push(format!("{start}"));
+            } else {
+                parts.push(format!("{start}..{}", prev + 1));
+            }
+            start = l;
+            prev = l;
+        }
+    }
+    if start == prev {
+        parts.push(format!("{start}"));
+    } else {
+        parts.push(format!("{start}..{}", prev + 1));
+    }
+    parts.join(",")
+}
+
+fn unvisited_layers(profile: &ReapProfile) -> Vec<usize> {
+    let e_per = profile.experts_per_layer;
+    (0..profile.layers)
+        .filter(|&l| {
+            profile.stats[l * e_per..(l + 1) * e_per]
+                .iter()
+                .all(|s| s.count == 0)
+        })
+        .collect()
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+        return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+    }
+    false
+}
+
+struct OwnedTempPath {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl OwnedTempPath {
+    /// Exclusively allocate (`O_CREAT | O_EXCL`) a fresh sibling temp path owned by this run.
+    fn create_sibling(out: &Path) -> Result<Self, Box<dyn Error>> {
+        let name = out
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("reap_out");
+        let pid = std::process::id();
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for attempt in 0u64..4096 {
+            let cand = parent.join(format!(".{name}.tmp.{pid}.{attempt}"));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+                Ok(_f) => return Ok(Self { path: cand, armed: true }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!("failed to create temp file {}: {e}", cand.display()).into())
+                }
+            }
+        }
+        Err("could not allocate unique temporary file".into())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn persist(mut self, dst: &Path, force: bool) -> Result<(), Box<dyn Error>> {
+        if force {
+            fs::rename(&self.path, dst)?;
+        } else {
+            fs::hard_link(&self.path, dst).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "output {} already exists (pass --force to overwrite)",
+                        dst.display()
+                    )
+                } else {
+                    format!("failed to publish {}: {e}", dst.display())
+                }
+            })?;
+            let _ = fs::remove_file(&self.path);
+        }
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for OwnedTempPath {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn print_profile_summary(profile: &ReapProfile, metric: ReapMetric) {
+    let total = profile.total_experts();
+    let total_hits: u64 = profile.stats.iter().map(|s| s.count).sum();
+    let zero_hits = profile.stats.iter().filter(|s| s.count == 0).count();
+    let (super75, thr75) = profile.super_expert_mask(false);
+    let (super100, thr100) = profile.super_expert_mask(true);
+    let n_super75 = super75.iter().filter(|&&b| b).count();
+    let n_super100 = super100.iter().filter(|&&b| b).count();
+    let unvisited = unvisited_layers(profile);
+
+    let mut scores: Vec<f64> = profile
+        .stats
+        .iter()
+        .filter(|s| s.count > 0)
+        .map(|s| s.score(metric))
+        .collect();
+    scores.sort_by(f64::total_cmp);
+    let q = |p: f64| -> f64 {
+        if scores.is_empty() {
+            0.0
+        } else {
+            let idx = ((scores.len() - 1) as f64 * p).round() as usize;
+            scores[idx]
+        }
+    };
+
+    let topk_note = if profile.top_k > 0 {
+        format!(" | top_k={}", profile.top_k)
+    } else {
+        String::new()
+    };
+    println!(
+        "  Geometry    : {} layers x {} experts ({} total){}",
+        profile.layers, profile.experts_per_layer, total, topk_note
+    );
+    println!(
+        "  Calibration : {} tokens | {} expert activations | {} zero-hit experts ({:.2}%)",
+        profile.total_tokens,
+        total_hits,
+        zero_hits,
+        100.0 * zero_hits as f64 / total.max(1) as f64
+    );
+    println!(
+        "  Super-exp   : {} in first 75% layers (max_act > {:.4}) | {} across all layers (max_act > {:.4})",
+        n_super75, thr75, n_super100, thr100
+    );
+    println!(
+        "  {} score : min={:.4}  p10={:.4}  p25={:.4}  p50={:.4}  p90={:.4}  max={:.4}",
+        metric.name(),
+        q(0.0),
+        q(0.10),
+        q(0.25),
+        q(0.50),
+        q(0.90),
+        q(1.0),
+    );
+    if !unvisited.is_empty() {
+        println!(
+            "  Unvisited   : {} layer(s) [{}] had 0 activations (pass --skip-layers {} when pruning)",
+            unvisited.len(),
+            format_layer_ranges(&unvisited),
+            format_layer_ranges(&unvisited),
+        );
+    }
+}
+
+#[derive(Debug)]
+struct CalibrateArgs {
+    model_args: Vec<String>,
+    corpus_paths: Vec<PathBuf>,
+    out_path: PathBuf,
+    max_tokens: usize,
+    chunk_tokens: usize,
+    ram_gib: f64,
+    vram_gib: Option<f64>,
+    prewarm_vram: bool,
+    prewarm_ram: bool,
+    force: bool,
+}
+
+fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>> {
+    let mut model_args = Vec::new();
+    let mut corpus_paths = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut max_tokens: usize = 32_768;
+    let mut chunk_tokens: usize = 2_048;
+    let mut ram_gib: f64 = 12.0;
+    let mut vram_gib: Option<f64> = None;
+    let mut prewarm_vram = false;
+    let mut prewarm_ram = false;
+    let mut force = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--corpus" => {
+                let p = next_val(args, &mut i, "--corpus", CALIBRATE_USAGE)?;
+                if p.trim().is_empty() {
+                    return Err("empty path for --corpus".into());
+                }
+                corpus_paths.push(PathBuf::from(p));
+            }
+            "--out" => {
+                let p = next_val(args, &mut i, "--out", CALIBRATE_USAGE)?;
+                if p.trim().is_empty() {
+                    return Err("empty path for --out".into());
+                }
+                out_path = Some(PathBuf::from(p));
+            }
+            "--max-tokens" => {
+                let v = next_val(args, &mut i, "--max-tokens", CALIBRATE_USAGE)?;
+                max_tokens = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-tokens '{v}'\n{CALIBRATE_USAGE}"))?;
+            }
+            "--chunk" => {
+                let v = next_val(args, &mut i, "--chunk", CALIBRATE_USAGE)?;
+                chunk_tokens = v
+                    .parse()
+                    .map_err(|_| format!("invalid --chunk '{v}'\n{CALIBRATE_USAGE}"))?;
+            }
+            "--ram-gib" => {
+                let v = next_val(args, &mut i, "--ram-gib", CALIBRATE_USAGE)?;
+                ram_gib = v
+                    .parse()
+                    .map_err(|_| format!("invalid --ram-gib '{v}'\n{CALIBRATE_USAGE}"))?;
+            }
+            "--vram-gib" => {
+                let v = next_val(args, &mut i, "--vram-gib", CALIBRATE_USAGE)?;
+                let g: f64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --vram-gib '{v}'\n{CALIBRATE_USAGE}"))?;
+                if !g.is_finite() || g <= 0.0 {
+                    return Err(format!("invalid --vram-gib '{v}': must be > 0").into());
+                }
+                vram_gib = Some(g);
+            }
+            "--prewarm" => prewarm_vram = true,
+            "--prewarm-ram" => {
+                prewarm_vram = true;
+                prewarm_ram = true;
+            }
+            "--force" => force = true,
+            // Handled via shared CLI helpers:
+            "--dense-exl3" | "--no-dense-exl3" | "--no-weight-cache" => {}
+            "--weight-cache-dir" | "--weight-cache-max-gib" => {
+                let _ = next_val(args, &mut i, a, CALIBRATE_USAGE)?;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag '{other}'\n{CALIBRATE_USAGE}").into());
+            }
+            pos => {
+                if model_args.len() >= 2 {
+                    return Err(format!("unexpected positional argument '{pos}'\n{CALIBRATE_USAGE}").into());
+                }
+                model_args.push(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    if model_args.is_empty() {
+        return Err(format!("missing <model|checkpoint_dir>\n{CALIBRATE_USAGE}").into());
+    }
+    if corpus_paths.is_empty() {
+        return Err(format!("missing required --corpus <file>\n{CALIBRATE_USAGE}").into());
+    }
+    let out_path =
+        out_path.ok_or_else(|| format!("missing required --out <reap.bin>\n{CALIBRATE_USAGE}"))?;
+    if max_tokens == 0 {
+        return Err("--max-tokens must be > 0".into());
+    }
+    if chunk_tokens == 0 || chunk_tokens > 8192 {
+        return Err("--chunk must be in 1..=8192".into());
+    }
+    if !ram_gib.is_finite() || ram_gib < 0.0 {
+        return Err("--ram-gib must be finite and >= 0".into());
+    }
+
+    Ok(CalibrateArgs {
+        model_args,
+        corpus_paths,
+        out_path,
+        max_tokens,
+        chunk_tokens,
+        ram_gib,
+        vram_gib,
+        prewarm_vram,
+        prewarm_ram,
+        force,
+    })
+}
+
+fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let parsed = parse_calibrate_args(args)?;
+    let dense_exl3 = parse_dense_exl3_mode(args)?;
+    let (weight_cache_dir, weight_cache_max_gib) = parse_weight_cache_opts(args)?;
+
+    // Create missing parent directories BEFORE alias / existence checks so paths like
+    // `new_dir/../input.m3tis` resolve to existing files rather than returning ENOENT.
+    if let Some(parent) = parsed.out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let resolved = registry::resolve_model_target_no_build(&parsed.model_args)?;
+    let ckpt_dir = resolved.ckpt_dir;
+    let pack_path = resolved.pack_path;
+    validate_calibrate_output_aliases(&parsed.out_path, &pack_path, &parsed.corpus_paths)?;
+    if parsed.out_path.exists() && !parsed.force {
+        return Err(format!(
+            "output {} already exists (pass --force to overwrite)",
+            parsed.out_path.display()
+        )
+        .into());
+    }
+
+    let tokenizer = BpeTokenizer::from_path(&ckpt_dir)?;
+    let mut all_tokens: Vec<i32> = Vec::new();
+    for path in &parsed.corpus_paths {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read corpus {}: {e}", path.display()))?;
+        let toks = tokenizer.encode(&text);
+        all_tokens.extend_from_slice(&toks);
+        if all_tokens.len() >= parsed.max_tokens {
+            all_tokens.truncate(parsed.max_tokens);
+            break;
+        }
+    }
+    if all_tokens.is_empty() {
+        return Err("calibration corpus produced 0 tokens".into());
+    }
+
+    let chunks: Vec<&[i32]> = all_tokens.chunks(parsed.chunk_tokens).collect();
+    let max_ctx = parsed.chunk_tokens.max(256) + 32;
+    let prefill_batch = parsed.chunk_tokens.max(256);
+
+    println!(
+        "[m3tis reap calibrate] model={} | pack={} | tokens={} ({} chunks x <= {} tok)",
+        ckpt_dir.display(),
+        pack_path.display(),
+        all_tokens.len(),
+        chunks.len(),
+        parsed.chunk_tokens
+    );
+
+    let load_opts = LoadOptions {
+        dense_exl3,
+        weight_cache_dir,
+        weight_cache_max_gib,
+        vram_gib: parsed.vram_gib,
+        ram_gib: parsed.ram_gib,
+        max_ctx,
+        max_chunk_rows: parsed.chunk_tokens.min(256).max(64),
+        prefill_batch,
+        ram_policy: EvictionPolicy::TwoQLfu,
+        disable_drafter: true,
+        drafter_dir: None,
+        prefix_cache_slots: 0,
+        prefix_cache_dir: None,
+        prewarm_vram: parsed.prewarm_vram,
+        prewarm_ram: parsed.prewarm_ram,
+        ..LoadOptions::default()
+    };
+
+    let ctx = CudaContext::new(0)?;
+    let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
+    let ls = engine.load_summary().clone();
+    println!(
+        "[m3tis reap calibrate] loaded {} in {:.2}s | VRAM slots={} ({}+{}) | RAM slots={} ({}+{})",
+        engine.arch().as_str(),
+        ls.load_secs,
+        ls.vram_slots,
+        ls.vram_hot_slots,
+        ls.vram_cold_slots,
+        ls.ram_slots,
+        ls.ram_hot_slots,
+        ls.ram_cold_slots
+    );
+
+    engine.set_reap_calibration(true)?;
+    let t_cal = Instant::now();
+    let mut done_tokens = 0usize;
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let req = GenerateRequest {
+            prompt_tokens: chunk,
+            max_tokens: 0,
+            max_drafts: 0,
+            conf_threshold: 0.0,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 1,
+            fwd_opts: ForwardOpts::default(),
+            vision_spans: &[],
+        };
+        let res = engine.generate_stream(&req, &mut |_| false)?;
+        done_tokens += chunk.len();
+        let dt = t_cal.elapsed().as_secs_f64().max(1e-6);
+        println!(
+            "  chunk {}/{}: {} tok ({:.2}s, {:.0} tok/s | cumulative {}/{} tok, {:.0} tok/s)",
+            ci + 1,
+            chunks.len(),
+            chunk.len(),
+            res.prefill_secs,
+            chunk.len() as f64 / res.prefill_secs.max(1e-6),
+            done_tokens,
+            all_tokens.len(),
+            done_tokens as f64 / dt,
+        );
+    }
+
+    let profile = engine
+        .take_reap_profile()
+        .ok_or("engine returned no REAP profile after calibration")?;
+    let tmp = OwnedTempPath::create_sibling(&parsed.out_path)?;
+    profile
+        .save(tmp.path())
+        .map_err(|e| format!("failed to write {}: {e}", tmp.path().display()))?;
+    tmp.persist(&parsed.out_path, parsed.force)?;
+
+    println!(
+        "[m3tis reap calibrate] saved {} in {:.2}s:",
+        parsed.out_path.display(),
+        t_cal.elapsed().as_secs_f64()
+    );
+    print_profile_summary(&profile, ReapMetric::Reap);
+    Ok(())
+}
+
+#[derive(Debug)]
+struct PlanCliFlags {
+    ratio: Option<f64>,
+    metric: ReapMetric,
+    min_live: Option<usize>,
+    preserve_super: bool,
+    preserve_outliers: bool,
+    protect_address_layers: bool,
+    dense_prefix: usize,
+    skip_layers_spec: Option<String>,
+    global: bool,
+    allow_unvisited_layers: bool,
+    force: bool,
+}
+
+fn validate_calibrate_output_aliases(
+    out_path: &Path,
+    pack_path: &Path,
+    corpus_paths: &[PathBuf],
+) -> Result<(), Box<dyn Error>> {
+    if paths_refer_to_same_file(out_path, pack_path) {
+        return Err(
+            "refusing to overwrite input pack with REAP profile; choose a distinct --out path"
+                .into(),
+        );
+    }
+    for corpus in corpus_paths {
+        if paths_refer_to_same_file(out_path, corpus) {
+            return Err(format!(
+                "refusing to overwrite input corpus {} with REAP profile; choose a distinct --out path",
+                corpus.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn parse_plan_flags(
+    args: &[String],
+    allow_prune_only: bool,
+    usage: &str,
+) -> Result<(Vec<String>, PlanCliFlags), Box<dyn Error>> {
+    let mut pos = Vec::new();
+    let mut flags = PlanCliFlags {
+        ratio: None,
+        metric: ReapMetric::Reap,
+        min_live: None,
+        preserve_super: true,
+        preserve_outliers: false,
+        protect_address_layers: false,
+        dense_prefix: 0,
+        skip_layers_spec: None,
+        global: false,
+        allow_unvisited_layers: false,
+        force: false,
+    };
+
+    let mut saw_no_preserve_super = false;
+    let mut saw_preserve_outliers = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--ratio" => {
+                let v = next_val(args, &mut i, "--ratio", usage)?;
+                let r: f64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --ratio '{v}'\n{usage}"))?;
+                if !r.is_finite() || r <= 0.0 || r >= 1.0 {
+                    return Err(
+                        format!("invalid --ratio '{v}': must be strictly in (0.0, 1.0)").into(),
+                    );
+                }
+                flags.ratio = Some(r);
+            }
+            "--metric" => {
+                let v = next_val(args, &mut i, "--metric", usage)?;
+                flags.metric = ReapMetric::parse(v)?;
+            }
+            "--min-live" => {
+                let v = next_val(args, &mut i, "--min-live", usage)?;
+                let m: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --min-live '{v}'\n{usage}"))?;
+                if m == 0 {
+                    return Err("--min-live must be >= 1".into());
+                }
+                flags.min_live = Some(m);
+            }
+            "--no-preserve-super" => {
+                saw_no_preserve_super = true;
+                flags.preserve_super = false;
+                flags.preserve_outliers = false;
+            }
+            "--preserve-outliers" => {
+                saw_preserve_outliers = true;
+                flags.preserve_super = false;
+                flags.preserve_outliers = true;
+            }
+            "--protect-address-layers" => flags.protect_address_layers = true,
+            "--dense-prefix" => {
+                let v = next_val(args, &mut i, "--dense-prefix", usage)?;
+                flags.dense_prefix = v
+                    .parse()
+                    .map_err(|_| format!("invalid --dense-prefix '{v}'\n{usage}"))?;
+            }
+            "--skip-layers" => {
+                let v = next_val(args, &mut i, "--skip-layers", usage)?;
+                flags.skip_layers_spec = Some(v.to_string());
+            }
+            "--global" => flags.global = true,
+            "--allow-unvisited-layers" if allow_prune_only => flags.allow_unvisited_layers = true,
+            "--force" if allow_prune_only => flags.force = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag '{other}'\n{usage}").into());
+            }
+            p => pos.push(p.to_string()),
+        }
+        i += 1;
+    }
+    if saw_no_preserve_super && saw_preserve_outliers {
+        return Err("cannot specify both --no-preserve-super and --preserve-outliers".into());
+    }
+    Ok((pos, flags))
+}
+
+fn build_plan_opts(
+    flags: &PlanCliFlags,
+    profile: &ReapProfile,
+) -> Result<ReapPlanOpts, Box<dyn Error>> {
+    let skip_layers = match &flags.skip_layers_spec {
+        Some(spec) => parse_layer_spec(spec, profile.layers)?,
+        None => Vec::new(),
+    };
+    let top_k_floor = profile.top_k as usize;
+    let min_live_per_layer = match flags.min_live {
+        Some(m) => {
+            if top_k_floor > 0 && m < top_k_floor {
+                return Err(format!(
+                    "--min-live {m} is below the profile's calibrated routing top_k={top_k_floor}"
+                )
+                .into());
+            }
+            m
+        }
+        None => top_k_floor.max(8),
+    };
+    Ok(ReapPlanOpts {
+        ratio: flags.ratio.unwrap_or(0.25),
+        metric: flags.metric,
+        min_live_per_layer,
+        preserve_super_experts: flags.preserve_super,
+        preserve_outliers: flags.preserve_outliers,
+        protect_address_layers: flags.protect_address_layers,
+        dense_prefix: flags.dense_prefix,
+        skip_layers,
+        global: flags.global,
+    })
+}
+
+fn cmd_prune(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let (pos, flags) = parse_plan_flags(args, true, PRUNE_USAGE)?;
+    if pos.len() != 3 {
+        return Err(format!("expected <in.m3tis> <reap.bin> <out.m3tis>\n{PRUNE_USAGE}").into());
+    }
+    if flags.ratio.is_none() {
+        return Err(format!("missing required --ratio <0.0..1.0>\n{PRUNE_USAGE}").into());
+    }
+    let in_path = PathBuf::from(&pos[0]);
+    let reap_path = PathBuf::from(&pos[1]);
+    let out_path = PathBuf::from(&pos[2]);
+
+    // Create missing parent directories BEFORE alias / existence checks so `new_dir/../input`
+    // resolves cleanly and cannot bypass either guard.
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    if paths_refer_to_same_file(&in_path, &out_path) {
+        return Err("refusing to overwrite <in.m3tis> in place; choose a distinct <out.m3tis>".into());
+    }
+    if paths_refer_to_same_file(&reap_path, &out_path) {
+        return Err("refusing to overwrite <reap.bin> with pruned pack; choose a distinct <out.m3tis>".into());
+    }
+    if out_path.exists() && !flags.force {
+        return Err(format!(
+            "output {} already exists (pass --force to overwrite)",
+            out_path.display()
+        )
+        .into());
+    }
+
+    let src_cat = PackCatalog::open(&in_path)?;
+    if src_cat.has_pruned() {
+        return Err(
+            "input pack is already pruned; prune from the original unpruned pack so --ratio and --min-live are exact"
+                .into(),
+        );
+    }
+    let profile = ReapProfile::load(&reap_path)?;
+    if src_cat.layers != profile.layers || src_cat.experts_per_layer != profile.experts_per_layer {
+        return Err(format!(
+            "pack geometry ({}x{}) does not match REAP profile ({}x{})",
+            src_cat.layers, src_cat.experts_per_layer, profile.layers, profile.experts_per_layer
+        )
+        .into());
+    }
+
+    let plan_opts = build_plan_opts(&flags, &profile)?;
+    let unvisited: Vec<usize> = unvisited_layers(&profile)
+        .into_iter()
+        .filter(|l| !plan_opts.skip_layers.contains(l))
+        .collect();
+    if !unvisited.is_empty() && !flags.allow_unvisited_layers {
+        let rng = format_layer_ranges(&unvisited);
+        return Err(format!(
+            "pack layer(s) [{rng}] have 0 calibration activations (e.g. DSpark draft layers); \
+             pass --skip-layers {rng} to keep them intact, or --allow-unvisited-layers to prune them anyway"
+        )
+        .into());
+    }
+
+    let plan = profile.build_plan(&plan_opts)?;
+    let zipf_ranks = profile.zipf_ranks(plan_opts.metric);
+
+    let t0 = Instant::now();
+    let tmp = OwnedTempPath::create_sibling(&out_path)?;
+    PackCatalog::write_pruned_copy(&in_path, tmp.path(), &plan.live_mask, Some(&zipf_ranks))
+        .map_err(|e| format!("failed to write pruned pack {}: {e}", tmp.path().display()))?;
+    tmp.persist(&out_path, flags.force)?;
+
+    let out_cat = PackCatalog::open(&out_path)?;
+    let gib = (1u64 << 30) as f64;
+    let in_gib = src_cat.file_bytes as f64 / gib;
+    let out_gib = out_cat.file_bytes as f64 / gib;
+    let saved_pct = 100.0 * (1.0 - out_cat.file_bytes as f64 / src_cat.file_bytes.max(1) as f64);
+
+    println!(
+        "[m3tis reap prune] wrote {} in {:.2}s",
+        out_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    println!(
+        "  Metric      : {} ({}, ratio={:.1}%, min_live={})",
+        plan_opts.metric.name(),
+        if plan_opts.global { "global" } else { "uniform per-layer" },
+        plan_opts.ratio * 100.0,
+        plan_opts.min_live_per_layer,
+    );
+    println!(
+        "  Experts     : {}/{} live ({} pruned, {:.2}%)",
+        plan.live_experts,
+        plan.total_experts,
+        plan.pruned_experts,
+        100.0 * plan.pruned_experts as f64 / plan.total_experts.max(1) as f64,
+    );
+    println!(
+        "  Protected   : {} super-experts (thr={:.4}) | {} address-layer experts | {} skipped layers",
+        plan.protected_super_experts,
+        plan.super_threshold,
+        plan.protected_address_experts,
+        plan_opts.skip_layers.len(),
+    );
+    println!(
+        "  Pack size   : {:.2} GiB -> {:.2} GiB ({:.1}% smaller) | mask_hash={:016x}",
+        in_gib,
+        out_gib,
+        saved_pct,
+        out_cat.pruned_mask_hash(),
+    );
+    Ok(())
+}
+
+fn cmd_info(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let (pos, flags) = parse_plan_flags(args, false, INFO_USAGE)?;
+    if pos.len() != 1 {
+        return Err(format!("expected <reap.bin>\n{INFO_USAGE}").into());
+    }
+    let path = PathBuf::from(&pos[0]);
+    let profile = ReapProfile::load(&path)?;
+    println!("[m3tis reap info] {}", path.display());
+    print_profile_summary(&profile, flags.metric);
+
+    if flags.ratio.is_some() {
+        let plan_opts = build_plan_opts(&flags, &profile)?;
+        let plan = profile.build_plan(&plan_opts)?;
+        let min_l = plan.per_layer_live.iter().copied().min().unwrap_or(0);
+        let max_l = plan.per_layer_live.iter().copied().max().unwrap_or(0);
+        println!(
+            "  Plan preview: {}/{} live ({} pruned, {:.2}%) | per-layer live {}..{} | super_prot={} addr_prot={}",
+            plan.live_experts,
+            plan.total_experts,
+            plan.pruned_experts,
+            100.0 * plan.pruned_experts as f64 / plan.total_experts.max(1) as f64,
+            min_l,
+            max_l,
+            plan.protected_super_experts,
+            plan.protected_address_experts,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn parse_layer_spec_handles_indices_ranges_and_rejects_bad_inputs() {
+        assert_eq!(parse_layer_spec("42..45,0,1,43", 45).unwrap(), vec![0, 1, 42, 43, 44]);
+        assert!(parse_layer_spec("5..5", 10).is_err());
+        assert!(parse_layer_spec("6..4", 10).is_err());
+        assert!(parse_layer_spec("0..11", 10).is_err());
+        assert!(parse_layer_spec("10", 10).is_err());
+        assert!(parse_layer_spec("", 10).is_err());
+        assert_eq!(format_layer_ranges(&[0, 1, 2, 7, 42, 43, 44]), "0..3,7,42..45");
+    }
+
+    #[test]
+    fn reap_prune_and_info_cli_end_to_end_with_unvisited_guard() {
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "m3tis-cli-reap-test-{}",
+            std::process::id()
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+
+        let in_pack = dir.0.join("in.m3tis");
+        let reap_bin = dir.0.join("prof.reap");
+        let out_pack = dir.0.join("out.m3tis");
+
+        let payload = vec![0xA5u8; 4096];
+        let entries: Vec<(u32, [(&[u8], u8); 3])> = (0..(3 * 16))
+            .map(|k| (k as u32, [(&payload[..], 3), (&payload[..], 3), (&payload[..], 3)]))
+            .collect();
+        PackCatalog::write_v2(&in_pack, 3, 16, &entries).unwrap();
+
+        // Layers 0 and 1 are calibrated; layer 2 is unvisited (simulates DSpark draft layer).
+        let mut prof = ReapProfile::new(3, 16);
+        prof.add_tokens(100);
+        for l in 0..2 {
+            for e in 0..16 {
+                prof.observe(l * 16 + e, 0.25, (e + 1) as f32, (e + 1) as f32);
+            }
+        }
+        prof.save(&reap_bin).unwrap();
+
+        // Info with plan preview succeeds.
+        run(&[
+            "info".into(),
+            reap_bin.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--skip-layers".into(),
+            "2".into(),
+        ])
+        .unwrap();
+
+        // Prune without --skip-layers 2 fails closed on unvisited layer 2.
+        let err = run(&[
+            "prune".into(),
+            in_pack.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            out_pack.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--min-live".into(),
+            "4".into(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("layer(s) [2]") && err.contains("--skip-layers 2"), "{err}");
+
+        // Prune refusing in-place overwrite.
+        let err_same = run(&[
+            "prune".into(),
+            in_pack.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            in_pack.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--skip-layers".into(),
+            "2".into(),
+            "--force".into(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err_same.contains("in place"), "{err_same}");
+
+        // Prune with --skip-layers 2 succeeds, keeps layer 2 intact, and shrinks pack.
+        run(&[
+            "prune".into(),
+            in_pack.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            out_pack.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--min-live".into(),
+            "4".into(),
+            "--no-preserve-super".into(),
+            "--skip-layers".into(),
+            "2".into(),
+        ])
+        .unwrap();
+
+        let src_cat = PackCatalog::open(&in_pack).unwrap();
+        let out_cat = PackCatalog::open(&out_pack).unwrap();
+        assert!(out_cat.has_pruned());
+        assert_eq!(out_cat.layer_live_count(0), 12);
+        assert_eq!(out_cat.layer_live_count(1), 12);
+        assert_eq!(out_cat.layer_live_count(2), 16);
+        assert!(out_cat.file_bytes < src_cat.file_bytes);
+
+        // S2: re-pruning an already-pruned pack fails closed.
+        let repruned_pack = dir.0.join("repruned.m3tis");
+        let err_reprune = run(&[
+            "prune".into(),
+            out_pack.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            repruned_pack.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--min-live".into(),
+            "4".into(),
+            "--skip-layers".into(),
+            "2".into(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err_reprune.contains("already pruned"), "{err_reprune}");
+
+        // S7: overwriting <reap.bin> with pruned pack fails closed even with --force.
+        let err_prof_alias = run(&[
+            "prune".into(),
+            in_pack.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--skip-layers".into(),
+            "2".into(),
+            "--force".into(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err_prof_alias.contains("<reap.bin>"), "{err_prof_alias}");
+
+        // S7: `new_dir/../in.m3tis` and `new_dir/../prof.reap` with initially absent `new_dir`
+        // must BOTH fail closed without touching either input!
+        let in_len_before = fs::metadata(&in_pack).unwrap().len();
+        let prof_len_before = fs::metadata(&reap_bin).unwrap().len();
+        let trav_in = dir.0.join("absent_sub_1").join("..").join("in.m3tis");
+        let trav_prof = dir.0.join("absent_sub_2").join("..").join("prof.reap");
+        assert!(run(&[
+            "prune".into(),
+            in_pack.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            trav_in.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--skip-layers".into(),
+            "2".into(),
+        ])
+        .is_err());
+        assert!(run(&[
+            "prune".into(),
+            in_pack.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            trav_prof.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--skip-layers".into(),
+            "2".into(),
+            "--force".into(),
+        ])
+        .is_err());
+        assert_eq!(fs::metadata(&in_pack).unwrap().len(), in_len_before);
+        assert_eq!(fs::metadata(&reap_bin).unwrap().len(), prof_len_before);
+
+        // S7: pre-existing colliding temp file is never deleted by OwnedTempPath.
+        let decoys = dir.0.join(format!(".fresh_out.m3tis.tmp.{}.0", std::process::id()));
+        fs::write(&decoys, b"keep-me").unwrap();
+        let fresh_out = dir.0.join("fresh_out.m3tis");
+        {
+            let tmp = OwnedTempPath::create_sibling(&fresh_out).unwrap();
+            assert_ne!(tmp.path(), decoys);
+            // Drop without persist -> cleans only the newly created .1 file, never decoy .0!
+        }
+        assert_eq!(fs::read(&decoys).unwrap(), b"keep-me");
+
+        // S15: persist(force=false) must refuse to overwrite an output that appeared after start.
+        let raced_out = dir.0.join("raced_out.m3tis");
+        let tmp_race = OwnedTempPath::create_sibling(&raced_out).unwrap();
+        fs::write(tmp_race.path(), b"loser-bytes").unwrap();
+        fs::write(&raced_out, b"winner-bytes").unwrap();
+        let race_err = tmp_race.persist(&raced_out, false).unwrap_err().to_string();
+        assert!(race_err.contains("already exists"), "{race_err}");
+        assert_eq!(fs::read(&raced_out).unwrap(), b"winner-bytes");
+        // With force=true, overwrite is explicitly allowed.
+        let tmp_force = OwnedTempPath::create_sibling(&raced_out).unwrap();
+        fs::write(tmp_force.path(), b"forced-bytes").unwrap();
+        tmp_force.persist(&raced_out, true).unwrap();
+        assert_eq!(fs::read(&raced_out).unwrap(), b"forced-bytes");
+
+        // S7: calibrate output aliasing input pack or corpus fails closed.
+        let corpus_file = dir.0.join("corpus.txt");
+        fs::write(&corpus_file, "hello").unwrap();
+        assert!(validate_calibrate_output_aliases(&in_pack, &in_pack, &[corpus_file.clone()]).is_err());
+        assert!(validate_calibrate_output_aliases(&corpus_file, &in_pack, &[corpus_file.clone()]).is_err());
+        validate_calibrate_output_aliases(&reap_bin, &in_pack, &[corpus_file]).unwrap();
+
+        // S4: profile top_k=10 defaults min_live to 10 and rejects explicit --min-live < 10.
+        let ernie_prof_path = dir.0.join("ernie_topk10.reap");
+        let mut eprof = ReapProfile::new(3, 16).with_top_k(10);
+        for l in 0..2 {
+            for e in 0..16 {
+                eprof.observe(l * 16 + e, 0.2, (e + 1) as f32, 1.0);
+            }
+        }
+        eprof.save(&ernie_prof_path).unwrap();
+        let err_below = run(&[
+            "prune".into(),
+            in_pack.to_string_lossy().into(),
+            ernie_prof_path.to_string_lossy().into(),
+            repruned_pack.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--min-live".into(),
+            "8".into(),
+            "--skip-layers".into(),
+            "2".into(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err_below.contains("top_k=10"), "{err_below}");
+
+        // Second prune without --force fails closed.
+        assert!(run(&[
+            "prune".into(),
+            in_pack.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            out_pack.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--skip-layers".into(),
+            "2".into(),
+        ])
+        .is_err());
+
+        // Unknown flags fail closed.
+        assert!(run(&[
+            "prune".into(),
+            in_pack.to_string_lossy().into(),
+            reap_bin.to_string_lossy().into(),
+            out_pack.to_string_lossy().into(),
+            "--ratio".into(),
+            "0.25".into(),
+            "--bogus-flag".into(),
+        ])
+        .is_err());
+    }
+}

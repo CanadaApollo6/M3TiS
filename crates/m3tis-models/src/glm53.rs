@@ -1203,9 +1203,12 @@ struct PfState {
     pair_row: Vec<i32>,
     pair_slot: Vec<i32>,
     pair_wt: Vec<f32>,
+    pair_key: Vec<usize>,
     tile_slot: Vec<i32>,
     tile_off: Vec<i32>,
     tile_cnt: Vec<i32>,
+    reap_l2: Vec<f32>,
+    reap_max: Vec<f32>,
     ahead_plan: Vec<usize>,
     ahead_layer_end: Vec<usize>,
     ahead_key_to_pidx: Vec<i32>,
@@ -1282,9 +1285,12 @@ impl PfState {
             pair_row: Vec::with_capacity(1024),
             pair_slot: Vec::with_capacity(1024),
             pair_wt: Vec::with_capacity(1024),
+            pair_key: Vec::with_capacity(1024),
             tile_slot: Vec::with_capacity(256),
             tile_off: Vec::with_capacity(256),
             tile_cnt: Vec::with_capacity(256),
+            reap_l2: Vec::new(),
+            reap_max: Vec::new(),
             ahead_plan: Vec::with_capacity(cfg.moe_layers() * cfg.num_experts),
             ahead_layer_end: vec![0; cfg.moe_layers()],
             ahead_key_to_pidx: vec![-1; cfg.moe_layers() * cfg.num_experts],
@@ -1295,6 +1301,9 @@ impl PfState {
 }
 
 impl Glm53State {
+    pub(crate) fn has_prefill_state(&self) -> bool {
+        self.pf.is_some()
+    }
     pub fn alloc(
         ctx: &Arc<CudaContext>,
         stream: &Stream,
@@ -1649,6 +1658,7 @@ pub struct Glm53Model {
     exl3_ptr_tables: [DeviceBuf; 3],
     pub load_summary: LoadSummary,
     pub decode_prof: DecodeProf,
+    pub(crate) reap_profile: Option<m3tis_format::reap::ReapProfile>,
 }
 
 /// Milestone 7 Self-Calibrating Wall-Clock `tok/s` Adaptive DFlash2 Controller:
@@ -2272,13 +2282,21 @@ impl Glm53Model {
         prompt_tokens: &[i32],
         _opts: ForwardOpts,
     ) -> Result<(Vec<f32>, usize, bool), Box<dyn Error>> {
-        let ram_best = self.prefix_cache.find_best_idx(prompt_tokens, st.max_ctx);
+        let reap_active = self.reap_profile.is_some();
+        let ram_best = if reap_active {
+            None
+        } else {
+            self.prefix_cache.find_best_idx(prompt_tokens, st.max_ctx)
+        };
         let ram_len = ram_best.map_or(0, |i| self.prefix_cache.entries[i].tokens.len());
-        let disk_best = self
-            .prefix_cache
-            .disk
-            .as_ref()
-            .and_then(|d| d.find_best(prompt_tokens, &[], st.max_ctx, true));
+        let disk_best = if reap_active {
+            None
+        } else {
+            self.prefix_cache
+                .disk
+                .as_ref()
+                .and_then(|d| d.find_best(prompt_tokens, &[], st.max_ctx, true))
+        };
         let disk_len = disk_best.map_or(0, |(_, n)| n);
 
         let mut loaded_from_disk = false;
@@ -2384,7 +2402,8 @@ impl Glm53Model {
             self.forward_prefill(st, prompt_tokens)?
         };
 
-        if (self.prefix_cache.max_entries > 0 || self.prefix_cache.disk.is_some())
+        if !reap_active
+            && (self.prefix_cache.max_entries > 0 || self.prefix_cache.disk.is_some())
             && st.live_is_exact
             && prompt_tokens.len() >= 8
             && prefix_cached_tokens < prompt_tokens.len()
@@ -2432,7 +2451,7 @@ impl Glm53Model {
             )
             .into());
         }
-        if max_tokens == 0 {
+        if max_tokens == 0 && self.reap_profile.is_none() {
             return Ok(GenerateResult {
                 prompt_tokens: prompt_tokens.len(),
                 finish_reason: "length",
@@ -2443,6 +2462,16 @@ impl Glm53Model {
         let (first_logits, prefix_cached_tokens, prefix_from_disk) =
             self.prefill_with_prefix_cache(st, prompt_tokens, opts)?;
         let prefill_secs = t_pf.elapsed().as_secs_f64();
+        if max_tokens == 0 {
+            return Ok(GenerateResult {
+                prompt_tokens: prompt_tokens.len(),
+                prefix_cached_tokens,
+                prefix_from_disk,
+                prefill_secs,
+                finish_reason: "length",
+                ..GenerateResult::default()
+            });
+        }
 
         let dice_seed = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed };
         let dice_cfg = crate::dice::dice_config(dice_seed, temperature, top_p);
@@ -3925,6 +3954,44 @@ impl Glm53Model {
             opts.sqpoll,
         )?;
         pool.catalog.require_exl3()?;
+        if pool.catalog.layers != cfg.moe_layers() || pool.catalog.experts_per_layer != cfg.num_experts {
+            return Err(format!(
+                "GLM-5.3 pack catalog mismatch: pack={}x{} vs config={}x{}",
+                pool.catalog.layers, pool.catalog.experts_per_layer, cfg.moe_layers(), cfg.num_experts
+            )
+            .into());
+        }
+        crate::engine::validate_pack_live_experts(&pool.catalog, cfg.top_k, "GLM-5.3")?;
+        // Mask pruned experts in router bias AFTER M3TISWGT load/save so disk weight caches stay unmutated.
+        if pool.catalog.has_pruned() {
+            let mut host_bias = vec![0.0f32; cfg.num_experts];
+            for layer in &layers {
+                if let FfnWeights::Moe(ref m_moe) = layer.ffn {
+                    unsafe {
+                        compute_stream.dtoh_async(
+                            host_bias.as_mut_ptr() as *mut u8,
+                            m_moe.bias.ptr(),
+                            cfg.num_experts * 4,
+                        )?;
+                    }
+                    compute_stream.synchronize()?;
+                    let base = m_moe.moe_idx * cfg.num_experts;
+                    for e in 0..cfg.num_experts {
+                        if pool.catalog.entries[base + e].is_pruned() {
+                            host_bias[e] = f32::NEG_INFINITY;
+                        }
+                    }
+                    unsafe {
+                        compute_stream.htod_async(
+                            m_moe.bias.ptr(),
+                            host_bias.as_ptr() as *const u8,
+                            cfg.num_experts * 4,
+                        )?;
+                    }
+                    compute_stream.synchronize()?;
+                }
+            }
+        }
         let initial_pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd()));
         let (exl3_ptr_tables, _unused_k2) =
             pool.build_exl3_slot_tables(ctx, &compute_stream, opts.exl3_k2)?;
@@ -3993,7 +4060,8 @@ impl Glm53Model {
                 } else {
                     (0u8, 0u64)
                 };
-                let fp_str = format!(
+                let pruned_hash = pool.catalog.pruned_mask_hash();
+                let mut fp_str = format!(
                     "glm53v5:l={}:d={}:v={}:e={}:pack={}:{}:{:016x}:dense={:016x}:sm={:016x}:drm={}:dr={:016x}:dsa={}:dm={}{}{}{}:kvq8={}:dring=1",
                     cfg.num_layers,
                     cfg.hidden,
@@ -4013,6 +4081,9 @@ impl Glm53Model {
                     opts.pack_head_q4 as u8,
                     opts.kv_int8 as u8,
                 );
+                if pruned_hash != 0 {
+                    fp_str.push_str(&format!(":reap={pruned_hash:016x}"));
+                }
                 Ok(fnv1a_u64(fp_str.as_bytes()))
             })();
             match fp_res {
@@ -4067,6 +4138,7 @@ impl Glm53Model {
             exl3_ptr_tables,
             load_summary,
             decode_prof: DecodeProf::default(),
+            reap_profile: None,
         };
         Ok((model, state))
     }
@@ -4130,7 +4202,7 @@ impl Glm53Model {
             .into());
         }
         let has_dr = self.drafter.is_some();
-        if tokens.len() > 1 && state.pf.is_some() {
+        if (tokens.len() > 1 || self.reap_profile.is_some()) && state.pf.is_some() {
             let pf_max = state.pf.as_ref().unwrap().max_rows;
             let total_chunks = (tokens.len() + pf_max - 1) / pf_max;
             let t_all = Instant::now();
@@ -7769,7 +7841,9 @@ impl Glm53Model {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_prefill_waves(
+        ctx: &Arc<CudaContext>,
         exl3: &Exl3MoeKernels,
         stream: &Stream,
         view: &Exl3ExpertsView,
@@ -7777,51 +7851,96 @@ impl Glm53Model {
         normed_ptr: u64,
         branch_ptr: u64,
         dims: usize,
+        base_key: usize,
         experts_with_slot: &[(usize, usize)],
+        mut reap_profile: Option<&mut m3tis_format::reap::ReapProfile>,
     ) -> Result<(), Box<dyn Error>> {
         let max_pairs = pf.exl3_sc.max_pairs;
         let max_tiles = pf.exl3_sc.max_tiles;
         pf.pair_row.clear();
         pf.pair_slot.clear();
         pf.pair_wt.clear();
+        pf.pair_key.clear();
         pf.tile_slot.clear();
         pf.tile_off.clear();
         pf.tile_cnt.clear();
 
+        let flush_wave = |pf: &mut PfState,
+                          reap_profile: &mut Option<&mut m3tis_format::reap::ReapProfile>|
+         -> Result<(), Box<dyn Error>> {
+            if pf.pair_row.is_empty() {
+                return Ok(());
+            }
+            if let Some(ref mut profile) = *reap_profile {
+                exl3.run_prefill_wave_reap(
+                    ctx,
+                    stream,
+                    view,
+                    &mut pf.exl3_sc,
+                    pf.wave_seq,
+                    normed_ptr,
+                    dims,
+                    branch_ptr,
+                    &pf.pair_row,
+                    &pf.pair_slot,
+                    &pf.pair_wt,
+                    &pf.tile_slot,
+                    &pf.tile_off,
+                    &pf.tile_cnt,
+                    &mut pf.reap_l2,
+                    &mut pf.reap_max,
+                )?;
+                for p in 0..pf.pair_row.len() {
+                    profile.observe(
+                        pf.pair_key[p],
+                        pf.pair_wt[p],
+                        pf.reap_l2[p],
+                        pf.reap_max[p],
+                    );
+                }
+            } else {
+                exl3.run_prefill_wave(
+                    stream,
+                    view,
+                    &mut pf.exl3_sc,
+                    pf.wave_seq,
+                    normed_ptr,
+                    dims,
+                    branch_ptr,
+                    &pf.pair_row,
+                    &pf.pair_slot,
+                    &pf.pair_wt,
+                    &pf.tile_slot,
+                    &pf.tile_off,
+                    &pf.tile_cnt,
+                )?;
+            }
+            pf.wave_seq += 1;
+            pf.pair_row.clear();
+            pf.pair_slot.clear();
+            pf.pair_wt.clear();
+            pf.pair_key.clear();
+            pf.tile_slot.clear();
+            pf.tile_off.clear();
+            pf.tile_cnt.clear();
+            Ok(())
+        };
+
         for &(local_e, slot) in experts_with_slot {
-            let toks = &pf.exp_tokens[local_e];
+            let n_toks = pf.exp_tokens[local_e].len();
             let mut idx = 0usize;
-            while idx < toks.len() {
-                let c = (toks.len() - idx).min(16);
+            while idx < n_toks {
+                let c = (n_toks - idx).min(16);
                 if pf.pair_row.len() + c > max_pairs || pf.tile_slot.len() + 1 > max_tiles {
-                    exl3.run_prefill_wave(
-                        stream,
-                        view,
-                        &mut pf.exl3_sc,
-                        pf.wave_seq,
-                        normed_ptr,
-                        dims,
-                        branch_ptr,
-                        &pf.pair_row,
-                        &pf.pair_slot,
-                        &pf.pair_wt,
-                        &pf.tile_slot,
-                        &pf.tile_off,
-                        &pf.tile_cnt,
-                    )?;
-                    pf.wave_seq += 1;
-                    pf.pair_row.clear();
-                    pf.pair_slot.clear();
-                    pf.pair_wt.clear();
-                    pf.tile_slot.clear();
-                    pf.tile_off.clear();
-                    pf.tile_cnt.clear();
+                    flush_wave(pf, &mut reap_profile)?;
                 }
                 let off = pf.pair_row.len() as i32;
-                for &(r, w) in &toks[idx..idx + c] {
+                for i in idx..idx + c {
+                    let (r, w) = pf.exp_tokens[local_e][i];
                     pf.pair_row.push(r);
                     pf.pair_slot.push(slot as i32);
                     pf.pair_wt.push(w);
+                    pf.pair_key.push(base_key + local_e);
                 }
                 pf.tile_slot.push(slot as i32);
                 pf.tile_off.push(off);
@@ -7829,31 +7948,7 @@ impl Glm53Model {
                 idx += c;
             }
         }
-        if !pf.pair_row.is_empty() {
-            exl3.run_prefill_wave(
-                stream,
-                view,
-                &mut pf.exl3_sc,
-                pf.wave_seq,
-                normed_ptr,
-                dims,
-                branch_ptr,
-                &pf.pair_row,
-                &pf.pair_slot,
-                &pf.pair_wt,
-                &pf.tile_slot,
-                &pf.tile_off,
-                &pf.tile_cnt,
-            )?;
-            pf.wave_seq += 1;
-            pf.pair_row.clear();
-            pf.pair_slot.clear();
-            pf.pair_wt.clear();
-            pf.tile_slot.clear();
-            pf.tile_off.clear();
-            pf.tile_cnt.clear();
-        }
-        Ok(())
+        flush_wave(pf, &mut reap_profile)
     }
 
     fn forward_prefill_streaming_inner(
@@ -7896,7 +7991,8 @@ impl Glm53Model {
                 let base_k = ml * e_per;
                 for le in 0..e_per {
                     let gkey = base_k + le;
-                    if self.pool.vram_cache.peek(gkey).is_none()
+                    if !self.pool.catalog.entries[gkey].is_pruned()
+                        && self.pool.vram_cache.peek(gkey).is_none()
                         && self.pool.ram_cache.peek(gkey).is_none()
                     {
                         let off = self.pool.catalog.entries[gkey].components[0].offset;
@@ -8662,12 +8758,13 @@ impl Glm53Model {
                         {
                             let hp = &pf.h_picks.as_i32_mut()[..rows * slots];
                             let hw = &pf.h_wts.as_f32_mut()[..rows * slots];
+                            let keep_zero_w = self.reap_profile.is_some();
                             for r in 0..rows {
                                 for k_rank in 0..self.cfg.top_k {
                                     let p = hp[r * slots + k_rank];
                                     if p >= 0 && (p as usize) < e_cnt {
                                         let w = hw[r * slots + k_rank];
-                                        if w != 0.0 {
+                                        if w != 0.0 || keep_zero_w {
                                             let le = p as usize;
                                             pf.exp_tokens[le].push((r as i32, w));
                                             self.pool.expert_hits[base_key + le] += 1;
@@ -8728,6 +8825,7 @@ impl Glm53Model {
                             )?;
                             let vram_items = std::mem::take(&mut pf.vram_list);
                             let res = Self::emit_prefill_waves(
+                                &self.ctx,
                                 &self.exl3,
                                 &self.compute_stream,
                                 &vram_view,
@@ -8735,7 +8833,9 @@ impl Glm53Model {
                                 pf.normed.ptr(),
                                 pf.branch.ptr(),
                                 d,
+                                base_key,
                                 &vram_items,
+                                self.reap_profile.as_mut(),
                             );
                             pf.vram_list = vram_items;
                             res?;
@@ -8771,6 +8871,7 @@ impl Glm53Model {
                                     &self.scales,
                                 )?;
                                 Self::emit_prefill_waves(
+                                    &self.ctx,
                                     &self.exl3,
                                     &self.compute_stream,
                                     &stage_view,
@@ -8778,7 +8879,9 @@ impl Glm53Model {
                                     pf.normed.ptr(),
                                     pf.branch.ptr(),
                                     d,
+                                    base_key,
                                     &wave_pairs[..cnt],
+                                    self.reap_profile.as_mut(),
                                 )?;
                                 self.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
                                 r_idx = r_end;
@@ -8830,6 +8933,7 @@ impl Glm53Model {
                                 )?;
                                 buf_release[cur_buf] = max_pidx + 1;
                                 Self::emit_prefill_waves(
+                                    &self.ctx,
                                     &self.exl3,
                                     &self.compute_stream,
                                     &stage_view,
@@ -8837,7 +8941,9 @@ impl Glm53Model {
                                     pf.normed.ptr(),
                                     pf.branch.ptr(),
                                     d,
+                                    base_key,
                                     &wave_pairs[..cnt],
+                                    self.reap_profile.as_mut(),
                                 )?;
                                 self.pool.pf_mark_wave_compute_done(&self.compute_stream, cur_buf)?;
                                 if let Some(t0) = tg0 {
@@ -8854,6 +8960,7 @@ impl Glm53Model {
                             let mut run_ram_waves = |pool: &mut TieredExpertPool,
                                                      scales: &Exl3ScaleBank,
                                                      pf_ref: &mut PfState,
+                                                     reap_prof: &mut Option<m3tis_format::reap::ReapProfile>,
                                                      max_waves: usize,
                                                      t_ram_acc: &mut f64|
                              -> Result<(), Box<dyn Error>> {
@@ -8879,6 +8986,7 @@ impl Glm53Model {
                                         scales,
                                     )?;
                                     Self::emit_prefill_waves(
+                                        &self.ctx,
                                         &self.exl3,
                                         &self.compute_stream,
                                         &stage_view,
@@ -8886,7 +8994,9 @@ impl Glm53Model {
                                         pf_ref.normed.ptr(),
                                         pf_ref.branch.ptr(),
                                         d,
+                                        base_key,
                                         &rp[..cnt],
+                                        reap_prof.as_mut(),
                                     )?;
                                     pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
                                     if let Some(t0) = trw {
@@ -8900,7 +9010,7 @@ impl Glm53Model {
                             };
 
                             if n_nvme_waves > 0 {
-                                run_ram_waves(&mut self.pool, &self.scales, pf, 2, &mut t_ram)?;
+                                run_ram_waves(&mut self.pool, &self.scales, pf, &mut self.reap_profile, 2, &mut t_ram)?;
                             }
 
                             for w in 0..n_nvme_waves {
@@ -8941,6 +9051,7 @@ impl Glm53Model {
                                     &self.scales,
                                 )?;
                                 Self::emit_prefill_waves(
+                                    &self.ctx,
                                     &self.exl3,
                                     &self.compute_stream,
                                     &stage_view,
@@ -8948,7 +9059,9 @@ impl Glm53Model {
                                     pf.normed.ptr(),
                                     pf.branch.ptr(),
                                     d,
+                                    base_key,
                                     &wave_pairs[..cnt],
+                                    self.reap_profile.as_mut(),
                                 )?;
                                 self.pool.pf_mark_wave_compute_done(&self.compute_stream, cur_buf)?;
                                 if let Some(t0) = tg0 {
@@ -8956,11 +9069,11 @@ impl Glm53Model {
                                 }
 
                                 if w + 1 < n_nvme_waves {
-                                    run_ram_waves(&mut self.pool, &self.scales, pf, 2, &mut t_ram)?;
+                                    run_ram_waves(&mut self.pool, &self.scales, pf, &mut self.reap_profile, 2, &mut t_ram)?;
                                 }
                             }
 
-                            run_ram_waves(&mut self.pool, &self.scales, pf, usize::MAX, &mut t_ram)?;
+                            run_ram_waves(&mut self.pool, &self.scales, pf, &mut self.reap_profile, usize::MAX, &mut t_ram)?;
                         }
 
                         // B5. Apply mHC post update over pf.x + accumulated pf.branch
@@ -9009,6 +9122,9 @@ impl Glm53Model {
         st.pos += rows;
         st.live_tokens.extend_from_slice(tokens);
         self.pool.pf_end()?;
+        if let Some(ref mut prof) = self.reap_profile {
+            prof.add_tokens(rows as u64);
+        }
 
         // 3. Ingest DFlash2 target taps in micro-batches (100% bit-exact KV rings!)
         if capture_taps {
@@ -9532,6 +9648,7 @@ mod tests {
             exl3_ptr_tables,
             load_summary,
             decode_prof: DecodeProf::default(),
+            reap_profile: None,
         };
         (model, guard)
     }

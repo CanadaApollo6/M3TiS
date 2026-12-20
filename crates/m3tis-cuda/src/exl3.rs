@@ -120,6 +120,9 @@ pub struct Exl3PrefillScratch {
     pub meta_done: [Event; 2],
     pub meta_armed: [bool; 2],
     pub vram_bytes: usize,
+    // Lazy REAP calibration buffers (`0 B` allocated during normal inference!)
+    reap_sq: Option<DeviceBuf>,
+    reap_max_ord: Option<DeviceBuf>,
 }
 
 impl Exl3PrefillScratch {
@@ -173,7 +176,21 @@ impl Exl3PrefillScratch {
             meta_done: [ctx.event()?, ctx.event()?],
             meta_armed: [false, false],
             vram_bytes,
+            reap_sq: None,
+            reap_max_ord: None,
         })
+    }
+
+    /// Lazily allocate tiny `[max_pairs]` device buffers for REAP calibration (`0 B` in normal serving).
+    pub fn ensure_reap_bufs(&mut self, ctx: &Arc<CudaContext>) -> Result<(CuDevicePtr, CuDevicePtr)> {
+        if self.reap_sq.is_none() {
+            self.reap_sq = Some(ctx.alloc_device(self.max_pairs * 4)?);
+            self.reap_max_ord = Some(ctx.alloc_device(self.max_pairs * 4)?);
+        }
+        Ok((
+            self.reap_sq.as_ref().unwrap().ptr(),
+            self.reap_max_ord.as_ref().unwrap().ptr(),
+        ))
     }
 }
 
@@ -208,6 +225,7 @@ pub struct Exl3MoeKernels {
     pf_gemm_mcg: CudaFunction,
     pf_gemm_mul1: CudaFunction,
     pf_down_scatter: CudaFunction,
+    pf_down_scatter_reap: CudaFunction,
     dequant_tiles_chunk: CudaFunction,
     dequant_fwht_n: CudaFunction,
     dequant_fwht_k_transpose_bf16: CudaFunction,
@@ -238,6 +256,7 @@ impl Exl3MoeKernels {
             pf_gemm_mcg: module.function("m3tis_exl3_pf_gemm")?,
             pf_gemm_mul1: module.function("m3tis_exl3_pf_gemm_mul1")?,
             pf_down_scatter: module.function("m3tis_exl3_pf_down_scatter")?,
+            pf_down_scatter_reap: module.function("m3tis_exl3_pf_down_scatter_reap")?,
             dequant_tiles_chunk: module.function("m3tis_exl3_dequant_tiles_chunk")?,
             dequant_fwht_n: module.function("m3tis_exl3_dequant_fwht_n")?,
             dequant_fwht_k_transpose_bf16: module.function("m3tis_exl3_dequant_fwht_k_transpose_bf16")?,
@@ -856,6 +875,128 @@ impl Exl3MoeKernels {
         tile_off: &[i32],
         tile_cnt: &[i32],
     ) -> Result<()> {
+        self.run_prefill_wave_inner(
+            stream,
+            v,
+            sc,
+            buf_idx,
+            x_ptr,
+            x_stride,
+            out_ptr,
+            pair_row,
+            pair_slot,
+            pair_wt,
+            tile_slot,
+            tile_off,
+            tile_cnt,
+            None,
+        )
+    }
+
+    /// REAP calibration sibling of [`Self::run_prefill_wave`]: produces identical `out_ptr`
+    /// while returning exact per-pair unweighted `(||f_e(t)||_2, max_d f_e(t)_d)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prefill_wave_reap(
+        &self,
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        v: &Exl3ExpertsView,
+        sc: &mut Exl3PrefillScratch,
+        buf_idx: usize,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        out_ptr: CuDevicePtr,
+        pair_row: &[i32],
+        pair_slot: &[i32],
+        pair_wt: &[f32],
+        tile_slot: &[i32],
+        tile_off: &[i32],
+        tile_cnt: &[i32],
+        out_l2: &mut Vec<f32>,
+        out_max: &mut Vec<f32>,
+    ) -> Result<()> {
+        let p = pair_row.len();
+        out_l2.clear();
+        out_max.clear();
+        if p == 0 || tile_slot.is_empty() {
+            return Ok(());
+        }
+        if p > sc.max_pairs || tile_slot.len() > sc.max_tiles {
+            return Err(crate::CudaError {
+                op: "run_prefill_wave_reap",
+                code: 1,
+                msg: format!(
+                    "REAP prefill wave exceeds scratch capacity: pairs={p}/{} tiles={}/{}",
+                    sc.max_pairs,
+                    tile_slot.len(),
+                    sc.max_tiles
+                ),
+            });
+        }
+        let (sq_ptr, max_ptr) = sc.ensure_reap_bufs(ctx)?;
+        stream.memset_d32_async(sq_ptr, 0, p)?;
+        stream.memset_d32_async(max_ptr, 0, p)?;
+        self.run_prefill_wave_inner(
+            stream,
+            v,
+            sc,
+            buf_idx,
+            x_ptr,
+            x_stride,
+            out_ptr,
+            pair_row,
+            pair_slot,
+            pair_wt,
+            tile_slot,
+            tile_off,
+            tile_cnt,
+            Some((sq_ptr, max_ptr)),
+        )?;
+        let mut h_sq = vec![0.0f32; p];
+        let mut h_ord = vec![0u32; p];
+        unsafe {
+            stream.dtoh_async(h_sq.as_mut_ptr() as *mut u8, sq_ptr, p * 4)?;
+            stream.dtoh_async(h_ord.as_mut_ptr() as *mut u8, max_ptr, p * 4)?;
+        }
+        stream.synchronize()?;
+        out_l2.reserve(p);
+        out_max.reserve(p);
+        for i in 0..p {
+            out_l2.push(h_sq[i].max(0.0).sqrt());
+            let ord = h_ord[i];
+            let mx = if ord == 0 {
+                0.0f32
+            } else {
+                let bits = if (ord & 0x8000_0000) != 0 {
+                    ord & 0x7FFF_FFFF
+                } else {
+                    !ord
+                };
+                f32::from_bits(bits)
+            };
+            out_max.push(mx);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_wave_inner(
+        &self,
+        stream: &Stream,
+        v: &Exl3ExpertsView,
+        sc: &mut Exl3PrefillScratch,
+        buf_idx: usize,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        out_ptr: CuDevicePtr,
+        pair_row: &[i32],
+        pair_slot: &[i32],
+        pair_wt: &[f32],
+        tile_slot: &[i32],
+        tile_off: &[i32],
+        tile_cnt: &[i32],
+        reap_ptrs: Option<(CuDevicePtr, CuDevicePtr)>,
+    ) -> Result<()> {
         let p = pair_row.len();
         let n_tiles = tile_slot.len();
         if p == 0 || n_tiles == 0 {
@@ -1054,7 +1195,35 @@ impl Exl3MoeKernels {
         }
 
         // 5. Fused Down Epilogue + Weighted Scatter-Add directly into `out_ptr[B, dims]`
-        {
+        if let Some((mut sq_ptr, mut max_ptr)) = reap_ptrs {
+            let mut z = sc.z.ptr();
+            let mut pr = sc.d_pair_row.ptr();
+            let mut ps = sc.d_pair_slot.ptr();
+            let mut pw = sc.d_pair_wt.ptr();
+            let mut svd = v.svh_d;
+            let mut oa = out_ptr;
+            let mut d_i = v.dims as i32;
+            let mut args: [*mut c_void; 9] = [
+                &mut z as *mut _ as *mut c_void,
+                &mut pr as *mut _ as *mut c_void,
+                &mut ps as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut svd as *mut _ as *mut c_void,
+                &mut oa as *mut _ as *mut c_void,
+                &mut sq_ptr as *mut _ as *mut c_void,
+                &mut max_ptr as *mut _ as *mut c_void,
+                &mut d_i as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                self.pf_down_scatter_reap.launch(
+                    (p as u32, (v.dims / 128) as u32, 1),
+                    (32, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+        } else {
             let mut z = sc.z.ptr();
             let mut pr = sc.d_pair_row.ptr();
             let mut ps = sc.d_pair_slot.ptr();
@@ -1968,6 +2137,187 @@ mod tests {
             }
         }
         println!("[RTX 3090 EXL3 dequant_to_bf16] MCG and MUL1 passed at every half-bit width from 1 to 8 bpw");
+    }
+
+    #[test]
+    fn gpu_exl3_prefill_wave_reap_matches_cpu_l2_and_max_activation() {
+        let ctx = CudaContext::new(0).expect("CUDA ctx");
+        let stream = ctx.stream().expect("stream");
+        let kernels = Exl3MoeKernels::load(&ctx).expect("load EXL3 kernels");
+        let (dims, inter, experts, rows) = (256usize, 256usize, 2usize, 3usize);
+        let k2 = 6usize;
+        let t_elems = (dims / 16) * (inter / 16) * (k2 * 8);
+
+        let mut gt = Vec::new();
+        let mut ut = Vec::new();
+        let mut dt = Vec::new();
+        let mut suh_g = Vec::new();
+        let mut svh_g = Vec::new();
+        let mut suh_u = Vec::new();
+        let mut svh_u = Vec::new();
+        let mut suh_d = Vec::new();
+        let mut svh_d = Vec::new();
+        for e in 0..experts {
+            let mk = |seed: usize| -> Vec<u16> {
+                (0..t_elems)
+                    .map(|i| (((i.wrapping_mul(1103515245) ^ seed.wrapping_mul(2654435761)) >> 8) & 0xFFFF) as u16)
+                    .collect()
+            };
+            gt.push(mk(10 + e * 7));
+            ut.push(mk(20 + e * 7));
+            dt.push(mk(30 + e * 7));
+            suh_g.push((0..dims).map(|i| make_f16_scale(i + e)).collect::<Vec<_>>());
+            svh_g.push((0..inter).map(|i| make_f16_scale(i + 1 + e)).collect::<Vec<_>>());
+            suh_u.push((0..dims).map(|i| make_f16_scale(i + 2 + e)).collect::<Vec<_>>());
+            svh_u.push((0..inter).map(|i| make_f16_scale(i + 3 + e)).collect::<Vec<_>>());
+            suh_d.push((0..inter).map(|i| make_f16_scale(i + 4 + e)).collect::<Vec<_>>());
+            svh_d.push((0..dims).map(|i| make_f16_scale(i + 5 + e)).collect::<Vec<_>>());
+        }
+
+        let upload_u16 = |data: &[u16]| -> DeviceBuf {
+            let b = ctx.alloc_device(data.len() * 2).unwrap();
+            unsafe { stream.htod_async(b.ptr(), data.as_ptr() as *const u8, data.len() * 2).unwrap() };
+            b
+        };
+        let gt_bufs: Vec<_> = gt.iter().map(|v| upload_u16(v)).collect();
+        let ut_bufs: Vec<_> = ut.iter().map(|v| upload_u16(v)).collect();
+        let dt_bufs: Vec<_> = dt.iter().map(|v| upload_u16(v)).collect();
+        let up_ptrs = |bs: &[DeviceBuf]| -> DeviceBuf {
+            let ps: Vec<u64> = bs.iter().map(|b| b.ptr()).collect();
+            let d = ctx.alloc_device(ps.len() * 8).unwrap();
+            unsafe { stream.htod_async(d.ptr(), ps.as_ptr() as *const u8, ps.len() * 8).unwrap() };
+            d
+        };
+        let d_gtp = up_ptrs(&gt_bufs);
+        let d_utp = up_ptrs(&ut_bufs);
+        let d_dtp = up_ptrs(&dt_bufs);
+        let d_k2 = {
+            let ks = vec![k2 as i32; experts];
+            let d = ctx.alloc_device(ks.len() * 4).unwrap();
+            unsafe { stream.htod_async(d.ptr(), ks.as_ptr() as *const u8, ks.len() * 4).unwrap() };
+            d
+        };
+        let flat = |vv: &[Vec<u16>]| -> DeviceBuf {
+            let f: Vec<u16> = vv.iter().flat_map(|v| v.iter().copied()).collect();
+            upload_u16(&f)
+        };
+        let d_suhg = flat(&suh_g);
+        let d_svhg = flat(&svh_g);
+        let d_suhu = flat(&suh_u);
+        let d_svhu = flat(&svh_u);
+        let d_suhd = flat(&suh_d);
+        let d_svhd = flat(&svh_d);
+
+        let view = Exl3ExpertsView {
+            gt_ptrs: d_gtp.ptr(),
+            ut_ptrs: d_utp.ptr(),
+            dt_ptrs: d_dtp.ptr(),
+            k2_g: d_k2.ptr(),
+            k2_u: d_k2.ptr(),
+            k2_d: d_k2.ptr(),
+            suh_g: d_suhg.ptr(),
+            suh_u: d_suhu.ptr(),
+            svh_g: d_svhg.ptr(),
+            svh_u: d_svhu.ptr(),
+            suh_d: d_suhd.ptr(),
+            svh_d: d_svhd.ptr(),
+            experts,
+            dims,
+            inter,
+            swiglu_limit: 0.0,
+            up_limit: 0.0,
+            act_mode: 1,
+            codebook: Codebook::Mul1,
+        };
+
+        let mut x_bf16 = vec![0u16; rows * dims];
+        let mut x_f32 = vec![0.0f32; rows * dims];
+        for i in 0..rows * dims {
+            let v = (((i * 37 + 13) % 41) as f32 - 20.0) * 0.04;
+            let b = f32_to_bf16(v);
+            x_bf16[i] = b;
+            x_f32[i] = f32::from_bits((b as u32) << 16);
+        }
+        let d_x = upload_u16(&x_bf16);
+        let d_out_std = ctx.alloc_device(rows * dims * 4).unwrap();
+        let d_out_reap = ctx.alloc_device(rows * dims * 4).unwrap();
+        stream.memset_d32_async(d_out_std.ptr(), 0, rows * dims).unwrap();
+        stream.memset_d32_async(d_out_reap.ptr(), 0, rows * dims).unwrap();
+
+        let pair_row = [0i32, 1, 2, 0, 2];
+        let pair_slot = [0i32, 0, 0, 1, 1];
+        let pair_wt = [0.6f32, 1.0, 0.25, 0.4, 0.75];
+        let tile_slot = [0i32, 1];
+        let tile_off = [0i32, 3];
+        let tile_cnt = [3i32, 2];
+
+        let mut sc = Exl3PrefillScratch::alloc(&ctx, 16, 4, dims, inter).unwrap();
+        kernels
+            .run_prefill_wave(
+                &stream, &view, &mut sc, 0, d_x.ptr(), dims, d_out_std.ptr(),
+                &pair_row, &pair_slot, &pair_wt, &tile_slot, &tile_off, &tile_cnt,
+            )
+            .unwrap();
+        let mut l2s = Vec::new();
+        let mut mxs = Vec::new();
+        kernels
+            .run_prefill_wave_reap(
+                &ctx, &stream, &view, &mut sc, 1, d_x.ptr(), dims, d_out_reap.ptr(),
+                &pair_row, &pair_slot, &pair_wt, &tile_slot, &tile_off, &tile_cnt,
+                &mut l2s, &mut mxs,
+            )
+            .unwrap();
+
+        let mut out_std = vec![0.0f32; rows * dims];
+        let mut out_reap = vec![0.0f32; rows * dims];
+        unsafe {
+            stream.dtoh_async(out_std.as_mut_ptr() as *mut u8, d_out_std.ptr(), rows * dims * 4).unwrap();
+            stream.dtoh_async(out_reap.as_mut_ptr() as *mut u8, d_out_reap.ptr(), rows * dims * 4).unwrap();
+        }
+        stream.synchronize().unwrap();
+        for i in 0..rows * dims {
+            assert!((out_std[i] - out_reap[i]).abs() <= 1e-5, "output diff at {i}: {} vs {}", out_std[i], out_reap[i]);
+        }
+
+        // Verify exact unweighted L2 norm and max activation against CPU FP64 EXL3 reference.
+        let as_bytes = |v: &[u16]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }
+        };
+        for p in 0..pair_row.len() {
+            let r = pair_row[p] as usize;
+            let e = pair_slot[p] as usize;
+            let y = reference_exl3_expert_mlp_cb(
+                &x_f32[r * dims..(r + 1) * dims],
+                as_bytes(&gt[e]),
+                as_bytes(&ut[e]),
+                as_bytes(&dt[e]),
+                k2,
+                k2,
+                k2,
+                &suh_g[e],
+                &suh_u[e],
+                &svh_g[e],
+                &svh_u[e],
+                &suh_d[e],
+                &svh_d[e],
+                dims,
+                inter,
+                0.0,
+                Exl3Codebook::Mul1,
+            );
+            let ref_l2 = y.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt() as f32;
+            let ref_max = y.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (l2s[p] - ref_l2).abs() <= 1e-2 * ref_l2.max(1e-3) + 1e-4,
+                "pair {p} L2 mismatch: gpu={} ref={ref_l2}",
+                l2s[p]
+            );
+            assert!(
+                (mxs[p] - ref_max).abs() <= 1e-2 * ref_max.abs().max(1e-3) + 1e-4,
+                "pair {p} max mismatch: gpu={} ref={ref_max}",
+                mxs[p]
+            );
+        }
     }
 }
 

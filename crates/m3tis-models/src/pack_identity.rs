@@ -71,7 +71,22 @@ pub(crate) fn check_meta(meta: &JsonVal, catalog: &PackCatalog) -> std::result::
             catalog.layers, catalog.experts_per_layer
         ));
     }
-    if bytes != catalog.file_bytes {
+    if catalog.has_pruned() {
+        if catalog.file_bytes >= bytes {
+            return Err(format!(
+                "pruned pack size {} bytes is not smaller than source bundle pack {bytes} bytes",
+                catalog.file_bytes
+            ));
+        }
+        if let Some(prov) = catalog.pruned_provenance {
+            if prov.src_file_bytes != bytes {
+                return Err(format!(
+                    "pruned pack source size {} bytes disagrees with bundle {bytes} bytes",
+                    prov.src_file_bytes
+                ));
+            }
+        }
+    } else if bytes != catalog.file_bytes {
         return Err(format!("bundle expects a {bytes}-byte pack, found {} bytes", catalog.file_bytes));
     }
     if k2.len() != catalog.entries.len() * 3 {
@@ -82,6 +97,9 @@ pub(crate) fn check_meta(meta: &JsonVal, catalog: &PackCatalog) -> std::result::
         ));
     }
     for (e, want) in catalog.entries.iter().zip(k2.chunks_exact(3)) {
+        if e.is_pruned() {
+            continue;
+        }
         for (j, (c, w)) in e.components.iter().zip(want).enumerate() {
             if w.as_f64() != Some(c.k2 as f64) {
                 return Err(format!(
@@ -108,18 +126,80 @@ pub(crate) fn check_sample(meta: &JsonVal, catalog: &PackCatalog, pack: &Path) -
         return Err(format!("m3tis_pack_sample_stride {stride} / m3tis_pack_sample_bytes {bytes} out of range"));
     }
     let f = File::open(pack).map_err(|e| format!("cannot open {}: {e}", pack.display()))?;
-    let mut h = Sha256::new();
+    let mut h_orig = Sha256::new();
+    let mut h_live = Sha256::new();
     let mut buf = vec![0u8; bytes];
-    let components = catalog.entries.iter().flat_map(|e| e.components.iter());
-    for c in components.step_by(stride) {
+    let mut pruned_sampled = false;
+    let mut live_comp_idx = 0usize;
+    let need_live_hash = catalog.has_pruned();
+    for (comp_idx, c) in catalog
+        .entries
+        .iter()
+        .flat_map(|e| e.components.iter())
+        .enumerate()
+    {
+        let in_orig_sample = comp_idx % stride == 0;
+        let in_live_sample = if c.len > 0 {
+            let take = need_live_hash && (live_comp_idx % stride == 0);
+            live_comp_idx += 1;
+            take
+        } else {
+            if in_orig_sample {
+                pruned_sampled = true;
+            }
+            false
+        };
+        if c.len == 0 || (!in_orig_sample && !in_live_sample) {
+            continue;
+        }
         let n = c.len.min(bytes);
-        f.read_exact_at(&mut buf[..n], c.offset).map_err(|e| format!("cannot read {}: {e}", pack.display()))?;
-        h.update(&buf[..n]);
+        f.read_exact_at(&mut buf[..n], c.offset)
+            .map_err(|e| format!("cannot read {}: {e}", pack.display()))?;
+        if in_orig_sample {
+            h_orig.update(&buf[..n]);
+        }
+        if in_live_sample {
+            h_live.update(&buf[..n]);
+        }
     }
-    let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if got != want {
+    let got_orig_raw = h_orig.finalize();
+    let got_orig: String = got_orig_raw.iter().map(|b| format!("{b:02x}")).collect();
+    if !pruned_sampled && got_orig != want {
         return Err(format!(
-            "{} content differs from the pack this bundle was built with (sampled SHA-256 {got}, expected {want})",
+            "{} content differs from the pack this bundle was built with (sampled SHA-256 {got_orig}, expected {want})",
+            pack.display()
+        ));
+    }
+    if !catalog.has_pruned() || (!pruned_sampled && catalog.pruned_provenance.is_none()) {
+        return Ok(());
+    }
+    let prov = catalog.pruned_provenance.ok_or_else(|| {
+        format!(
+            "{} has pruned sampled components and lacks source pack provenance metadata; rebuild it with `m3tis reap prune`",
+            pack.display()
+        )
+    })?;
+    if prov.sample_stride as usize != stride || prov.sample_bytes as usize != bytes {
+        return Err(format!(
+            "{} provenance sample params ({}, {}) do not match bundle ({stride}, {bytes})",
+            pack.display(),
+            prov.sample_stride,
+            prov.sample_bytes
+        ));
+    }
+    let src_hex: String = prov.src_sample_sha256.iter().map(|b| format!("{b:02x}")).collect();
+    if src_hex != want {
+        return Err(format!(
+            "{} content differs from the pack this bundle was built with (source sampled SHA-256 {src_hex}, expected {want})",
+            pack.display()
+        ));
+    }
+    let got_live_raw = h_live.finalize();
+    if got_live_raw != prov.live_sample_sha256 {
+        let got_live: String = got_live_raw.iter().map(|b| format!("{b:02x}")).collect();
+        let live_hex: String = prov.live_sample_sha256.iter().map(|b| format!("{b:02x}")).collect();
+        return Err(format!(
+            "{} live sampled bytes were modified (sampled SHA-256 {got_live}, expected {live_hex})",
             pack.display()
         ));
     }
