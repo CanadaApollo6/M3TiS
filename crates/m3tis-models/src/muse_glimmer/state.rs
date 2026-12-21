@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 /// Maximum prompt rows processed per prefill chunk (also bounds SWA ring safety margin).
 pub const MAX_PREFILL_CHUNK: usize = 128;
-/// Maximum rows verified in one DFlash-2 speculative verification pass (`1 + 15 = 16`).
-pub const MAX_VERIFY_ROWS: usize = 16;
+/// Maximum rows verified in one speculative pass (`1 + 15 = 16` DFlash-2, up to `1 + 31 = 32`
+/// confidence-gated wide BurstEdit).
+pub const MAX_VERIFY_ROWS: usize = 32;
 
 pub struct SwaRingKv {
     pub ring_k: DeviceBuf, // [ring_cap, kv_dim] bf16

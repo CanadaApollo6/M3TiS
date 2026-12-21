@@ -19,6 +19,8 @@ pub const MG_ARGMAX_PARTS: usize = 128;
 pub struct Fq4Weight {
     pub qdata: DeviceBuf,
     pub scales: DeviceBuf,
+    /// Derived half2[K / 256, N] for W4A8 verify. Embeddings and W4A16 omit it.
+    pub sc_off_gm: Option<DeviceBuf>,
     pub n: usize,
     pub k: usize,
 }
@@ -26,7 +28,7 @@ pub struct Fq4Weight {
 impl Fq4Weight {
     #[inline]
     pub fn vram_bytes(&self) -> usize {
-        self.qdata.len() + self.scales.len()
+        self.qdata.len() + self.scales.len() + self.sc_off_gm.as_ref().map_or(0, DeviceBuf::len)
     }
 }
 
@@ -60,10 +62,13 @@ impl ActI8Scratch {
 pub struct MuseGlimmerKernels {
     _module: CudaModule,
     zip_fq4_scales: CudaFunction,
+    transpose_fq4_scales: CudaFunction,
     embed_fq4: CudaFunction,
     quant_act_i8: CudaFunction,
     fq4_w4a8_gemv: CudaFunction,
+    fq4_w4a8_tc16_bn32: CudaFunction,
     fq4_w4a8_tc16: CudaFunction,
+    fq4_w4a8_tc32: CudaFunction,
     fq4_w4a8_tc64: CudaFunction,
     fq4_w4a16_gemv: CudaFunction,
     fq4_w4a16_tc16: CudaFunction,
@@ -86,14 +91,49 @@ pub struct MuseGlimmerKernels {
     rmsnorm_weightless_bf16: CudaFunction,
 }
 
+// Three stages of INT8 activations, packed Q4 weights, and half2 metadata.
+const fn verify_smem(bm: u32, bn: u32) -> u32 {
+    3 * (bm * 256 + bn * 128 + bn * 4)
+}
+
+// TC32 exceeds the default 48 KiB. Opt in once, before any graph capture.
+fn load_tc32(module: &CudaModule) -> Result<CudaFunction> {
+    const MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
+    type SetAttribute = unsafe extern "C" fn(crate::CuFunction, i32, i32) -> crate::CuResult;
+    unsafe extern "C" {
+        fn dlclose(handle: *mut c_void) -> i32;
+    }
+    let kernel = module.function("m3tis_mg_fq4_w4a8_tc32")?;
+    unsafe {
+        let lib = crate::dlopen(c"libcuda.so.1".as_ptr(), crate::RTLD_LAZY);
+        if lib.is_null() {
+            return Err(crate::CudaError {
+                op: "dlopen",
+                code: -1,
+                msg: "failed to open libcuda.so.1".into(),
+            });
+        }
+        let set_attr = crate::load_sym::<SetAttribute>(lib, "cuFuncSetAttribute");
+        let result = set_attr.map(|set| {
+            set(kernel.raw, MAX_DYNAMIC_SHARED_SIZE_BYTES, verify_smem(32, 64) as i32)
+        });
+        dlclose(lib);
+        module.ctx.api.check(result?, "cuFuncSetAttribute")?;
+    }
+    Ok(kernel)
+}
+
 impl MuseGlimmerKernels {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = ctx.load_module(MUSE_GLIMMER_CUBIN)?;
         Ok(Self {
             zip_fq4_scales: module.function("m3tis_mg_zip_fq4_scales")?,
+            transpose_fq4_scales: module.function("m3tis_mg_transpose_fq4_scales")?,
             embed_fq4: module.function("m3tis_mg_embed_fq4")?,
             quant_act_i8: module.function("m3tis_mg_quant_act_i8")?,
             fq4_w4a8_gemv: module.function("m3tis_mg_fq4_w4a8_gemv")?,
+            fq4_w4a8_tc16_bn32: module.function("m3tis_mg_fq4_w4a8_tc16_bn32")?,
+            fq4_w4a8_tc32: load_tc32(&module)?,
             fq4_w4a8_tc16: module.function("m3tis_mg_fq4_w4a8_tc16")?,
             fq4_w4a8_tc64: module.function("m3tis_mg_fq4_w4a8_tc64")?,
             fq4_w4a16_gemv: module.function("m3tis_mg_fq4_w4a16_gemv")?,
@@ -142,6 +182,35 @@ impl MuseGlimmerKernels {
             self.zip_fq4_scales
                 .launch((total.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
         }
+    }
+
+    /// Build the verify layout on the weight upload stream, outside graph capture.
+    pub fn transpose_fq4_scales(&self, stream: &Stream, w: &mut Fq4Weight) -> Result<()> {
+        let groups = w.k / 256;
+        assert!(w.n > 0 && groups > 0 && w.k % 256 == 0);
+        assert_eq!(w.scales.len(), w.n * groups * 4);
+        let gm = w.scales.ctx.alloc_device(w.scales.len())?;
+        let mut src = w.scales.ptr();
+        let mut dst = gm.ptr();
+        let mut n = w.n as i32;
+        let mut g = groups as i32;
+        let mut args = [
+            &mut src as *mut _ as *mut c_void,
+            &mut dst as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut g as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.transpose_fq4_scales.launch(
+                (w.n.div_ceil(32) as u32, groups.div_ceil(32) as u32, 1),
+                (32, 8, 1),
+                0,
+                stream,
+                &mut args,
+            )?;
+        }
+        w.sc_off_gm = Some(gm);
+        Ok(())
     }
 
     /// Gather `rows` token embeddings directly from GPU `Fq4Weight` `[vocab_size, H]`.
@@ -226,7 +295,7 @@ impl MuseGlimmerKernels {
     }
 
     /// Exact QAD `W4A8` linear projection using pre-quantized `ActI8Scratch` activations.
-    /// Automatically dispatches `__dp4a` GEMV (`rows == 1`), `m16n8k32` INT8 TC16 (`2..=31`), or TC64 (`>= 32`).
+    /// Dispatch GEMV for one row, TC16/TC32 for verify, and TC64 for prefill or row-major-only weights.
     #[allow(clippy::too_many_arguments)]
     pub fn fq4_linear_w4a8(
         &self,
@@ -245,19 +314,29 @@ impl MuseGlimmerKernels {
         if rows == 0 || n_rows == 0 {
             return Ok(());
         }
-        assert!(n_offset + n_rows <= w.n && w.k % 256 == 0);
+        assert!(n_offset <= w.n && n_rows <= w.n - n_offset && w.k > 0 && w.k % 256 == 0);
+        assert!(rows <= act.max_rows && w.k <= act.max_k && out_stride >= n_rows);
+        let (kernel, bm, bn, threads, smem, mut sc) = match (rows, &w.sc_off_gm) {
+            (1, _) => (&self.fq4_w4a8_gemv, 1, 4, 128, 0, w.scales.ptr()),
+            (2..=16, Some(gm)) if n_rows < 8192 => {
+                (&self.fq4_w4a8_tc16_bn32, 16, 32, 128, verify_smem(16, 32), gm.ptr())
+            }
+            (2..=16, Some(gm)) => (&self.fq4_w4a8_tc16, 16, 64, 128, verify_smem(16, 64), gm.ptr()),
+            (17..=32, Some(gm)) => (&self.fq4_w4a8_tc32, 32, 64, 256, verify_smem(32, 64), gm.ptr()),
+            _ => (&self.fq4_w4a8_tc64, 64, 64, 256, 0, w.scales.ptr()),
+        };
         let mut xi8 = act.x_i8.ptr();
         let mut asc = act.act_scale.ptr();
         let mut gsum = act.grp_sum.ptr();
         let mut qd = w.qdata.ptr();
-        let mut sc = w.scales.ptr();
+        let mut scale_stride = w.n as i32;
         let mut os_i = out_stride as i32;
         let mut rows_i = rows as i32;
         let mut n_i = n_rows as i32;
         let mut k_i = w.k as i32;
         let mut noff_i = n_offset as i32;
         let mut f32_i = i32::from(out_f32);
-        let mut args: [*mut c_void; 14] = [
+        let mut args: [*mut c_void; 15] = [
             &mut xi8 as *mut _ as *mut c_void,
             &mut asc as *mut _ as *mut c_void,
             &mut gsum as *mut _ as *mut c_void,
@@ -272,33 +351,17 @@ impl MuseGlimmerKernels {
             &mut f32_i as *mut _ as *mut c_void,
             &mut out_mult as *mut _ as *mut c_void,
             &mut softcap as *mut _ as *mut c_void,
+            &mut scale_stride as *mut _ as *mut c_void,
         ];
+        let argc = if smem == 0 { 14 } else { 15 };
         unsafe {
-            if rows == 1 {
-                self.fq4_w4a8_gemv.launch(
-                    (n_rows.div_ceil(4) as u32, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    stream,
-                    &mut args,
-                )
-            } else if rows < 32 {
-                self.fq4_w4a8_tc16.launch(
-                    (n_rows.div_ceil(64) as u32, rows.div_ceil(16) as u32, 1),
-                    (128, 1, 1),
-                    0,
-                    stream,
-                    &mut args,
-                )
-            } else {
-                self.fq4_w4a8_tc64.launch(
-                    (n_rows.div_ceil(64) as u32, rows.div_ceil(64) as u32, 1),
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    &mut args,
-                )
-            }
+            kernel.launch(
+                (n_rows.div_ceil(bn) as u32, rows.div_ceil(bm) as u32, 1),
+                (threads, 1, 1),
+                smem,
+                stream,
+                &mut args[..argc],
+            )
         }
     }
 
@@ -1121,7 +1184,51 @@ mod tests {
             stream.htod_async(scales.ptr(), zipped.as_ptr(), zipped.len()).unwrap();
         }
         stream.synchronize().unwrap();
-        (Fq4Weight { qdata, scales, n, k }, q_nibbles, scales_f16, offsets_f16)
+        (Fq4Weight { qdata, scales, sc_off_gm: None, n, k }, q_nibbles, scales_f16, offsets_f16)
+    }
+
+    #[test]
+    fn muse_glimmer_verify_graph_matches_row_major_bits() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let mg = MuseGlimmerKernels::load(&ctx).unwrap();
+        let mut seed = 42;
+        for (n, k, rows) in [(8192, 256, 2), (67, 512, 16), (132, 1280, 24), (8196, 1024, 16)] {
+            let (mut w, ..) = make_fq4_weight(&ctx, &stream, n, k, &mut seed);
+            let act = ActI8Scratch::alloc(&ctx, rows, k).unwrap();
+            let x: Vec<_> = (0..rows * k).map(|_| f32_to_bf16(lcg(&mut seed))).collect();
+            let input = ctx.alloc_device(x.len() * 2).unwrap();
+            let out = ctx.alloc_device(rows * n * 4).unwrap();
+            unsafe {
+                stream.htod_async(input.ptr(), x.as_ptr().cast(), input.len()).unwrap();
+            }
+            mg.quant_act_i8(&stream, input.ptr(), k, &act, rows, k).unwrap();
+            let project = |weight: &Fq4Weight| {
+                mg.fq4_linear_w4a8(&stream, &act, weight, out.ptr(), n, rows, 0, n, true, 1.0, 0.0)
+                    .unwrap();
+            };
+            let read = || {
+                let mut bits = vec![0u32; rows * n];
+                unsafe {
+                    stream.dtoh_async(bits.as_mut_ptr().cast(), out.ptr(), out.len()).unwrap();
+                }
+                stream.synchronize().unwrap();
+                bits
+            };
+            project(&w);
+            let expected = read();
+            mg.transpose_fq4_scales(&stream, &mut w).unwrap();
+            stream.begin_capture().unwrap();
+            project(&w);
+            let graph = stream.end_capture_instantiate().unwrap();
+            for _ in 0..2 {
+                stream.memset_d32_async(out.ptr(), u32::MAX, rows * n).unwrap();
+                graph.launch(&stream).unwrap();
+                for (i, (a, b)) in expected.iter().zip(read()).enumerate() {
+                    assert_eq!(*a, b, "M={rows} N={n} K={k} index={i}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1131,17 +1238,18 @@ mod tests {
         let mg = MuseGlimmerKernels::load(&ctx).expect("load muse_glimmer_ops");
         let mut seed = 0x1234_5678_9abc_def0u64;
 
-        // 1. W4A8 (`gemv` rows=1, `tc16` rows=16, `tc64` rows=73) + W4A16 (`gemv` rows=1, `tc16` rows=16)
+        // 1. W4A8 GEMV, both verify tile heights, and prefill + W4A16 GEMV and TC16
         //    with non-power-of-2 N=131, K=768 (3 groups of 256), n_offset=17, softcap=20.0!
         let full_n = 160usize;
         let n_offset = 17usize;
         let n_rows = 131usize;
         let k = 768usize;
         let groups = k / 256;
-        let (w, q_nib, sc_h, off_h) = make_fq4_weight(&ctx, &stream, full_n, k, &mut seed);
+        let (mut w, q_nib, sc_h, off_h) = make_fq4_weight(&ctx, &stream, full_n, k, &mut seed);
+        mg.transpose_fq4_scales(&stream, &mut w).unwrap();
         let scratch = ActI8Scratch::alloc(&ctx, 128, k).unwrap();
 
-        for &rows in &[1usize, 16, 73] {
+        for &rows in &[1usize, 7, 16, 17, 32, 73] {
             let mut x_bf16 = vec![0u16; rows * k];
             for v in &mut x_bf16 {
                 *v = f32_to_bf16(lcg(&mut seed) * 2.5);
@@ -1215,7 +1323,7 @@ mod tests {
             );
 
             // Also test W4A16 on rows=1 and rows=16
-            if rows <= 16 {
+            if rows == 1 || rows == 16 {
                 mg.fq4_linear_w4a16(
                     &stream, d_x.ptr(), k, &w, d_out.ptr(), n_rows, rows, n_offset, n_rows, true, out_mult, softcap,
                 )
@@ -1741,7 +1849,8 @@ mod tests {
             stream.htod_async(d_sb.ptr(), zip_big.as_ptr(), zip_big.len()).unwrap();
             stream.htod_async(d_xb.ptr(), x_big.as_ptr() as *const u8, x_big.len() * 2).unwrap();
         }
-        let w_big = Fq4Weight { qdata: d_qb, scales: d_sb, n: n_big, k: k_big };
+        let mut w_big = Fq4Weight { qdata: d_qb, scales: d_sb, sc_off_gm: None, n: n_big, k: k_big };
+        mg.transpose_fq4_scales(&stream, &mut w_big).unwrap();
         mg.quant_act_i8(&stream, d_xb.ptr(), k_big, &act_big, 64, k_big).unwrap();
         mg.fq4_linear_w4a8(&stream, &act_big, &w_big, d_ob1.ptr(), n_big, 1, 0, n_big, true, 1.0, 0.0).unwrap();
         mg.fq4_linear_w4a8(&stream, &act_big, &w_big, d_ob16.ptr(), n_big, 16, 0, n_big, true, 1.0, 0.0).unwrap();

@@ -1,7 +1,7 @@
 //! Zero-repack `fractional_q4` (gs=256) GPU weight loader for Muse-Glimmer-1.5 and its DFlash-2 assistant.
 
 use super::config::MuseGlimmerConfig;
-use m3tis_cuda::muse_glimmer::Fq4Weight;
+use m3tis_cuda::muse_glimmer::{Fq4Weight, MuseGlimmerKernels};
 use m3tis_cuda::{CudaContext, DeviceBuf, Stream};
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::safetensors::SafetensorsIndex;
@@ -192,6 +192,7 @@ pub(crate) fn load_fq4_stacked(
     Ok(Fq4Weight {
         qdata,
         scales,
+        sc_off_gm: None,
         n: total_n,
         k,
     })
@@ -241,6 +242,16 @@ impl MuseGlimmerWeights {
         st: &SafetensorsIndex,
         cfg: &MuseGlimmerConfig,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::load_with_verify(ctx, stream, st, cfg, None)
+    }
+
+    pub(super) fn load_with_verify(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        st: &SafetensorsIndex,
+        cfg: &MuseGlimmerConfig,
+        w4a8: Option<&MuseGlimmerKernels>,
+    ) -> Result<Self, Box<dyn Error>> {
         let t0 = Instant::now();
         let wp = &cfg.weight_prefix;
         let h = cfg.hidden_size;
@@ -257,7 +268,7 @@ impl MuseGlimmerWeights {
             .into());
         }
         let norm = load_bf16_buf(ctx, stream, st, &format!("{wp}.norm.weight"), h)?;
-        let lm_head = load_fq4_weight(ctx, stream, st, "lm_head")?;
+        let mut lm_head = load_fq4_weight(ctx, stream, st, "lm_head")?;
         if lm_head.n != cfg.vocab_size || lm_head.k != h {
             return Err(format!(
                 "lm_head shape [{}, {}] != expected [{}, {h}]",
@@ -266,6 +277,9 @@ impl MuseGlimmerWeights {
             .into());
         }
 
+        if let Some(mg) = w4a8 {
+            mg.transpose_fq4_scales(stream, &mut lm_head)?;
+        }
         let mut vram_bytes = embed_tokens.vram_bytes() + norm.len() + lm_head.vram_bytes();
         let mut layers = Vec::with_capacity(cfg.num_layers);
 
@@ -339,7 +353,7 @@ impl MuseGlimmerWeights {
                 .into());
             }
 
-            let lw = MuseGlimmerLayerWeights {
+            let mut lw = MuseGlimmerLayerWeights {
                 input_layernorm,
                 post_attention_layernorm,
                 pre_feedforward_layernorm,
@@ -349,6 +363,11 @@ impl MuseGlimmerWeights {
                 gate_up_proj,
                 down_proj,
             };
+            if let Some(mg) = w4a8 {
+                for w in [&mut lw.qkvg_proj, &mut lw.o_proj, &mut lw.gate_up_proj, &mut lw.down_proj] {
+                    mg.transpose_fq4_scales(stream, w)?;
+                }
+            }
             vram_bytes += lw.vram_bytes();
             layers.push(lw);
         }

@@ -25,6 +25,10 @@ use crate::engine::{
     ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch,
 };
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
+use crate::ngram_index::{
+    DraftSource, FlatNgramIndex, HybridDraftDecision, MIN_AGREE_TOKENS,
+    fuse_lookup_and_model_draft,
+};
 use crate::vision::{
     detect_vision_spec_from_loaded, encode_images_on_demand, validate_vision_spans, EncodedImage,
     VisionEmbedSpan, VisionSpanKey, VisionSpec,
@@ -69,6 +73,9 @@ pub struct MuseGlimmerEngine {
     graphs_enabled: bool,
     /// Captured graphs keyed by `(rows, capture_taps, run_argmax)`.
     step_graphs: HashMap<(usize, bool, bool), CudaGraphExec>,
+    /// Per-request intrusive trigram suffix index + warm cursor for hybrid DFlash-2 / BurstEdit.
+    ngram_index: FlatNgramIndex,
+    use_ngram_lookup: bool,
     fwd_opts: ForwardOpts,
     summary: LoadSummary,
 }
@@ -132,9 +139,11 @@ impl MuseGlimmerEngine {
         let use_w4a8 = std::env::var_os("M3TIS_MG_W4A16").is_none();
         let kv_q4 = std::env::var_os("M3TIS_MG_KV_BF16").is_none();
         let graphs_enabled = std::env::var_os("M3TIS_NO_GRAPH").is_none();
+        let use_ngram_lookup = std::env::var_os("M3TIS_DISABLE_NGRAM").is_none();
         let max_ctx = opts.max_ctx.clamp(256, cfg.max_position_embeddings);
 
-        let weights = MuseGlimmerWeights::load(ctx, &stream, &st, &cfg)?;
+        let weights =
+            MuseGlimmerWeights::load_with_verify(ctx, &stream, &st, &cfg, use_w4a8.then_some(&mg))?;
 
         let resolved_drafter_dir = if opts.disable_drafter {
             None
@@ -287,6 +296,8 @@ impl MuseGlimmerEngine {
             use_w4a8,
             graphs_enabled,
             step_graphs: HashMap::new(),
+            ngram_index: FlatNgramIndex::new(),
+            use_ngram_lookup,
             fwd_opts: ForwardOpts::default(),
             summary,
         })
@@ -668,7 +679,7 @@ impl MuseGlimmerEngine {
         Ok(())
     }
 
-    /// Run a small decode or DFlash-2 verify step (`1..=16` tokens), using CUDA Driver Graph when enabled.
+    /// Run a small decode or speculative verify step (`1..=MAX_VERIFY_ROWS` tokens), using CUDA Driver Graph when enabled.
     fn forward_step_rows(
         &mut self,
         tokens: &[i32],
@@ -971,6 +982,28 @@ impl MuseGlimmerEngine {
             .as_ref()
             .map_or(0, |d| d.cfg.block_size.saturating_sub(1))
             .min(MAX_VERIFY_ROWS - 1);
+        let dr_min_ring_cap = self
+            .drafter
+            .as_ref()
+            .map_or(0, DFlashGenDrafter::min_ring_cap);
+        let swa_ring_cap = self
+            .state
+            .swa_kv
+            .first()
+            .map_or(usize::MAX, |s| s.ring_cap);
+        let max_safe_wide_drafts = MAX_VERIFY_ROWS
+            .min(dr_min_ring_cap)
+            .min(swa_ring_cap)
+            .saturating_sub(1);
+        let wide_max_drafts = if use_dflash && self.use_ngram_lookup {
+            req.max_drafts.min(max_safe_wide_drafts)
+        } else {
+            req.max_drafts.min(dr_max_drafts)
+        };
+        if use_dflash && self.use_ngram_lookup {
+            self.ngram_index.clear();
+            self.ngram_index.extend_tokens(prompt);
+        }
 
         // 3. Main decode loop
         'decode: while generated.len() < req.max_tokens {
@@ -987,6 +1020,13 @@ impl MuseGlimmerEngine {
                     .min(ctx_room.saturating_sub(1))
             } else {
                 0
+            };
+            let wide_k = if use_dflash && self.use_ngram_lookup {
+                wide_max_drafts
+                    .min(remaining.saturating_sub(1))
+                    .min(ctx_room.saturating_sub(1))
+            } else {
+                draft_k
             };
 
             if draft_k == 0 {
@@ -1028,6 +1068,10 @@ impl MuseGlimmerEngine {
 
                 self.state.pos = pos0 + 1;
                 self.state.prefix_tokens.push(cur_tok);
+                if use_dflash && self.use_ngram_lookup {
+                    self.ngram_index.record_accepted(0, false);
+                    self.ngram_index.push_token(cur_tok);
+                }
                 self.state.has_logits = !greedy;
                 executed_steps += 1;
 
@@ -1045,56 +1089,103 @@ impl MuseGlimmerEngine {
                 continue;
             }
 
-            // Speculative DFlash-2 round (`1 anchor + draft_k drafts`)
+            // Speculative DFlash-2 + Hybrid FlatNgramIndex / Wide M=32 BurstEdit round
             let base_pos = self.state.pos;
             let t_draft = Instant::now();
-            // Update `d_draft_tok_ids[0] = cur_tok` (4 bytes async upload; `[1..]` already hold `mask_token_id`!).
-            unsafe {
-                *(self.state.h_draft_tok_ids.as_mut_ptr() as *mut i32) = cur_tok;
-                self.stream.htod_async(
-                    self.state.d_draft_tok_ids.ptr(),
-                    self.state.h_draft_tok_ids.as_ptr(),
-                    4,
-                )?;
-            }
+            let lookup = if self.use_ngram_lookup {
+                self.ngram_index.propose(cur_tok, wide_k.max(draft_k))
+            } else {
+                None
+            };
+            // Enter the single wide M=32 CUDA graph strictly on a full 31-token high-confidence
+            // burst (shared `qualifies_wide_burst` predicate, determined solely by history),
+            // skipping the 15-token DFlash-2 draft pass while keeping target tap ingestion synced.
+            let take_wide_burst = wide_k == MAX_VERIFY_ROWS - 1
+                && lookup
+                    .as_ref()
+                    .is_some_and(|lp| lp.qualifies_wide_burst(MAX_VERIFY_ROWS - 1));
 
-            let dr = self.drafter.as_mut().expect("dflash drafter");
-            let mg_ref = &self.mg;
-            let emb_w = &self.weights.embed_tokens;
-            let head_w = &self.weights.lm_head;
-            let d_draft_toks = self.state.d_draft_tok_ids.ptr();
             let h_dim = self.cfg.hidden_size;
             let vocab = self.cfg.vocab_size;
             let eps = self.cfg.rms_norm_eps;
 
-            let (drafts, draft_dists, _slot_probs) = dr.propose_gpu_embed_sampled_with_probs(
-                &self.stream,
-                &self.linear,
-                // Raw un-normed embed_tokens for DFlash-2 (`apply_norm = false`)!
-                |s, dst_x, block| {
-                    mg_ref
-                        .embed_fq4(s, d_draft_toks, emb_w, dst_x, block, eps, false)
-                        .map_err(|e| Box::new(e) as Box<dyn Error>)
-                },
-                // Raw un-scaled, un-softcapped W4A16 lm_head for DFlash-2 (`out_mult=1.0, softcap=0.0`)!
-                |s, hn_ptr, logits_ptr, rows| {
-                    mg_ref
-                        .fq4_linear_w4a16(
-                            s, hn_ptr, h_dim, head_w, logits_ptr, vocab, rows, 0, vocab, true, 1.0, 0.0,
-                        )
-                        .map_err(|e| Box::new(e) as Box<dyn Error>)
-                },
-                cur_tok,
-                base_pos,
-                draft_k,
-                req.conf_threshold,
-                req.temperature,
-                req.top_p,
-                if greedy { None } else { Some(&mut rng) },
-            )?;
+            let (drafts, draft_dists, used_lookup) = if take_wide_burst {
+                let lp = lookup.as_ref().unwrap();
+                let burst_toks = lp.tokens[..MAX_VERIFY_ROWS - 1].to_vec();
+                let burst_dists = if greedy {
+                    Vec::new()
+                } else {
+                    burst_toks
+                        .iter()
+                        .map(|&t| vec![(t as usize, 1.0f64)])
+                        .collect()
+                };
+                (burst_toks, burst_dists, true)
+            } else {
+                // Update `d_draft_tok_ids[0] = cur_tok` (4 bytes async upload; `[1..]` already hold `mask_token_id`!).
+                unsafe {
+                    *(self.state.h_draft_tok_ids.as_mut_ptr() as *mut i32) = cur_tok;
+                    self.stream.htod_async(
+                        self.state.d_draft_tok_ids.ptr(),
+                        self.state.h_draft_tok_ids.as_ptr(),
+                        4,
+                    )?;
+                }
+
+                let dr = self.drafter.as_mut().expect("dflash drafter");
+                let mg_ref = &self.mg;
+                let emb_w = &self.weights.embed_tokens;
+                let head_w = &self.weights.lm_head;
+                let d_draft_toks = self.state.d_draft_tok_ids.ptr();
+
+                let (model_drafts, model_dists, _slot_probs) = dr
+                    .propose_gpu_embed_sampled_with_probs(
+                        &self.stream,
+                        &self.linear,
+                        // Raw un-normed embed_tokens for DFlash-2 (`apply_norm = false`)!
+                        |s, dst_x, block| {
+                            mg_ref
+                                .embed_fq4(s, d_draft_toks, emb_w, dst_x, block, eps, false)
+                                .map_err(|e| Box::new(e) as Box<dyn Error>)
+                        },
+                        // Raw un-scaled, un-softcapped W4A16 lm_head for DFlash-2 (`out_mult=1.0, softcap=0.0`)!
+                        |s, hn_ptr, logits_ptr, rows| {
+                            mg_ref
+                                .fq4_linear_w4a16(
+                                    s, hn_ptr, h_dim, head_w, logits_ptr, vocab, rows, 0, vocab,
+                                    true, 1.0, 0.0,
+                                )
+                                .map_err(|e| Box::new(e) as Box<dyn Error>)
+                        },
+                        cur_tok,
+                        base_pos,
+                        draft_k,
+                        req.conf_threshold,
+                        req.temperature,
+                        req.top_p,
+                        if greedy { None } else { Some(&mut rng) },
+                    )?;
+
+                if self.use_ngram_lookup {
+                    let decision =
+                        fuse_lookup_and_model_draft(lookup.as_ref(), &model_drafts, draft_k);
+                    if decision.source != DraftSource::ModelOnly {
+                        let d_dists = if greedy {
+                            Vec::new()
+                        } else {
+                            build_hybrid_draft_dists(&decision, &model_dists)
+                        };
+                        (decision.tokens, d_dists, true)
+                    } else {
+                        (model_drafts, model_dists, false)
+                    }
+                } else {
+                    (model_drafts, model_dists, false)
+                }
+            };
             spec_stats.draft_secs += t_draft.elapsed().as_secs_f64();
 
-            let drafted = drafts.len().min(draft_k);
+            let drafted = drafts.len().min(wide_k.max(draft_k));
             let mut verify_toks = Vec::with_capacity(1 + drafted);
             verify_toks.push(cur_tok);
             verify_toks.extend_from_slice(&drafts[..drafted]);
@@ -1201,6 +1292,11 @@ impl MuseGlimmerEngine {
                 self.state
                     .prefix_tokens
                     .extend_from_slice(&verify_toks[..committed_rows]);
+                if self.use_ngram_lookup {
+                    self.ngram_index.record_accepted(accepted, used_lookup);
+                    self.ngram_index
+                        .extend_tokens(&verify_toks[..committed_rows]);
+                }
                 if !stop_loop {
                     if let Some(logits_vec) = last_row_logits {
                         self.state.last_logits_f32 = logits_vec;
@@ -1545,6 +1641,35 @@ fn speculative_reject_sample_filtered(
     let last_row = &flat_logits[drafts.len() * vocab..(drafts.len() + 1) * vocab];
     let bonus = sample_logits_filtered(last_row, temperature, top_p, min_p, rng);
     (accepted, bonus)
+}
+
+/// Build lossless per-position draft distributions for a hybrid lookup decision at `T > 0`.
+///
+/// For [`DraftSource::LookupAgreed`], the branch decision was conditioned on the model drafter's
+/// sampled prefix agreeing with the lookup; preserving `model_dists` for that agreed prefix
+/// ensures the unconditional proposal law matches across both branches, while positions past
+/// the agreed prefix (reached only after the prefix is accepted) and history-only strong/wide
+/// lookups safely use exact delta distributions `[(tok, 1.0)]`.
+fn build_hybrid_draft_dists(
+    decision: &HybridDraftDecision,
+    model_dists: &[Vec<(usize, f64)>],
+) -> Vec<Vec<(usize, f64)>> {
+    let keep_model = match decision.source {
+        DraftSource::LookupAgreed => model_dists
+            .len()
+            .min(MIN_AGREE_TOKENS)
+            .min(decision.tokens.len()),
+        _ => 0,
+    };
+    let mut out = Vec::with_capacity(decision.tokens.len());
+    for (i, &tok) in decision.tokens.iter().enumerate() {
+        if i < keep_model {
+            out.push(model_dists[i].clone());
+        } else {
+            out.push(vec![(tok as usize, 1.0f64)]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2589,5 +2714,704 @@ mod tests {
         assert_eq!(run_a3.generated_tokens, run_a1.generated_tokens);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn muse_glimmer_synthetic_wide_m32_burst_edit_and_parity() {
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::temp_dir().join(format!(
+            "m3tis_mg_m32_{}_{}",
+            std::process::id(),
+            splitmix64(0x9e37_79b9) & 0xffff
+        ));
+        let _guard = DirGuard(base.clone());
+        let ckpt = base.join("SynthGlimmerM32-INT4");
+        let asst = base.join("SynthGlimmerM32-INT4-assistant");
+        std::fs::create_dir_all(&ckpt).unwrap();
+        std::fs::create_dir_all(&asst).unwrap();
+
+        let h = 1024usize;
+        let ff = 1536usize;
+        let qh = 8usize;
+        let kvh = 2usize;
+        let hd = 128usize;
+        let q_dim = qh * hd;
+        let kv_dim = kvh * hd;
+        let vocab = 512usize;
+        let n_layers = 4usize;
+        let swin = 64usize; // >= MAX_VERIFY_ROWS so wide M=32 BurstEdit + M=32 DFlash-2 ingest graphs engage!
+
+        std::fs::write(
+            ckpt.join("config.json"),
+            format!(
+                r#"{{
+                  "architectures": ["MuseGlimmerForConditionalGeneration"],
+                  "model_type": "muse_glimmer",
+                  "quantization_config": {{"quant_method": "fractional_q4", "bits": 4, "group_size": 256}},
+                  "text_config": {{
+                    "model_type": "muse_glimmer_text",
+                    "hidden_size": {h},
+                    "intermediate_size": {ff},
+                    "num_hidden_layers": {n_layers},
+                    "num_attention_heads": {qh},
+                    "num_key_value_heads": {kvh},
+                    "head_dim": {hd},
+                    "vocab_size": {vocab},
+                    "max_position_embeddings": 1024,
+                    "sliding_window": {swin},
+                    "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                    "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0],
+                    "rms_norm_eps": 1e-5,
+                    "post_norm_eps": 1e-8,
+                    "qk_scale_factor": 3.87,
+                    "output_multiplier": 0.2,
+                    "final_logit_softcapping": 20.0,
+                    "bos_token_id": 1,
+                    "eos_token_id": [2, 3]
+                  }}
+                }}"#
+            ),
+        )
+        .unwrap();
+
+        fn push_fq4_const(
+            tensors: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+            prefix: &str,
+            n: usize,
+            k: usize,
+            sc_f16: u16,
+            off_f16: u16,
+            q_nib: u8,
+        ) {
+            let groups = k / 256;
+            let byte = (q_nib & 0xF) | ((q_nib & 0xF) << 4);
+            let packed = vec![byte; n * (k / 2)];
+            let mut sc = Vec::with_capacity(n * groups * 2);
+            let mut off = Vec::with_capacity(n * groups * 2);
+            for _ in 0..(n * groups) {
+                sc.extend_from_slice(&sc_f16.to_le_bytes());
+                off.extend_from_slice(&off_f16.to_le_bytes());
+            }
+            tensors.push((format!("{prefix}.weight_packed"), "U8", vec![n, k / 2], packed));
+            tensors.push((format!("{prefix}.weight_scale"), "F16", vec![n, groups], sc));
+            tensors.push((format!("{prefix}.weight_offset"), "F16", vec![n, groups], off));
+        }
+
+        let mut seed = 0x1234_5678u64;
+        let mut tlist: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+        // Positive embeddings + tiny residual deltas -> final RMSNorm output stays ~+1.0 in every dim.
+        push_fq4_const(&mut tlist, "model.language_model.embed_tokens", vocab, h, 0x2400, 0x3800, 1);
+        // Controlled lm_head: row 42 has logit ~+3.17 (strict greedy argmax), row 43 has ~+1.60
+        // (stochastic competitor at T=0.8), all other rows have negative weights.
+        {
+            let groups = h / 256;
+            let mut packed = vec![0x11u8; vocab * (h / 2)];
+            let mut sc = vec![0u8; vocab * groups * 2];
+            let mut off = vec![0u8; vocab * groups * 2];
+            for r in 0..vocab {
+                let (sc_b, off_b) = match r {
+                    42 => (0x2400u16, 0x0000u16), // (1 + 0) * 0.015625 -> logit ~ +3.17
+                    43 => (0x2000u16, 0x0000u16), // (1 + 0) * 0.0078125 -> logit ~ +1.60
+                    _ => (0x2000u16, 0xCC00u16),  // (q - 16) * 0.0078125 < 0 -> negative logit
+                };
+                for g in 0..groups {
+                    let idx = (r * groups + g) * 2;
+                    sc[idx..idx + 2].copy_from_slice(&sc_b.to_le_bytes());
+                    off[idx..idx + 2].copy_from_slice(&off_b.to_le_bytes());
+                }
+                if r != 42 && r != 43 {
+                    for b in 0..(h / 2) {
+                        seed = splitmix64(seed);
+                        packed[r * (h / 2) + b] = (seed & 0xFF) as u8;
+                    }
+                }
+            }
+            tlist.push(("lm_head.weight_packed".to_owned(), "U8", vec![vocab, h / 2], packed));
+            tlist.push(("lm_head.weight_scale".to_owned(), "F16", vec![vocab, groups], sc));
+            tlist.push(("lm_head.weight_offset".to_owned(), "F16", vec![vocab, groups], off));
+        }
+        push_bf16_const(&mut tlist, "model.language_model.norm.weight", vec![h], 1.0);
+        for l in 0..n_layers {
+            let lp = format!("model.language_model.layers.{l}");
+            push_bf16_const(&mut tlist, &format!("{lp}.input_layernorm.weight"), vec![h], 0.0);
+            // Centered post-norm (1 + w = 0.05): preserves real non-zero W4A8 attn/MLP residuals
+            // while keeping x strictly positive so final RMSNorm stays ~+1.0 and argmax == 42.
+            push_bf16_const(&mut tlist, &format!("{lp}.post_attention_layernorm.weight"), vec![h], -0.95);
+            push_bf16_const(&mut tlist, &format!("{lp}.pre_feedforward_layernorm.weight"), vec![h], 0.0);
+            push_bf16_const(&mut tlist, &format!("{lp}.post_feedforward_layernorm.weight"), vec![h], -0.95);
+            push_fq4_synth(&mut tlist, &format!("{lp}.self_attn.q_proj"), q_dim, h, &mut seed);
+            push_fq4_synth(&mut tlist, &format!("{lp}.self_attn.k_proj"), kv_dim, h, &mut seed);
+            push_fq4_synth(&mut tlist, &format!("{lp}.self_attn.v_proj"), kv_dim, h, &mut seed);
+            push_fq4_synth(&mut tlist, &format!("{lp}.self_attn.gate_proj"), q_dim, h, &mut seed);
+            push_fq4_synth(&mut tlist, &format!("{lp}.self_attn.o_proj"), h, q_dim, &mut seed);
+            push_fq4_synth(&mut tlist, &format!("{lp}.mlp.gate_proj"), ff, h, &mut seed);
+            push_fq4_synth(&mut tlist, &format!("{lp}.mlp.up_proj"), ff, h, &mut seed);
+            push_fq4_synth(&mut tlist, &format!("{lp}.mlp.down_proj"), h, ff, &mut seed);
+        }
+        let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tlist
+            .iter()
+            .map(|(n, dt, sh, d)| (n.as_str(), *dt, sh.clone(), d.clone()))
+            .collect();
+        write_safetensors(&ckpt.join("model.safetensors"), &refs);
+
+        std::fs::write(
+            asst.join("config.json"),
+            format!(
+                r#"{{
+                  "architectures": ["DFlash2DraftModel"],
+                  "model_type": "qwen3",
+                  "hidden_size": {h},
+                  "intermediate_size": {ff},
+                  "num_hidden_layers": 2,
+                  "num_attention_heads": {qh},
+                  "num_key_value_heads": {kvh},
+                  "head_dim": {hd},
+                  "vocab_size": {vocab},
+                  "rms_norm_eps": 1e-5,
+                  "rope_parameters": {{"rope_theta": 500000.0, "rope_type": "default"}},
+                  "sliding_window": {swin},
+                  "is_causal": false,
+                  "layer_types": ["sliding_attention", "sliding_attention"],
+                  "dflash_config": {{
+                    "block_size": 8,
+                    "mask_token_id": 500,
+                    "target_layer_ids": [0, 2],
+                    "conv_kernel_size": 2,
+                    "conv_group_size": 16,
+                    "selector_rank": 32,
+                    "selector_top_k": 16
+                  }},
+                  "quantization_config": {{"quant_method": "fractional_q4", "bits": 4, "group_size": 256}}
+                }}"#
+            ),
+        )
+        .unwrap();
+
+        let mut dlist: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+        push_fq4_synth(&mut dlist, "fc", h, 2 * h, &mut seed);
+        push_bf16_const(&mut dlist, "hidden_norm.weight", vec![h], 1.0);
+        push_bf16_const(&mut dlist, "norm.weight", vec![h], 1.0);
+        push_bf16_const(&mut dlist, "candidate_selector.hidden_projection.weight", vec![32, h], 0.01);
+        push_bf16_const(&mut dlist, "candidate_selector.predecessor_codebook", vec![vocab, 32], 0.01);
+        push_bf16_const(&mut dlist, "candidate_selector.successor_codebook", vec![vocab, 32], 0.01);
+        let dyn_dim = 4 * (h / 16);
+        for l in 0..2 {
+            let lp = format!("layers.{l}");
+            push_bf16_const(&mut dlist, &format!("{lp}.input_layernorm.weight"), vec![h], 1.0);
+            push_bf16_const(&mut dlist, &format!("{lp}.post_attention_layernorm.weight"), vec![h], 1.0);
+            push_bf16_const(&mut dlist, &format!("{lp}.self_attn.q_norm.weight"), vec![hd], 1.0);
+            push_bf16_const(&mut dlist, &format!("{lp}.self_attn.k_norm.weight"), vec![hd], 1.0);
+            push_bf16_const(&mut dlist, &format!("{lp}.attention_conv.base_kernel"), vec![2, 2, h], 0.5);
+            push_bf16_const(&mut dlist, &format!("{lp}.attention_conv.kernel_projection.weight"), vec![dyn_dim, h], 0.01);
+            push_bf16_const(&mut dlist, &format!("{lp}.mlp_conv.base_kernel"), vec![2, 2, h], 0.5);
+            push_bf16_const(&mut dlist, &format!("{lp}.mlp_conv.kernel_projection.weight"), vec![dyn_dim, h], 0.01);
+            push_fq4_synth(&mut dlist, &format!("{lp}.self_attn.q_proj"), q_dim, h, &mut seed);
+            push_fq4_synth(&mut dlist, &format!("{lp}.self_attn.k_proj"), kv_dim, h, &mut seed);
+            push_fq4_synth(&mut dlist, &format!("{lp}.self_attn.v_proj"), kv_dim, h, &mut seed);
+            push_fq4_synth(&mut dlist, &format!("{lp}.self_attn.o_proj"), h, q_dim, &mut seed);
+            push_fq4_synth(&mut dlist, &format!("{lp}.mlp.gate_proj"), ff, h, &mut seed);
+            push_fq4_synth(&mut dlist, &format!("{lp}.mlp.up_proj"), ff, h, &mut seed);
+            push_fq4_synth(&mut dlist, &format!("{lp}.mlp.down_proj"), h, ff, &mut seed);
+        }
+        let drefs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = dlist
+            .iter()
+            .map(|(n, dt, sh, d)| (n.as_str(), *dt, sh.clone(), d.clone()))
+            .collect();
+        write_safetensors(&asst.join("model.safetensors"), &drefs);
+
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let opts = LoadOptions {
+            max_ctx: 256,
+            prefix_cache_slots: 2,
+            ..LoadOptions::default()
+        };
+        let mut engine = MuseGlimmerEngine::load(&ctx, &ckpt, &opts).expect("load m32 synth");
+        engine.use_ngram_lookup = true;
+
+        fn mk_req(p: &[i32], max_tokens: usize, max_drafts: usize, temp: f32) -> GenerateRequest<'_> {
+            GenerateRequest {
+                prompt_tokens: p,
+                vision_spans: &[],
+                max_tokens,
+                max_drafts,
+                conf_threshold: 0.0,
+                temperature: temp,
+                top_p: 0.95,
+                min_p: 0.0,
+                seed: 77,
+                fwd_opts: ForwardOpts::default(),
+            }
+        }
+
+        fn dump_live_kv_bytes(eng: &MuseGlimmerEngine) -> Vec<u8> {
+            eng.stream.synchronize().unwrap();
+            let pos = eng.state.pos;
+            let kvh = eng.cfg.num_key_value_heads;
+            let kv_dim = eng.cfg.kv_dim();
+            let swin = eng.cfg.sliding_window;
+            let mut out = Vec::new();
+            let lo = pos.saturating_sub(swin);
+            for swa in &eng.state.swa_kv {
+                let mut rk = vec![0u8; swa.ring_k.len()];
+                let mut rv = vec![0u8; swa.ring_v.len()];
+                unsafe {
+                    eng.stream.dtoh_async(rk.as_mut_ptr(), swa.ring_k.ptr(), rk.len()).unwrap();
+                    eng.stream.dtoh_async(rv.as_mut_ptr(), swa.ring_v.ptr(), rv.len()).unwrap();
+                }
+                eng.stream.synchronize().unwrap();
+                let row_bytes = kv_dim * 2;
+                for p in lo..pos {
+                    let s = p % swa.ring_cap;
+                    out.extend_from_slice(&rk[s * row_bytes..(s + 1) * row_bytes]);
+                    out.extend_from_slice(&rv[s * row_bytes..(s + 1) * row_bytes]);
+                }
+            }
+            for gkv in &eng.state.global_kv {
+                assert!(gkv.kv_q4);
+                let q_bytes = pos * kvh * 64;
+                let s_bytes = pos * kvh * 16;
+                let mut kc = vec![0u8; q_bytes];
+                let mut vc = vec![0u8; q_bytes];
+                let mut ks = vec![0u8; s_bytes];
+                let mut vs = vec![0u8; s_bytes];
+                unsafe {
+                    eng.stream.dtoh_async(kc.as_mut_ptr(), gkv.k_cache.ptr(), q_bytes).unwrap();
+                    eng.stream.dtoh_async(vc.as_mut_ptr(), gkv.v_cache.ptr(), q_bytes).unwrap();
+                    eng.stream.dtoh_async(ks.as_mut_ptr(), gkv.k_scales_ptr(), s_bytes).unwrap();
+                    eng.stream.dtoh_async(vs.as_mut_ptr(), gkv.v_scales_ptr(), s_bytes).unwrap();
+                }
+                eng.stream.synchronize().unwrap();
+                out.extend_from_slice(&kc);
+                out.extend_from_slice(&vc);
+                out.extend_from_slice(&ks);
+                out.extend_from_slice(&vs);
+            }
+            out
+        }
+
+        // 0. S3 cap check: explicit `max_drafts = 7` MUST NOT widen to M=32!
+        let mut copy_prompt: Vec<i32> = (10..22).collect();
+        copy_prompt.extend(std::iter::repeat(42).take(68));
+        copy_prompt.extend(10..22);
+        let serial_full = engine
+            .generate_stream(&mk_req(&copy_prompt, 66, 0, 0.0), &mut |_| true)
+            .expect("serial full");
+        assert!(serial_full.generated_tokens.iter().all(|&t| t == 42));
+        let serial_full_kv = dump_live_kv_bytes(&engine);
+
+        let capped = engine
+            .generate_stream(&mk_req(&copy_prompt, 66, 7, 0.0), &mut |_| true)
+            .expect("capped max_drafts=7");
+        assert_eq!(capped.generated_tokens, serial_full.generated_tokens);
+        assert!(
+            !engine.step_graphs.contains_key(&(MAX_VERIFY_ROWS, true, true)),
+            "explicit max_drafts=7 must NOT widen to M=32"
+        );
+
+        // 1. Full 31/31 wide burst (rows=32 target graph + m=32 DFlash-2 tap ingest graph + exact KV bytes!)
+        let burst_full = engine
+            .generate_stream(&mk_req(&copy_prompt, 66, 31, 0.0), &mut |_| true)
+            .expect("wide m32 full burst");
+        assert_eq!(burst_full.generated_tokens, serial_full.generated_tokens);
+        assert_eq!(
+            dump_live_kv_bytes(&engine),
+            serial_full_kv,
+            "full M=32 wide burst live SWA+Global KV bytes must match serial exactly"
+        );
+        assert!(
+            engine.step_graphs.contains_key(&(MAX_VERIFY_ROWS, true, true)),
+            "expected wide M=32 greedy verify graph capture"
+        );
+        assert!(
+            engine.drafter.as_ref().unwrap().has_ingest_graph_rows(MAX_VERIFY_ROWS),
+            "expected M=32 DFlash-2 tap ingest graph capture"
+        );
+        // 1st token from prefill + 2 full 32-token rounds (31 accepted + 1 bonus each) + 1 serial tail = 66!
+        assert!(
+            burst_full.spec_stats.total_accepted >= 62 && burst_full.spec_stats.rounds <= 3,
+            "expected full 31-token wide bursts, got {:?}",
+            burst_full.spec_stats
+        );
+
+        // 2. Partial wide burst acceptance (19 accepted + 1 bonus = 20 rows -> eager 17..31 ingest + exact KV bytes)
+        let mut partial_prompt: Vec<i32> = (10..22).collect();
+        partial_prompt.push(42);
+        partial_prompt.extend(std::iter::repeat(42).take(19));
+        partial_prompt.push(99);
+        partial_prompt.extend(std::iter::repeat(98).take(12));
+        partial_prompt.extend(10..22);
+        let serial_part = engine
+            .generate_stream(&mk_req(&partial_prompt, 40, 0, 0.0), &mut |_| true)
+            .expect("serial partial");
+        let serial_part_kv = dump_live_kv_bytes(&engine);
+        let burst_part = engine
+            .generate_stream(&mk_req(&partial_prompt, 40, 31, 0.0), &mut |_| true)
+            .expect("wide m32 partial burst");
+        assert_eq!(
+            burst_part.generated_tokens, serial_part.generated_tokens,
+            "partial wide burst must match serial greedy exactly"
+        );
+        assert_eq!(
+            dump_live_kv_bytes(&engine),
+            serial_part_kv,
+            "partial M=32 wide burst live KV bytes must match serial exactly"
+        );
+        assert!(burst_part.spec_stats.total_accepted >= 19);
+
+        // 3. Disabled ngram control still matches serial greedy identically
+        engine.use_ngram_lookup = false;
+        let dflash_only = engine
+            .generate_stream(&mk_req(&partial_prompt, 40, 31, 0.0), &mut |_| true)
+            .expect("dflash only");
+        assert_eq!(dflash_only.generated_tokens, serial_part.generated_tokens);
+
+        // 4. Stochastic T=0.8 wide burst (captures M=32 non-argmax graph + lossless delta rejection)
+        engine.use_ngram_lookup = true;
+        let mut stoch_prompt: Vec<i32> = (10..22).collect();
+        stoch_prompt.extend(std::iter::repeat(42).take(40));
+        stoch_prompt.push(200);
+        stoch_prompt.extend(10..22);
+        stoch_prompt.push(43);
+        stoch_prompt.extend(std::iter::repeat(42).take(40));
+        stoch_prompt.extend(10..22);
+        let stoch_burst = engine
+            .generate_stream(&mk_req(&stoch_prompt, 40, 31, 0.8), &mut |_| true)
+            .expect("stochastic m32 burst");
+        assert_eq!(stoch_burst.generated_tokens.len(), 40);
+        assert!(
+            engine.step_graphs.contains_key(&(MAX_VERIFY_ROWS, true, false)),
+            "expected wide M=32 non-argmax verify graph capture"
+        );
+        assert!(
+            stoch_burst.generated_tokens.iter().all(|&t| t == 42 || t == 43),
+            "stochastic rejection must sample only from supported target tokens"
+        );
+
+        // 5. Context-dependent synthetic model (all random FQ4 weights, post_norm=0.0):
+        //    proves M=32 wide burst preserves bit-exact tokens AND live KV bytes when KV drives logits!
+        let ctx_ckpt = base.join("SynthCtxM32-INT4");
+        let ctx_asst = base.join("SynthCtxM32-INT4-assistant");
+        std::fs::create_dir_all(&ctx_ckpt).unwrap();
+        std::fs::create_dir_all(&ctx_asst).unwrap();
+        let cvocab = 16usize;
+        std::fs::write(
+            ctx_ckpt.join("config.json"),
+            format!(
+                r#"{{
+                  "architectures": ["MuseGlimmerForConditionalGeneration"],
+                  "model_type": "muse_glimmer",
+                  "quantization_config": {{"quant_method": "fractional_q4", "bits": 4, "group_size": 256}},
+                  "text_config": {{
+                    "model_type": "muse_glimmer_text",
+                    "hidden_size": {h},
+                    "intermediate_size": {ff},
+                    "num_hidden_layers": {n_layers},
+                    "num_attention_heads": {qh},
+                    "num_key_value_heads": {kvh},
+                    "head_dim": {hd},
+                    "vocab_size": {cvocab},
+                    "max_position_embeddings": 1024,
+                    "sliding_window": {swin},
+                    "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                    "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0],
+                    "rms_norm_eps": 1e-5,
+                    "post_norm_eps": 1e-8,
+                    "qk_scale_factor": 3.87,
+                    "output_multiplier": 0.2,
+                    "final_logit_softcapping": 20.0,
+                    "bos_token_id": 0,
+                    "eos_token_id": [15]
+                  }}
+                }}"#
+            ),
+        )
+        .unwrap();
+        let mut cseed = 0xfeed_babeu64;
+        let mut ctlist: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+        push_fq4_synth(&mut ctlist, "model.language_model.embed_tokens", cvocab, h, &mut cseed);
+        push_fq4_synth(&mut ctlist, "lm_head", cvocab, h, &mut cseed);
+        push_bf16_const(&mut ctlist, "model.language_model.norm.weight", vec![h], 1.0);
+        for l in 0..n_layers {
+            let lp = format!("model.language_model.layers.{l}");
+            push_bf16_const(&mut ctlist, &format!("{lp}.input_layernorm.weight"), vec![h], 0.0);
+            push_bf16_const(&mut ctlist, &format!("{lp}.post_attention_layernorm.weight"), vec![h], 0.0);
+            push_bf16_const(&mut ctlist, &format!("{lp}.pre_feedforward_layernorm.weight"), vec![h], 0.0);
+            push_bf16_const(&mut ctlist, &format!("{lp}.post_feedforward_layernorm.weight"), vec![h], 0.0);
+            push_fq4_synth(&mut ctlist, &format!("{lp}.self_attn.q_proj"), q_dim, h, &mut cseed);
+            push_fq4_synth(&mut ctlist, &format!("{lp}.self_attn.k_proj"), kv_dim, h, &mut cseed);
+            push_fq4_synth(&mut ctlist, &format!("{lp}.self_attn.v_proj"), kv_dim, h, &mut cseed);
+            push_fq4_synth(&mut ctlist, &format!("{lp}.self_attn.gate_proj"), q_dim, h, &mut cseed);
+            push_fq4_synth(&mut ctlist, &format!("{lp}.self_attn.o_proj"), h, q_dim, &mut cseed);
+            push_fq4_synth(&mut ctlist, &format!("{lp}.mlp.gate_proj"), ff, h, &mut cseed);
+            push_fq4_synth(&mut ctlist, &format!("{lp}.mlp.up_proj"), ff, h, &mut cseed);
+            push_fq4_synth(&mut ctlist, &format!("{lp}.mlp.down_proj"), h, ff, &mut cseed);
+        }
+        let crefs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = ctlist
+            .iter()
+            .map(|(n, dt, sh, d)| (n.as_str(), *dt, sh.clone(), d.clone()))
+            .collect();
+        write_safetensors(&ctx_ckpt.join("model.safetensors"), &crefs);
+
+        std::fs::write(
+            ctx_asst.join("config.json"),
+            format!(
+                r#"{{
+                  "architectures": ["DFlash2DraftModel"],
+                  "model_type": "qwen3",
+                  "hidden_size": {h},
+                  "intermediate_size": {ff},
+                  "num_hidden_layers": 2,
+                  "num_attention_heads": {qh},
+                  "num_key_value_heads": {kvh},
+                  "head_dim": {hd},
+                  "vocab_size": {cvocab},
+                  "rms_norm_eps": 1e-5,
+                  "rope_parameters": {{"rope_theta": 500000.0, "rope_type": "default"}},
+                  "sliding_window": {swin},
+                  "is_causal": false,
+                  "layer_types": ["sliding_attention", "sliding_attention"],
+                  "dflash_config": {{
+                    "block_size": 8,
+                    "mask_token_id": 14,
+                    "target_layer_ids": [0, 2],
+                    "conv_kernel_size": 2,
+                    "conv_group_size": 16,
+                    "selector_rank": 32,
+                    "selector_top_k": 16
+                  }},
+                  "quantization_config": {{"quant_method": "fractional_q4", "bits": 4, "group_size": 256}}
+                }}"#
+            ),
+        )
+        .unwrap();
+        let mut cdlist: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+        push_fq4_synth(&mut cdlist, "fc", h, 2 * h, &mut cseed);
+        push_bf16_const(&mut cdlist, "hidden_norm.weight", vec![h], 1.0);
+        push_bf16_const(&mut cdlist, "norm.weight", vec![h], 1.0);
+        push_bf16_const(&mut cdlist, "candidate_selector.hidden_projection.weight", vec![32, h], 0.01);
+        push_bf16_const(&mut cdlist, "candidate_selector.predecessor_codebook", vec![cvocab, 32], 0.01);
+        push_bf16_const(&mut cdlist, "candidate_selector.successor_codebook", vec![cvocab, 32], 0.01);
+        for l in 0..2 {
+            let lp = format!("layers.{l}");
+            push_bf16_const(&mut cdlist, &format!("{lp}.input_layernorm.weight"), vec![h], 1.0);
+            push_bf16_const(&mut cdlist, &format!("{lp}.post_attention_layernorm.weight"), vec![h], 1.0);
+            push_bf16_const(&mut cdlist, &format!("{lp}.self_attn.q_norm.weight"), vec![hd], 1.0);
+            push_bf16_const(&mut cdlist, &format!("{lp}.self_attn.k_norm.weight"), vec![hd], 1.0);
+            push_bf16_const(&mut cdlist, &format!("{lp}.attention_conv.base_kernel"), vec![2, 2, h], 0.5);
+            push_bf16_const(&mut cdlist, &format!("{lp}.attention_conv.kernel_projection.weight"), vec![dyn_dim, h], 0.01);
+            push_bf16_const(&mut cdlist, &format!("{lp}.mlp_conv.base_kernel"), vec![2, 2, h], 0.5);
+            push_bf16_const(&mut cdlist, &format!("{lp}.mlp_conv.kernel_projection.weight"), vec![dyn_dim, h], 0.01);
+            push_fq4_synth(&mut cdlist, &format!("{lp}.self_attn.q_proj"), q_dim, h, &mut cseed);
+            push_fq4_synth(&mut cdlist, &format!("{lp}.self_attn.k_proj"), kv_dim, h, &mut cseed);
+            push_fq4_synth(&mut cdlist, &format!("{lp}.self_attn.v_proj"), kv_dim, h, &mut cseed);
+            push_fq4_synth(&mut cdlist, &format!("{lp}.self_attn.o_proj"), h, q_dim, &mut cseed);
+            push_fq4_synth(&mut cdlist, &format!("{lp}.mlp.gate_proj"), ff, h, &mut cseed);
+            push_fq4_synth(&mut cdlist, &format!("{lp}.mlp.up_proj"), ff, h, &mut cseed);
+            push_fq4_synth(&mut cdlist, &format!("{lp}.mlp.down_proj"), h, ff, &mut cseed);
+        }
+        let cdrefs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = cdlist
+            .iter()
+            .map(|(n, dt, sh, d)| (n.as_str(), *dt, sh.clone(), d.clone()))
+            .collect();
+        write_safetensors(&ctx_asst.join("model.safetensors"), &cdrefs);
+
+        let copts = LoadOptions {
+            max_ctx: 768,
+            prefix_cache_slots: 2,
+            ..LoadOptions::default()
+        };
+        let mut ceng = MuseGlimmerEngine::load(&ctx, &ctx_ckpt, &copts).expect("load ctx m32 synth");
+        ceng.use_ngram_lookup = true;
+        // Anchor every non-EOS token (0..15) with a 10-token prefix + 31 continuation tokens so
+        // Round 1 enters M=32 wide verify regardless of which token the random model predicts first!
+        let anchor: [i32; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mut ctx_prompt = Vec::with_capacity(15 * 42 + 10);
+        for t in 0..15i32 {
+            ctx_prompt.extend_from_slice(&anchor);
+            ctx_prompt.push(t);
+            for k in 0..31i32 {
+                ctx_prompt.push((t + k) % 14);
+            }
+        }
+        ctx_prompt.extend_from_slice(&anchor);
+
+        let ctx_serial = ceng
+            .generate_stream(&mk_req(&ctx_prompt, 40, 0, 0.0), &mut |_| true)
+            .expect("ctx serial");
+        assert!(ctx_serial.generated_tokens.len() >= 32);
+        let ctx_serial_kv = dump_live_kv_bytes(&ceng);
+
+        let ctx_burst = ceng
+            .generate_stream(&mk_req(&ctx_prompt, 40, 31, 0.0), &mut |_| true)
+            .expect("ctx m32 wide burst");
+        assert!(
+            ceng.step_graphs.contains_key(&(MAX_VERIFY_ROWS, true, true)),
+            "context-dependent random model must capture M=32 greedy verify graph"
+        );
+        assert_eq!(
+            ctx_burst.generated_tokens, ctx_serial.generated_tokens,
+            "context-dependent M=32 wide burst tokens must match serial bit-for-bit"
+        );
+        assert_eq!(
+            dump_live_kv_bytes(&ceng),
+            ctx_serial_kv,
+            "context-dependent M=32 wide burst live SWA+Global KV bytes must match serial bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_hybrid_lookup_agreed_t_gt_0_is_lossless() {
+        use crate::ngram_index::LookupProposal;
+
+        // 3-position binary target (vocab=3, token 2 pruned by top_p=0.9 / min_p=0.15 so filtering
+        // is also exercised). Logits depend on the prefix so the full 8-state joint law is tested.
+        let vocab = 3usize;
+        let temp = 1.0f32;
+        let top_p = 0.9f32;
+        let min_p = 0.15f32;
+
+        // Target logits per step given previous tokens: non-degenerate 2-token support plus a small
+        // 3rd token (`-3.0`) that gets pruned by `min_p = 0.15`.
+        let logits_step = |step: usize, prev0: usize, prev1: usize| -> [f32; 3] {
+            match step {
+                0 => [0.0, 0.0, -3.0],                      // exact 50/50 over {0, 1}
+                1 => if prev0 == 0 { [0.2, 0.0, -3.0] } else { [-0.3, 0.1, -3.0] },
+                _ => match (prev0, prev1) {
+                    (0, 0) => [0.4, -0.1, -3.0],
+                    (0, 1) => [-0.2, 0.3, -3.0],
+                    (1, 0) => [0.1, 0.1, -3.0],
+                    _ => [-0.4, 0.2, -3.0],
+                },
+            }
+        };
+
+        // Compute exact target joint probabilities over the 8 outcomes `(t0, t1, t2) in {0,1}^3`.
+        let mut exact_joint = [0.0f64; 8];
+        for t0 in 0..2 {
+            let p0_v = build_target_probs(&logits_step(0, 0, 0), temp, top_p, min_p);
+            let p0 = p0_v.iter().find(|&&(id, _)| id == t0).map_or(0.0, |&(_, p)| p);
+            for t1 in 0..2 {
+                let p1_v = build_target_probs(&logits_step(1, t0, 0), temp, top_p, min_p);
+                let p1 = p1_v.iter().find(|&&(id, _)| id == t1).map_or(0.0, |&(_, p)| p);
+                for t2 in 0..2 {
+                    let p2_v = build_target_probs(&logits_step(2, t0, t1), temp, top_p, min_p);
+                    let p2 = p2_v.iter().find(|&&(id, _)| id == t2).map_or(0.0, |&(_, p)| p);
+                    exact_joint[(t0 << 2) | (t1 << 1) | t2] = p0 * p1 * p2;
+                }
+            }
+        }
+        assert!((exact_joint.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+        let q_model: Vec<Vec<(usize, f64)>> = vec![
+            vec![(0, 0.5), (1, 0.5)],
+            vec![(0, 0.5), (1, 0.5)],
+            vec![(0, 0.6), (1, 0.4)],
+        ];
+        let lookup_med = LookupProposal {
+            tokens: vec![0, 0, 1],
+            match_len: 4,
+            from_cursor: false,
+            cursor_locked: false,
+        };
+        let lookup_med6 = LookupProposal {
+            tokens: vec![0, 0, 1],
+            match_len: 6,
+            from_cursor: false,
+            cursor_locked: false,
+        };
+        let lookup_strong = LookupProposal {
+            tokens: vec![0, 0, 1],
+            match_len: 12,
+            from_cursor: false,
+            cursor_locked: false,
+        };
+
+        let n_trials = 240_000usize;
+        for (label, prop_opt, n_model_drafts) in [
+            ("ngram_off", None, 3usize),
+            ("strong_match", Some(&lookup_strong), 3usize),
+            ("medium_agreed_2tok", Some(&lookup_med), 3usize),
+            ("medium_agreed_1tok", Some(&lookup_med6), 1usize),
+        ] {
+            let mut rng = splitmix64(0x1357_9bdf ^ (n_model_drafts as u64));
+            let mut counts = [0usize; 8];
+            let mut agreed_hits = 0usize;
+            for _ in 0..n_trials {
+                // Draw independent parallel model drafts from `q_model[..n_model_drafts]`.
+                let mut m_drafts = Vec::with_capacity(n_model_drafts);
+                let mut m_dists = Vec::with_capacity(n_model_drafts);
+                for pos in 0..n_model_drafts {
+                    m_drafts.push(sample_from_probs(&q_model[pos], &mut rng));
+                    m_dists.push(q_model[pos].clone());
+                }
+
+                let decision = fuse_lookup_and_model_draft(prop_opt, &m_drafts, 3);
+                let (drafts, draft_dists) = if decision.source != DraftSource::ModelOnly {
+                    if decision.source == DraftSource::LookupAgreed {
+                        agreed_hits += 1;
+                    }
+                    let dists = build_hybrid_draft_dists(&decision, &m_dists);
+                    (decision.tokens, dists)
+                } else {
+                    (m_drafts, m_dists)
+                };
+
+                // Build exact target logits along the drafted prefix, then reject-sample round 1
+                // and complete any remaining tokens out of 3 directly from the exact target.
+                let mut flat = Vec::with_capacity((drafts.len() + 1) * vocab);
+                flat.extend_from_slice(&logits_step(0, 0, 0));
+                if !drafts.is_empty() {
+                    flat.extend_from_slice(&logits_step(1, drafts[0] as usize, 0));
+                }
+                if drafts.len() >= 2 {
+                    flat.extend_from_slice(&logits_step(2, drafts[0] as usize, drafts[1] as usize));
+                }
+                if drafts.len() >= 3 {
+                    // Bonus row unused for the 3-token prefix when all 3 drafts accepted
+                    flat.extend_from_slice(&[0.0, 0.0, -3.0]);
+                }
+
+                let (acc, bonus) = speculative_reject_sample_filtered(
+                    &drafts, &draft_dists, &flat, vocab, temp, top_p, min_p, &mut rng,
+                );
+                let mut seq = Vec::with_capacity(3);
+                for &t in &drafts[..acc.min(3)] {
+                    seq.push(t as usize);
+                }
+                if seq.len() < 3 {
+                    seq.push(bonus as usize);
+                }
+                while seq.len() < 3 {
+                    let lg = match seq.len() {
+                        1 => logits_step(1, seq[0], 0),
+                        _ => logits_step(2, seq[0], seq[1]),
+                    };
+                    seq.push(sample_logits_filtered(&lg, temp, top_p, min_p, &mut rng) as usize);
+                }
+                assert!(seq[0] < 2 && seq[1] < 2 && seq[2] < 2);
+                counts[(seq[0] << 2) | (seq[1] << 1) | seq[2]] += 1;
+            }
+
+            if label.starts_with("medium_agreed") {
+                assert!(agreed_hits > n_trials / 8, "{label} did not trigger LookupAgreed");
+            }
+            let mut max_z = 0.0f64;
+            for idx in 0..8 {
+                let p = exact_joint[idx];
+                let expected = p * n_trials as f64;
+                let sigma = (n_trials as f64 * p * (1.0 - p)).sqrt();
+                let z = (counts[idx] as f64 - expected).abs() / sigma;
+                max_z = max_z.max(z);
+            }
+            assert!(
+                max_z < 4.5,
+                "S1 lossless sampling violated for {label}: max |z| = {max_z:.2} (counts={counts:?})"
+            );
+        }
     }
 }

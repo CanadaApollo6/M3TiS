@@ -1185,6 +1185,17 @@ impl DFlashGenDrafter {
         self.layers.iter().map(|l| l.ring_cap).max().unwrap_or(0)
     }
 
+    /// Minimum context ring capacity across all drafter attention layers.
+    #[inline]
+    pub fn min_ring_cap(&self) -> usize {
+        self.min_ring_cap
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_ingest_graph_rows(&self, m: usize) -> bool {
+        self.ingest_graphs.keys().any(|&(rows, _)| rows == m)
+    }
+
     pub fn set_valid_vocab_size(&mut self, valid_vocab: usize) {
         let clamped = valid_vocab.clamp(1, self.cfg.vocab_size);
         if clamped != self.valid_vocab_size {
@@ -1231,8 +1242,8 @@ impl DFlashGenDrafter {
         self.ingest_taps_inner(stream, lin, taps_bf16, rows, pos0, ctx_log, false)
     }
 
-    /// Zero-sync decode variant of `ingest_taps`: uses CUDA Graph capture/replay (`rows <= 16`) and
-    /// stages `ctx` into pinned `h_ctx_stage` asynchronously (flushed after the next `propose` sync!).
+    /// Zero-sync decode variant of `ingest_taps`: uses CUDA Graph capture/replay (`rows <= 16 || rows == 32`)
+    /// and stages `ctx` into pinned `h_ctx_stage` asynchronously (flushed after the next `propose` sync!).
     /// Callers must pass a stable device buffer address (`taps_bf16`) that outlives the request.
     pub fn ingest_taps_async(
         &mut self,
@@ -1277,7 +1288,8 @@ impl DFlashGenDrafter {
             let m = (rows - off).min(self.max_ingest);
             let src = taps_bf16 + (off * concat_d * 2) as u64;
             let cur_pos = pos0 + off;
-            let can_graph = defer_ctx_copy && self.graphs_enabled && m <= 16 && m <= self.min_ring_cap;
+            let can_graph =
+                defer_ctx_copy && self.graphs_enabled && (m <= 16 || m == 32) && m <= self.min_ring_cap;
             if can_graph {
                 unsafe {
                     *(self.h_ingest_ctrl.as_mut_ptr() as *mut i64) = cur_pos as i64;

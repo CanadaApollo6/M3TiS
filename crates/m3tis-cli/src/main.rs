@@ -1806,7 +1806,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         } else if engine.arch() == ModelArch::Mistral5 && engine.has_drafter() {
             3
         } else if engine.arch() == ModelArch::MuseGlimmer && engine.has_drafter() {
-            15
+            31
         } else if engine.arch() == ModelArch::Qwen35Moe && engine.has_drafter() && ls.prewarm_ram_loaded == 0 {
             5
         } else if engine.has_drafter() {
@@ -2854,7 +2854,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     } else if engine.arch() == ModelArch::Mistral5 {
         if engine.has_drafter() { 3 } else { 0 }
     } else if engine.arch() == ModelArch::MuseGlimmer {
-        if engine.has_drafter() { 15 } else { 0 }
+        if engine.has_drafter() { 31 } else { 0 }
     } else {
         max_drafts
     };
