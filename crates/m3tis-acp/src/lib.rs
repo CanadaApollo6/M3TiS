@@ -11,9 +11,12 @@
 pub mod acp;
 pub mod agent;
 pub mod daemon;
+pub mod harness;
 pub mod llm;
+pub mod loop_guard;
 pub mod mcp_hub;
 pub mod repl;
+pub mod subagent;
 pub mod tool_cli;
 pub mod tools;
 

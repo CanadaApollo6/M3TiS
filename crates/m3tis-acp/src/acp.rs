@@ -287,6 +287,16 @@ impl AcpTransport {
         );
     }
 
+    pub fn send_available_commands_update(&self, session_id: &str, commands: Value) {
+        let _ = self.send_update(
+            session_id,
+            json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": commands,
+            }),
+        );
+    }
+
     /// Send a `session/request_permission` request to the ACP client and block until the user
     /// chooses an option, cancels, or the connection closes.
     pub fn request_permission(

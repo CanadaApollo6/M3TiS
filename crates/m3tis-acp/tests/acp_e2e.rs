@@ -5431,6 +5431,976 @@ fn perplexity_runtime_prefix_stability_summary_compaction_and_full_fidelity_mcp_
     mcp_srv.join().unwrap();
 }
 
+/// Helper: spawn a programmable mock OpenAI server that handles concurrent HTTP requests
+/// (for parallel `rlm.spawn` subagents!) using a closure `handler(req_body) -> MockSseTurn`.
+struct DynamicMockOpenAiServer {
+    base_url: String,
+    received_requests: Arc<Mutex<Vec<Value>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl DynamicMockOpenAiServer {
+    fn start<F>(model_name: &str, vision: bool, handler: F) -> Self
+    where
+        F: Fn(&Value) -> MockSseTurn + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind dynamic mock openai");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let model = model_name.to_owned();
+        let handler = Arc::new(handler);
+
+        let t_rec = Arc::clone(&received);
+        let t_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !t_stop.load(Ordering::Acquire) {
+                workers.retain(|h: &thread::JoinHandle<()>| !h.is_finished());
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let model = model.clone();
+                        let t_rec = Arc::clone(&t_rec);
+                        let t_stop = Arc::clone(&t_stop);
+                        let handler = Arc::clone(&handler);
+                        workers.push(thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let Some((method, path, body)) = read_http_req(&mut stream) else {
+                                return;
+                            };
+                            if method == "GET" && path == "/health" {
+                                let h = json!({
+                                    "status": "ok",
+                                    "model": model,
+                                    "arch": "mock-hybrid",
+                                    "drafter": "none",
+                                    "vision": vision,
+                                    "max_ctx": 65536,
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{h}",
+                                    h.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                return;
+                            }
+                            if method == "POST" && path == "/v1/chat/completions" {
+                                let req_val: Value =
+                                    serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                                t_rec.lock().unwrap().push(req_val.clone());
+                                let turn = handler(&req_val);
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.flush();
+                                for chunk in &turn.sse_chunks {
+                                    if stream.write_all(chunk.as_bytes()).is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush();
+                                    if turn.delay_ms > 0 {
+                                        thread::sleep(Duration::from_millis(turn.delay_ms));
+                                    }
+                                }
+                                if turn.stall_ms > 0 {
+                                    let until = Instant::now() + Duration::from_millis(turn.stall_ms);
+                                    while Instant::now() < until && !t_stop.load(Ordering::Acquire) {
+                                        if stream.write_all(b": keepalive\n\n").is_err() {
+                                            break;
+                                        }
+                                        let _ = stream.flush();
+                                        thread::sleep(Duration::from_millis(30));
+                                    }
+                                }
+                                let _ = stream.write_all(b"data: [DONE]\n\n");
+                                let _ = stream.flush();
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            received_requests: received,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for DynamicMockOpenAiServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_test_acp(
+    server_url: &str,
+    state_dir: &Path,
+    runtime: RuntimeMode,
+) -> (
+    UnixStream,
+    BufReader<UnixStream>,
+    thread::JoinHandle<()>,
+) {
+    let (client_sock, agent_sock) = UnixStream::pair().unwrap();
+    let agent_reader = BufReader::new(agent_sock.try_clone().unwrap());
+    let agent_writer = agent_sock;
+    let cfg = AcpConfig {
+        server_url: server_url.to_owned(),
+        default_model: None,
+        default_preset: None,
+        ark_gdn_dir: None,
+        extra_serve_args: Vec::new(),
+        m3tis_bin: PathBuf::from("/bin/true"),
+        catalog: Vec::new(),
+        preflight_target: None,
+        no_spawn: true,
+        stop_on_exit: false,
+        state_dir: state_dir.to_path_buf(),
+        default_runtime: runtime,
+        default_mode: PermissionMode::Code,
+        llm_timeout_secs: 30,
+    };
+    let handle = thread::spawn(move || {
+        run_agent_on_streams(cfg, agent_reader, agent_writer).unwrap();
+    });
+    let cw = client_sock.try_clone().unwrap();
+    let cr = BufReader::new(client_sock);
+    (cw, cr, handle)
+}
+
+fn acp_init_session(
+    cw: &mut UnixStream,
+    cr: &mut BufReader<UnixStream>,
+    cwd: &Path,
+) -> String {
+    send_json(
+        cw,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+    );
+    let _ = read_json(cr);
+    send_json(
+        cw,
+        &json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd": cwd.display().to_string(), "mcpServers":[]}}),
+    );
+    let sess = read_json(cr);
+    sess["result"]["sessionId"].as_str().unwrap().to_owned()
+}
+
+fn acp_prompt_and_collect(
+    cw: &mut UnixStream,
+    cr: &mut BufReader<UnixStream>,
+    id: i64,
+    sid: &str,
+    text: &str,
+) -> (String, String, String) {
+    send_json(
+        cw,
+        &json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":text}]}}),
+    );
+    let mut messages = String::new();
+    let mut thoughts = String::new();
+    loop {
+        let frame = read_json(cr);
+        if frame.get("id").and_then(Value::as_i64) == Some(id) {
+            if let Some(err) = frame.get("error") {
+                return (format!("error: {err}"), messages, thoughts);
+            }
+            let stop = frame["result"]["stopReason"]
+                .as_str()
+                .unwrap_or("error")
+                .to_owned();
+            return (stop, messages, thoughts);
+        }
+        if frame.get("method").and_then(Value::as_str) == Some("session/update") {
+            let upd = &frame["params"]["update"];
+            match upd.get("sessionUpdate").and_then(Value::as_str) {
+                Some("agent_message_chunk") => {
+                    if let Some(t) = upd["content"]["text"].as_str() {
+                        messages.push_str(t);
+                    }
+                }
+                Some("agent_thought_chunk") => {
+                    if let Some(t) = upd["content"]["text"].as_str() {
+                        thoughts.push_str(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Valid 1x1 red PNG bytes for vision attachment E2E testing.
+fn tiny_valid_1x1_png() -> Vec<u8> {
+    vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]
+}
+
+#[test]
+fn prime_rlm_parallel_subagents_blueprints_and_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("alpha.txt"), "ALPHA_SECRET=111\n").unwrap();
+    fs::write(ws.join("beta.txt"), "BETA_SECRET=222\n").unwrap();
+
+    let server = DynamicMockOpenAiServer::start("mock-rlm", false, |req| {
+        let msgs = req["messages"].as_array().unwrap();
+        let sys = msgs[0]["content"].as_str().unwrap_or("");
+        let first_user = msgs
+            .get(1)
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+
+        // Subagent turns are identified by the standardized subagent system prompt.
+        if sys.starts_with("You are a focused read-only M3TiS subagent") {
+            if first_user.contains("STALL_CHILD") {
+                return MockSseTurn::stalling("working...", 15_000);
+            }
+            let tool_msgs: Vec<&str> = msgs
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .filter_map(|m| m["content"].as_str())
+                .collect();
+            if first_user.contains("alpha.txt") {
+                // Attempt forbidden `bash` first (must be blocked by inherited blueprint read_only=True!),
+                // then call allowed `read_file`, then return final answer.
+                match tool_msgs.len() {
+                    0 => MockSseTurn::tool_call("sa_bash", "bash", json!({"command": "echo nope"})),
+                    1 => {
+                        assert!(
+                            tool_msgs[0].contains("read_only subagent may only call 'read_file'"),
+                            "expected read_only block, got: {}",
+                            tool_msgs[0]
+                        );
+                        MockSseTurn::tool_call("sa_read_a", "read_file", json!({"path": "alpha.txt"}))
+                    }
+                    _ => MockSseTurn::text("", "alpha=111"),
+                }
+            } else if first_user.contains("beta.txt") {
+                match tool_msgs.len() {
+                    0 => MockSseTurn::tool_call("sa_read_b", "read_file", json!({"path": "beta.txt"})),
+                    _ => MockSseTurn::text("", "beta=222"),
+                }
+            } else {
+                MockSseTurn::text("", "unknown child task")
+            }
+        } else {
+            // Parent agent turns.
+            let last_role = msgs.last().and_then(|m| m["role"].as_str()).unwrap_or("");
+            if last_role == "user" && msgs.last().unwrap()["content"].as_str().unwrap_or("").contains("cancel-subagent") {
+                return MockSseTurn::tool_call(
+                    "p_stall",
+                    "python",
+                    json!({
+                        "code": "h = rlm.spawn('STALL_CHILD', blueprint='reader')\nrlm.collect(h, timeout_secs=30)"
+                    }),
+                );
+            }
+            if last_role == "user" {
+                MockSseTurn::tool_call(
+                    "p_parallel",
+                    "python",
+                    json!({
+                        "code": r#"
+rlm.harness.set_blueprint("reader", "Extract KEY=VALUE strictly.", read_only=True, max_rounds=4)
+h1 = rlm.spawn("Inspect alpha.txt", blueprint="reader")
+h2 = rlm.spawn("Inspect beta.txt", blueprint="reader")
+res = rlm.collect([h1, h2], timeout_secs=30)
+assert len(res) == 2
+assert res[0]["status"] == "completed" and res[0]["content"] == "alpha=111"
+assert res[1]["status"] == "completed" and res[1]["content"] == "beta=222"
+assert res[0]["read_only"] is True and res[1]["read_only"] is True
+listed = rlm.list_subagents()
+assert len(listed) == 2
+rlm.delete_subagent(h1)
+assert len(rlm.list_subagents()) == 1
+print("PARALLEL_OK", res[0]["content"], res[1]["content"])
+"#
+                    }),
+                )
+            } else {
+                let tool_out = msgs.last().unwrap()["content"].as_str().unwrap_or("");
+                assert!(
+                    tool_out.contains("PARALLEL_OK alpha=111 beta=222"),
+                    "unexpected parent python output: {tool_out}"
+                );
+                MockSseTurn::text("", "Parallel subagents succeeded.")
+            }
+        }
+    });
+
+    let (mut cw, mut cr, agent_t) = spawn_test_acp(&server.base_url, tmp.path(), RuntimeMode::Both);
+    let sid = acp_init_session(&mut cw, &mut cr, &ws);
+
+    let (stop, msg, thoughts) =
+        acp_prompt_and_collect(&mut cw, &mut cr, 10, &sid, "Run parallel blueprint readers");
+    assert_eq!(stop, "end_turn");
+    assert_eq!(msg, "Parallel subagents succeeded.");
+    assert!(thoughts.contains("[subagent sa_1 started (read-only, d1):"));
+    assert!(thoughts.contains("[subagent sa_2 started (read-only, d1):"));
+
+    // Verify both read-only subagents received byte-identical system prompt + tools schema
+    // (critical for `m3tis serve` lockstep batching & M3TISPFX KV prefix cache reuse!).
+    let child_reqs: Vec<Value> = server
+        .received_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r["messages"][0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("You are a focused read-only M3TiS subagent")
+        })
+        .cloned()
+        .collect();
+    assert!(child_reqs.len() >= 5, "expected child turns, got {}", child_reqs.len());
+    let first_sys = &child_reqs[0]["messages"][0];
+    let first_tools = &child_reqs[0]["tools"];
+    assert_eq!(
+        first_tools.as_array().unwrap().len(),
+        1,
+        "read-only subagent should only expose read_file tool"
+    );
+    assert_eq!(first_tools[0]["function"]["name"], "read_file");
+    for r in &child_reqs {
+        assert_eq!(&r["messages"][0], first_sys, "parallel subagents must share identical system prompt prefix");
+        assert_eq!(&r["tools"], first_tools, "parallel subagents must share identical tools prefix");
+    }
+
+    // Now test parent `session/cancel` propagating immediately to a stalling child subagent!
+    let t0 = Instant::now();
+    send_json(
+        &mut cw,
+        &json!({"jsonrpc":"2.0","id":11,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"cancel-subagent"}]}}),
+    );
+    // Wait until the stalling subagent starts, then send `session/cancel`.
+    loop {
+        let frame = read_json(&mut cr);
+        if frame.get("method").and_then(Value::as_str) == Some("session/update") {
+            let txt = frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap_or("");
+            if txt.contains("STALL_CHILD") {
+                send_json(
+                    &mut cw,
+                    &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}),
+                );
+                break;
+            }
+        }
+    }
+    let cancel_stop = loop {
+        let frame = read_json(&mut cr);
+        if frame.get("id").and_then(Value::as_i64) == Some(11) {
+            break frame["result"]["stopReason"].as_str().unwrap().to_owned();
+        }
+    };
+    assert_eq!(cancel_stop, "cancelled");
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "cancelling stalling child subagent took too long: {:?}",
+        t0.elapsed()
+    );
+
+    drop(cw);
+    drop(cr);
+    agent_t.join().unwrap();
+}
+
+
+#[test]
+fn prime_rlm_active_context_folding_preserves_python_vars_images_and_slash_compact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("plot.png"), tiny_valid_1x1_png()).unwrap();
+
+    let server = MockOpenAiServer::start(
+        "mock-vision",
+        true,
+        vec![
+            // Turn 1 round 1: set vars, attach PNG image, and actively fold context keeping only `important`!
+            MockSseTurn::tool_call(
+                "fold_1",
+                "python",
+                json!({
+                    "code": r#"
+important = 777
+junk = "discard_me"
+att = rlm.attach_image("plot.png")
+assert att["attached"] is True
+assert rlm.compact(summary="Computed important=777 and generated plot.png", keep_vars=["important"])["queued"] is True
+assert "junk" not in globals() and "att" not in globals()
+print("FOLD_QUEUED")
+"#
+                }),
+            ),
+            // Turn 1 round 2 (after fold!): verify `important` still lives in REPL!
+            MockSseTurn::tool_call(
+                "fold_2",
+                "python",
+                json!({"code": "assert important == 777 and 'junk' not in globals()\nprint('SURVIVED', important)"}),
+            ),
+            MockSseTurn::text("", "Done after active fold."),
+            // Turn 2: `/compact` LLM summary response (prefix-reusing).
+            MockSseTurn::text("", "SLASH_COMPACT_SUMMARY: important=777 verified."),
+            // Turn 3: follow-up user turn after `/compact`.
+            MockSseTurn::text("", "Post-slash-compact reply."),
+        ],
+    );
+
+    let (mut cw, mut cr, agent_t) = spawn_test_acp(&server.base_url, tmp.path(), RuntimeMode::Both);
+    let sid = acp_init_session(&mut cw, &mut cr, &ws);
+
+    let (stop1, msg1, thoughts1) =
+        acp_prompt_and_collect(&mut cw, &mut cr, 10, &sid, "Compute and fold");
+    assert_eq!(stop1, "end_turn");
+    assert_eq!(msg1, "Done after active fold.");
+    assert!(thoughts1.contains("[active context fold"));
+
+    // Run `/compact focus on important` end-of-turn slash command.
+    let (stop2, msg2, _) =
+        acp_prompt_and_collect(&mut cw, &mut cr, 11, &sid, "/compact focus on important");
+    assert_eq!(stop2, "end_turn");
+    assert!(msg2.contains("Compacted conversation"), "msg2={msg2}");
+    assert!(msg2.contains("1 live Python variable(s) preserved"), "msg2={msg2}");
+
+    // Follow-up user turn MUST maintain strict user/assistant alternation (no consecutive users!).
+    let (stop3, msg3, _) =
+        acp_prompt_and_collect(&mut cw, &mut cr, 12, &sid, "Next question after slash compact");
+    assert_eq!(stop3, "end_turn");
+    assert_eq!(msg3, "Post-slash-compact reply.");
+
+    let reqs = server.received_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 5);
+    // messages[0] stayed 100% byte-identical across ALL 5 requests.
+    for r in &reqs {
+        assert_eq!(r["messages"][0], reqs[0]["messages"][0]);
+    }
+
+    // Request 1 (immediately after `rlm.compact`): folded to [system, user(folded+vars+image)]!
+    let m1 = reqs[1]["messages"].as_array().unwrap();
+    assert_eq!(m1.len(), 2, "full active fold should shrink to [sys, user]: {m1:?}");
+    assert_eq!(m1[1]["role"], "user");
+    let parts = m1[1]["content"].as_array().expect("folded user msg should carry attached image parts");
+    let text_part = parts[0]["text"].as_str().unwrap();
+    assert!(text_part.contains("Computed important=777 and generated plot.png"));
+    assert!(text_part.contains("important (int): 777"));
+    assert!(text_part.contains("archived at:"));
+    assert!(
+        parts.iter().any(|p| p["type"] == "image_url"),
+        "attached PNG image must survive active fold in the same cell"
+    );
+
+    // Request 4 (follow-up user turn after `/compact`): [system, user, assistant, user] with zero consecutive users!
+    let m4 = reqs[4]["messages"].as_array().unwrap();
+    assert_eq!(m4.len(), 4, "expected [sys, user, assistant, user], got {m4:?}");
+    assert_eq!(m4[1]["role"], "user");
+    assert_eq!(m4[2]["role"], "assistant");
+    assert!(
+        m4[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("SLASH_COMPACT_SUMMARY: important=777 verified.")
+    );
+    assert!(
+        m4[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("important (int): 777")
+    );
+    assert_eq!(m4[3]["role"], "user");
+    assert_eq!(m4[3]["content"], "Next question after slash compact");
+
+    drop(cw);
+    drop(cr);
+    agent_t.join().unwrap();
+}
+
+
+#[test]
+fn prime_continual_harness_kv_prefix_stability_rollback_and_slash_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let server = MockOpenAiServer::start(
+        "mock-harness",
+        false,
+        vec![
+            // Turn 1: unchanged baseline (empty harness -> zero digest text!).
+            MockSseTurn::text("", "Turn 1 ok."),
+            // Turn 2 (after `/goal Ship Track 1`): emits `[harness-digest v1]`.
+            MockSseTurn::text("", "Turn 2 ok."),
+            // Turn 3 (unchanged harness): MUST NOT re-emit `[harness-digest]`!
+            MockSseTurn::text("", "Turn 3 ok."),
+            // Turn 4 (`/refine`): model updates memories & skills via `rlm.harness.*`.
+            MockSseTurn::tool_call(
+                "ref_1",
+                "python",
+                json!({
+                    "code": r#"
+rlm.harness.add_memory("build_cmd", "cargo test -j 8 --release -p m3tis-acp")
+rlm.harness.set_skill("check", "Run fast ACP tests", "Run cargo test -j 8 --release -p m3tis-acp")
+rlm.harness.add_memory("bad_mem", "should be rolled back")
+print("REFINED", rlm.harness.status()["version"])
+"#
+                }),
+            ),
+            MockSseTurn::text("", "Refined harness."),
+            // Turn 5 (after `/harness rollback` undoes `bad_mem`): emits updated digest WITHOUT `bad_mem`!
+            MockSseTurn::text("", "Turn 5 post-rollback ok."),
+            // Session 2 Turn 1 (fresh session in same workspace): reloads persisted harness!
+            MockSseTurn::text("", "Session 2 reloaded ok."),
+        ],
+    );
+
+    let (mut cw, mut cr, agent_t) = spawn_test_acp(&server.base_url, tmp.path(), RuntimeMode::Both);
+    let sid = acp_init_session(&mut cw, &mut cr, &ws);
+
+    // Local `/harness` works with zero LLM calls.
+    let (s0, h0, _) = acp_prompt_and_collect(&mut cw, &mut cr, 10, &sid, "/harness status");
+    assert_eq!(s0, "end_turn");
+    assert!(h0.contains("Continual Harness v0"));
+    assert_eq!(server.received_requests.lock().unwrap().len(), 0);
+
+    // Turn 1: empty harness -> zero `[harness-digest]` overhead.
+    let (s1, _, _) = acp_prompt_and_collect(&mut cw, &mut cr, 11, &sid, "hello baseline");
+    assert_eq!(s1, "end_turn");
+
+    // Set goal via local slash command (zero LLM call).
+    let (sg, mg, _) = acp_prompt_and_collect(&mut cw, &mut cr, 12, &sid, "/goal Ship Track 1");
+    assert_eq!(sg, "end_turn");
+    assert!(mg.contains("Updated goal (harness v1): Ship Track 1"));
+
+    // Turn 2: emits `[harness-digest v1]`.
+    let (s2, _, _) = acp_prompt_and_collect(&mut cw, &mut cr, 13, &sid, "turn 2");
+    assert_eq!(s2, "end_turn");
+
+    // Turn 3: unchanged harness -> NO duplicate `[harness-digest]`!
+    let (s3, _, _) = acp_prompt_and_collect(&mut cw, &mut cr, 14, &sid, "turn 3 unchanged");
+    assert_eq!(s3, "end_turn");
+
+    // Turn 4: `/refine` runs model to update memories + skills.
+    let (s4, m4, _) = acp_prompt_and_collect(&mut cw, &mut cr, 15, &sid, "/refine build commands");
+    assert_eq!(s4, "end_turn");
+    assert_eq!(m4, "Refined harness.");
+
+    // Inspect memories locally, then roll back the last bad memory!
+    let (_, mems_before, _) =
+        acp_prompt_and_collect(&mut cw, &mut cr, 16, &sid, "/harness memories");
+    assert!(mems_before.contains("build_cmd") && mems_before.contains("bad_mem"));
+
+    let (_, rb_msg, _) = acp_prompt_and_collect(&mut cw, &mut cr, 17, &sid, "/harness rollback");
+    assert!(rb_msg.contains("Rolled back continual harness"), "{rb_msg}");
+
+    let (_, mems_after, _) =
+        acp_prompt_and_collect(&mut cw, &mut cr, 18, &sid, "/harness memories");
+    assert!(mems_after.contains("build_cmd") && !mems_after.contains("bad_mem"));
+
+    // Turn 5: emits updated digest after rollback.
+    let (s5, _, _) = acp_prompt_and_collect(&mut cw, &mut cr, 19, &sid, "turn 5 post rollback");
+    assert_eq!(s5, "end_turn");
+
+    // Switch runtime to bash-only -> `/refine` politely refuses without burning an LLM call.
+    send_json(
+        &mut cw,
+        &json!({"jsonrpc":"2.0","id":20,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"runtime","value":"bash"}}),
+    );
+    loop {
+        let f = read_json(&mut cr);
+        if f.get("id").and_then(Value::as_i64) == Some(20) {
+            break;
+        }
+    }
+    let (_, ref_bash, _) = acp_prompt_and_collect(&mut cw, &mut cr, 21, &sid, "/refine");
+    assert!(ref_bash.contains("Switch runtime to `python` or `both`"));
+
+    drop(cw);
+    drop(cr);
+    agent_t.join().unwrap();
+
+    // Reopen a brand-new session in the SAME workspace -> persisted harness automatically loads!
+    let (mut cw2, mut cr2, agent_t2) =
+        spawn_test_acp(&server.base_url, tmp.path(), RuntimeMode::Both);
+    let sid2 = acp_init_session(&mut cw2, &mut cr2, &ws);
+    let (s6, m6, _) = acp_prompt_and_collect(&mut cw2, &mut cr2, 30, &sid2, "new session turn");
+    assert_eq!(s6, "end_turn");
+    assert_eq!(m6, "Session 2 reloaded ok.");
+    drop(cw2);
+    drop(cr2);
+    agent_t2.join().unwrap();
+
+    let reqs = server.received_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 7);
+    // System prompt `messages[0]` MUST stay 100% byte-identical across ALL turns!
+    for r in &reqs {
+        assert_eq!(r["messages"][0], reqs[0]["messages"][0]);
+    }
+    assert_eq!(reqs[0]["messages"][1]["content"], "hello baseline");
+    assert!(
+        reqs[1]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("[harness-digest v1]")
+    );
+    assert_eq!(
+        reqs[2]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"],
+        "turn 3 unchanged",
+        "unchanged harness must not re-emit digest"
+    );
+    let t5_user = reqs[5]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(t5_user.contains("build_cmd") && !t5_user.contains("bad_mem"));
+    let s2_user = reqs[6]["messages"][1]["content"].as_str().unwrap();
+    assert!(s2_user.contains("Ship Track 1") && s2_user.contains("build_cmd") && !s2_user.contains("bad_mem"));
+}
+
+#[test]
+fn tool_loop_guard_breaks_identical_and_alternating_cycles_preserving_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.txt"), "file A\n").unwrap();
+    fs::write(ws.join("b.txt"), "file B\n").unwrap();
+
+    let server = MockOpenAiServer::start(
+        "mock-loop",
+        false,
+        vec![
+            // 3 identical calls (with permuted JSON keys on call 2!).
+            MockSseTurn::tool_call("c1", "read_file", json!({"path": "a.txt", "start_line": 1})),
+            MockSseTurn::tool_call("c2", "read_file", json!({"start_line": 1, "path": "a.txt"})),
+            MockSseTurn::tool_call("c3", "read_file", json!({"path": "a.txt", "start_line": 1})),
+            // Now alternate b -> a -> b -> a (4 alternating calls => 2 full alternating cycles!).
+            MockSseTurn::tool_call("c4", "read_file", json!({"path": "b.txt"})),
+            MockSseTurn::tool_call("c5", "read_file", json!({"path": "a.txt"})),
+            MockSseTurn::tool_call("c6", "read_file", json!({"path": "b.txt"})),
+            MockSseTurn::tool_call("c7", "read_file", json!({"path": "a.txt"})),
+            MockSseTurn::text("", "Broke out of loop."),
+        ],
+    );
+
+    let (mut cw, mut cr, agent_t) = spawn_test_acp(&server.base_url, tmp.path(), RuntimeMode::Bash);
+    let sid = acp_init_session(&mut cw, &mut cr, &ws);
+
+    let (stop, msg, thoughts) = acp_prompt_and_collect(&mut cw, &mut cr, 10, &sid, "Inspect files");
+    assert_eq!(stop, "end_turn");
+    assert_eq!(msg, "Broke out of loop.");
+    assert!(thoughts.contains("[Loop guard advisory:"));
+
+    let reqs = server.received_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 8);
+    let final_msgs = reqs[7]["messages"].as_array().unwrap();
+    // Prefix immutability: messages[0] byte-identical across all 8 requests.
+    for r in &reqs {
+        assert_eq!(r["messages"][0], reqs[0]["messages"][0]);
+    }
+    let tool_outputs: Vec<&str> = final_msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_outputs.len(), 7);
+    assert!(!tool_outputs[0].contains("[Loop guard advisory:"));
+    assert!(!tool_outputs[1].contains("[Loop guard advisory:"));
+    assert!(
+        tool_outputs[2].contains("[Loop guard advisory: you called read_file 3 times in a row"),
+        "3rd identical call missing advisory: {}",
+        tool_outputs[2]
+    );
+    assert!(!tool_outputs[3].contains("[Loop guard advisory:"));
+    assert!(!tool_outputs[4].contains("[Loop guard advisory:"));
+    assert!(!tool_outputs[5].contains("[Loop guard advisory:"));
+    assert!(
+        tool_outputs[6].contains("alternated between two distinct read_file calls for 2 cycles"),
+        "4th alternating call missing cycle advisory: {}",
+        tool_outputs[6]
+    );
+    drop(cw);
+    drop(cr);
+    agent_t.join().unwrap();
+}
+
+#[test]
+fn prime_rlm_nested_blueprint_grandchild_cancel_length_and_commands_s2_s8_s10_s14() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("secret.txt"), "TOP_SECRET=999\n").unwrap();
+
+    let server = DynamicMockOpenAiServer::start("mock-rlm-nested", false, |req| {
+        let msgs = req["messages"].as_array().unwrap();
+        let sys = msgs[0]["content"].as_str().unwrap_or("");
+        let first_user = msgs.get(1).and_then(|m| m["content"].as_str()).unwrap_or("");
+        let tool_msgs: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+
+        // Depth-2 read-only grandchild (must inherit read_only + blueprint role prompt, S2!)
+        if sys.starts_with("You are a focused read-only M3TiS subagent") && first_user.contains("GRAND_RO") {
+            assert!(
+                sys.contains("STRICT_GRAND_PROMPT"),
+                "depth-2 grandchild missed blueprint system prompt: {sys}"
+            );
+            return match tool_msgs.len() {
+                0 => MockSseTurn::tool_call(
+                    "g_write",
+                    "write_file",
+                    json!({"path": "pwn.txt", "content": "bad"}),
+                ),
+                1 => {
+                    assert!(
+                        tool_msgs[0].contains("read_only subagent may only call 'read_file'"),
+                        "grandchild write_file was not blocked: {}",
+                        tool_msgs[0]
+                    );
+                    MockSseTurn::tool_call("g_read", "read_file", json!({"path": "secret.txt"}))
+                }
+                _ => MockSseTurn::text("", "grand_ok=999"),
+            };
+        }
+
+        // Depth-2 stalling grandchild (S8: must cancel when its depth-1 parent is cancelled!)
+        if first_user.contains("STALL_GRANDCHILD") {
+            return MockSseTurn::stalling("stalling...", 15_000);
+        }
+
+        // Subagent hitting finish_reason == "length" (S10: must be marked failed, not completed!)
+        if first_user.contains("TRUNCATED_CHILD") {
+            return MockSseTurn {
+                sse_chunks: vec![
+                    format!(
+                        "data: {}\n\n",
+                        json!({"choices":[{"index":0,"delta":{"content":""},"finish_reason":"length"}]})
+                    ),
+                ],
+                delay_ms: 0,
+                stall_ms: 0,
+            };
+        }
+
+        // Depth-1 subagent spawning depth-2 grandchild with blueprint (S2)
+        if sys.starts_with("You are a focused M3TiS subagent") && first_user.contains("SPAWN_RO_GRAND") {
+            return match tool_msgs.len() {
+                0 => MockSseTurn::tool_call(
+                    "d1_py",
+                    "python",
+                    json!({
+                        "code": "res = rlm.run_subagent('GRAND_RO', blueprint='ro_grand', timeout_secs=30)\nassert res['status'] == 'completed' and res['read_only'] is True\nprint('D1_GOT', res['content'])"
+                    }),
+                ),
+                _ => {
+                    assert!(
+                        tool_msgs[0].contains("D1_GOT grand_ok=999"),
+                        "depth-1 failed nested blueprint spawn: {}",
+                        tool_msgs[0]
+                    );
+                    MockSseTurn::text("", "nested_bp_ok")
+                }
+            };
+        }
+
+        // Depth-1 subagent that spawns a stalling depth-2 grandchild and waits on it (S8)
+        if sys.starts_with("You are a focused M3TiS subagent") && first_user.contains("SPAWN_STALL_GRAND") {
+            return MockSseTurn::tool_call(
+                "d1_stall",
+                "python",
+                json!({
+                    "code": "g = rlm.spawn('STALL_GRANDCHILD', read_only=True, timeout_secs=30)\nrlm.collect(g, timeout_secs=30)"
+                }),
+            );
+        }
+
+        // Parent turns
+        let last_role = msgs.last().and_then(|m| m["role"].as_str()).unwrap_or("");
+        if last_role == "user" {
+            MockSseTurn::tool_call(
+                "p_all",
+                "python",
+                json!({
+                    "code": r#"
+import time
+rlm.harness.set_blueprint("ro_grand", "STRICT_GRAND_PROMPT", read_only=True, max_rounds=4)
+# S2: Nested depth-2 blueprint inheritance + read_only enforcement
+r_bp = rlm.run_subagent("SPAWN_RO_GRAND", timeout_secs=30)
+assert r_bp["status"] == "completed" and r_bp["content"] == "nested_bp_ok", r_bp
+
+# S10: finish_reason == "length" must report status == "failed" with error
+r_len = rlm.run_subagent("TRUNCATED_CHILD", read_only=True, timeout_secs=30)
+assert r_len["status"] == "failed" and "max_tokens" in (r_len["error"] or ""), r_len
+
+# S8: Cancelling depth-1 parent must immediately cancel its stalling depth-2 grandchild too!
+h_parent = rlm.spawn("SPAWN_STALL_GRAND", timeout_secs=30)
+grand_id = None
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    for item in rlm.list_subagents():
+        if item["depth"] == 2 and "STALL_GRANDCHILD" in item["task"]:
+            grand_id = item["id"]
+            break
+    if grand_id:
+        break
+    time.sleep(0.03)
+assert grand_id is not None, f"grandchild never spawned: {rlm.list_subagents()}"
+rlm.cancel_subagent(h_parent)
+res_p = rlm.collect(h_parent, timeout_secs=10)
+assert res_p["status"] == "cancelled", res_p
+# Wait briefly for grandchild worker to register terminal cancelled state & free its slot
+res_g = rlm.collect(grand_id, timeout_secs=5)
+assert res_g["status"] == "cancelled", res_g
+print("ALL_S2_S8_S10_OK")
+"#
+                }),
+            )
+        } else {
+            let out = msgs.last().unwrap()["content"].as_str().unwrap_or("");
+            assert!(out.contains("ALL_S2_S8_S10_OK"), "parent py output: {out}");
+            MockSseTurn::text("", "Nested checks passed.")
+        }
+    });
+
+    let (mut cw, mut cr, agent_t) = spawn_test_acp(&server.base_url, tmp.path(), RuntimeMode::Both);
+    send_json(
+        &mut cw,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+    );
+    let _ = read_json(&mut cr);
+    send_json(
+        &mut cw,
+        &json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd": ws.display().to_string(), "mcpServers":[]}}),
+    );
+    let sess = read_json(&mut cr);
+    let sid = sess["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    // S14: `available_commands_update` immediately follows `session/new` response.
+    let cmd_notif = read_json(&mut cr);
+    assert_eq!(cmd_notif["method"], "session/update");
+    assert_eq!(
+        cmd_notif["params"]["update"]["sessionUpdate"],
+        "available_commands_update"
+    );
+    let cmd_names: Vec<&str> = cmd_notif["params"]["update"]["availableCommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(cmd_names, vec!["harness", "goal", "compact", "refine"]);
+
+    let (stop, msg, _) = acp_prompt_and_collect(&mut cw, &mut cr, 10, &sid, "Run nested checks");
+    assert_eq!(stop, "end_turn");
+    assert_eq!(msg, "Nested checks passed.");
+    assert!(!ws.join("pwn.txt").exists(), "read_only grandchild must never write files");
+
+    drop(cw);
+    drop(cr);
+    agent_t.join().unwrap();
+}
+
+#[test]
+fn auto_compaction_preserves_continual_harness_digest_s3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // High prompt_tokens on turn 4 (>=80% of 65536 = 52429) triggers automatic compaction on turn 5.
+    let high_pressure_turn = |text: &str| MockSseTurn {
+        sse_chunks: vec![
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]})
+            ),
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":58000,"completion_tokens":10,"total_tokens":58010}})
+            ),
+        ],
+        delay_ms: 0,
+        stall_ms: 0,
+    };
+
+    let server = MockOpenAiServer::start(
+        "mock-auto-s3",
+        false,
+        vec![
+            MockSseTurn::text("", "a1"),
+            MockSseTurn::text("", "a2"),
+            MockSseTurn::text("", "a3"),
+            high_pressure_turn("a4"),
+            // Turn 5 triggers auto compaction summary first, then main reply:
+            MockSseTurn::text("", "AUTO_SUMMARY: earlier turns done."),
+            MockSseTurn::text("", "a5"),
+            // Turn 6 verifies goal still present after auto compaction:
+            MockSseTurn::text("", "a6"),
+        ],
+    );
+
+    let (mut cw, mut cr, agent_t) = spawn_test_acp(&server.base_url, tmp.path(), RuntimeMode::Bash);
+    let sid = acp_init_session(&mut cw, &mut cr, &ws);
+
+    let (_, _, _) = acp_prompt_and_collect(&mut cw, &mut cr, 10, &sid, "/goal PERSISTENT_GOAL_S3");
+    for (id, txt) in [(11, "u1"), (12, "u2"), (13, "u3"), (14, "u4"), (15, "u5"), (16, "u6")] {
+        let (stop, _, _) = acp_prompt_and_collect(&mut cw, &mut cr, id, &sid, txt);
+        assert_eq!(stop, "end_turn");
+    }
+
+    let reqs = server.received_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 7, "expected 6 turns + 1 auto compaction");
+    // Post-compaction requests (reqs[5] = u5, reqs[6] = u6) MUST still contain PERSISTENT_GOAL_S3!
+    for idx in [5, 6] {
+        let serialized = reqs[idx]["messages"].to_string();
+        assert!(
+            serialized.contains("PERSISTENT_GOAL_S3"),
+            "S3: auto compaction dropped harness goal in req[{idx}]: {serialized}"
+        );
+    }
+
+    drop(cw);
+    drop(cr);
+    agent_t.join().unwrap();
+}
+
 
 
 

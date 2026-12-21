@@ -2,12 +2,21 @@
 
 use crate::acp::{AcpTransport, IncomingRpc};
 use crate::daemon::{EngineManager, EngineSelection, HealthInfo};
+use crate::harness::{
+    ContinualHarness, SlashCommand, build_refine_prompt, format_harness_status_text,
+    parse_slash_command,
+};
 use crate::llm::{AkvRequestCacheOps, ChatRequest, LlmResponse, stream_chat_completion};
+use crate::loop_guard::ToolLoopGuard;
 use crate::mcp_hub::{McpHub, McpServerSpec, PermissionState};
-use crate::repl::PythonRepl;
+use crate::repl::{PythonRepl, ReplHostBridge, ReplVarInfo};
+use crate::subagent::{
+    DEFAULT_SUBAGENT_TIMEOUT_SECS, MAX_SUBAGENT_TIMEOUT_SECS, SubagentManager, SubagentRuntimeEnv,
+    parse_spawn_request_with_harness,
+};
 use crate::tools::{
     ToolExecCtx, ToolImageAttachment, create_exclusive_spill_with_ext, describe_tool_call,
-    execute_tool, normalize_tool_args, tool_definitions,
+    execute_tool_with_host, load_image_attachment, normalize_tool_args, tool_definitions,
 };
 use crate::{AcpConfig, CatalogModelInfo, PermissionMode, RuntimeMode};
 use serde_json::{Value, json};
@@ -92,6 +101,9 @@ struct SessionState {
     permissions: Arc<Mutex<PermissionState>>,
     mcp_hub: Arc<McpHub>,
     repl: Arc<Mutex<PythonRepl>>,
+    harness: Arc<Mutex<ContinualHarness>>,
+    last_emitted_harness_hash: u64,
+    subagents: Arc<SubagentManager>,
     messages: Vec<Value>,
     akv_dropped_indices: Vec<usize>,
     /// True once AKV has statelessly dropped earlier tool outputs in this session, so
@@ -464,6 +476,19 @@ fn handle_incoming(
                         mcp_hub.sock_path().to_path_buf(),
                         mcp_hub.bin_dir().to_path_buf(),
                     )));
+                    let harness = match ContinualHarness::open(&w_cfg.state_dir, &cwd) {
+                        Ok(h) => Arc::new(Mutex::new(h)),
+                        Err(e) => {
+                            w_transport.unregister_cancel(&session_id);
+                            let _ = w_transport.send_error(
+                                id,
+                                -32000,
+                                format!("failed to open continual harness: {e}"),
+                            );
+                            return;
+                        }
+                    };
+                    let subagents = SubagentManager::new();
 
                     let mut st = SessionState {
                         id: session_id.clone(),
@@ -483,6 +508,9 @@ fn handle_incoming(
                         permissions,
                         mcp_hub,
                         repl,
+                        harness,
+                        last_emitted_harness_hash: 0,
+                        subagents,
                         messages: Vec::new(),
                         akv_dropped_indices: Vec::new(),
                         akv_ever_dropped: false,
@@ -512,6 +540,31 @@ fn handle_incoming(
                             "models": models,
                             "configOptions": config_options,
                         }),
+                    );
+                    w_transport.send_available_commands_update(
+                        &session_id,
+                        json!([
+                            {
+                                "name": "harness",
+                                "description": "Inspect, list, clear, or roll back the continual harness",
+                                "input": { "hint": "[status|memories|prompts|skills|blueprints|snapshots|rollback [vN]|clear]" }
+                            },
+                            {
+                                "name": "goal",
+                                "description": "Show, set, or clear the active session goal",
+                                "input": { "hint": "[clear|<goal text>]" }
+                            },
+                            {
+                                "name": "compact",
+                                "description": "Fold conversation history while preserving live Python REPL state",
+                                "input": { "hint": "[focus instructions]" }
+                            },
+                            {
+                                "name": "refine",
+                                "description": "Review this session and update continual harness memories, skills, or blueprints",
+                                "input": { "hint": "[focus]" }
+                            }
+                        ]),
                     );
                 })
                 .expect("spawn session/new worker");
@@ -809,7 +862,7 @@ fn run_prompt_turn(
         return Ok("cancelled");
     }
 
-    let (session_id, sel, cwd, mcp_hub, permissions, repl) = {
+    let (session_id, sel, cwd, mcp_hub, permissions, repl, harness, subagents) = {
         let st = sess_arc.lock().map_err(|_| "session lock poisoned")?;
         (
             st.id.clone(),
@@ -822,8 +875,212 @@ fn run_prompt_turn(
             Arc::clone(&st.mcp_hub),
             Arc::clone(&st.permissions),
             Arc::clone(&st.repl),
+            Arc::clone(&st.harness),
+            Arc::clone(&st.subagents),
         )
     };
+
+    // Guarantee any subagents spawned during this turn are cancelled and joined before returning.
+    struct SubagentTurnGuard(Arc<SubagentManager>);
+    impl Drop for SubagentTurnGuard {
+        fn drop(&mut self) {
+            self.0.cancel_and_join_all();
+        }
+    }
+    let _subagent_guard = SubagentTurnGuard(Arc::clone(&subagents));
+
+    // 0. Intercept local slash commands (`/harness`, `/goal`, `/compact`, `/refine`).
+    let mut refine_prompt_override: Option<String> = None;
+    if let Some(cmd) = parse_slash_command(prompt_blocks) {
+        match cmd {
+            SlashCommand::HarnessStatus => {
+                let text = harness
+                    .lock()
+                    .map_err(|_| "harness lock poisoned".to_owned())
+                    .and_then(|mut h| {
+                        h.reload()?;
+                        Ok(format_harness_status_text(&h, None))
+                    })?;
+                transport.send_message_chunk(&session_id, &text);
+                return Ok("end_turn");
+            }
+            SlashCommand::HarnessList { section } => {
+                let text = harness
+                    .lock()
+                    .map_err(|_| "harness lock poisoned".to_owned())
+                    .and_then(|mut h| {
+                        h.reload()?;
+                        Ok(format_harness_status_text(&h, Some(&section)))
+                    })?;
+                transport.send_message_chunk(&session_id, &text);
+                return Ok("end_turn");
+            }
+            SlashCommand::HarnessRollback { version } => {
+                let msg = {
+                    let mut h = harness
+                        .lock()
+                        .map_err(|_| "harness lock poisoned".to_owned())?;
+                    match h.rollback(version) {
+                        Ok(new_v) => format!("Rolled back continual harness to new version v{new_v}."),
+                        Err(e) => format!("Harness rollback failed: {e}"),
+                    }
+                };
+                transport.send_message_chunk(&session_id, &msg);
+                return Ok("end_turn");
+            }
+            SlashCommand::HarnessClear => {
+                let msg = {
+                    let mut h = harness
+                        .lock()
+                        .map_err(|_| "harness lock poisoned".to_owned())?;
+                    match h.clear_all() {
+                        Ok(v) => format!("Cleared continual harness (saved snapshot; now v{v})."),
+                        Err(e) => format!("Failed to clear harness: {e}"),
+                    }
+                };
+                transport.send_message_chunk(&session_id, &msg);
+                return Ok("end_turn");
+            }
+            SlashCommand::GoalShow => {
+                let msg = harness
+                    .lock()
+                    .map_err(|_| "harness lock poisoned".to_owned())
+                    .and_then(|mut h| {
+                        h.reload()?;
+                        Ok(match h.state().goal.as_deref() {
+                            Some(g) => format!("Current goal (harness v{}): {g}", h.version()),
+                            None => "No active goal set. Use `/goal <text>` to set one.".to_owned(),
+                        })
+                    })?;
+                transport.send_message_chunk(&session_id, &msg);
+                return Ok("end_turn");
+            }
+            SlashCommand::GoalClear => {
+                let msg = {
+                    let mut h = harness
+                        .lock()
+                        .map_err(|_| "harness lock poisoned".to_owned())?;
+                    match h.set_goal(None) {
+                        Ok(v) => format!("Cleared active goal (harness v{v})."),
+                        Err(e) => format!("Failed to clear goal: {e}"),
+                    }
+                };
+                transport.send_message_chunk(&session_id, &msg);
+                return Ok("end_turn");
+            }
+            SlashCommand::GoalSet(goal_text) => {
+                let msg = {
+                    let mut h = harness
+                        .lock()
+                        .map_err(|_| "harness lock poisoned".to_owned())?;
+                    match h.set_goal(Some(goal_text.clone())) {
+                        Ok(v) => format!("Updated goal (harness v{v}): {goal_text}"),
+                        Err(e) => format!("Failed to set goal: {e}"),
+                    }
+                };
+                transport.send_message_chunk(&session_id, &msg);
+                return Ok("end_turn");
+            }
+            SlashCommand::Compact { focus } => {
+                let (pre_messages, c_thought, c_max_ctx) = {
+                    let mut st = sess_arc.lock().map_err(|_| "session lock poisoned")?;
+                    st.ensure_system_prompt();
+                    (st.messages.clone(), st.thought_level, st.last_max_ctx)
+                };
+                if pre_messages.len() < 3 {
+                    transport.send_message_chunk(&session_id, "Nothing to compact yet.");
+                    return Ok("end_turn");
+                }
+                let ready = match engine.ensure_ready(&sel, Some(cancel), &|status| {
+                    transport.send_thought_chunk(&session_id, &format!("{status}\n"));
+                }) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if cancel.load(Ordering::Acquire) || transport.is_closed() {
+                            return Ok("cancelled");
+                        }
+                        return Err(format!("M3TiS engine error: {e}"));
+                    }
+                };
+                let session_tools_schema = tool_definitions(RuntimeMode::Both);
+                let live_vars = query_live_repl_vars(&repl);
+                let (c_thinking, c_effort) = c_thought.to_llm_flags();
+                let pre_len = pre_messages.len();
+                match run_prefix_reusing_summary_compaction(
+                    &ready.base_url,
+                    &ready.health.model,
+                    &pre_messages,
+                    &session_tools_schema,
+                    c_thinking,
+                    c_effort,
+                    c_max_ctx.max(ready.health.max_ctx),
+                    cfg.llm_timeout_secs,
+                    mcp_hub.spill_dir(),
+                    cancel,
+                    focus.as_deref(),
+                ) {
+                    CompactionOutcome::Cancelled => return Ok("cancelled"),
+                    CompactionOutcome::Compacted {
+                        summary,
+                        transcript_path,
+                    } => {
+                        let (harness_digest, harness_hash) = reload_harness_digest(&harness);
+                        let new_len = {
+                            let mut st = sess_arc.lock().map_err(|_| "session lock poisoned")?;
+                            st.messages = rebuild_slash_compacted_messages(
+                                &st.messages,
+                                &summary,
+                                Some(&transcript_path),
+                                &live_vars,
+                                harness_digest.as_deref(),
+                            );
+                            st.last_prompt_tokens = 0;
+                            st.akv_dropped_indices.clear();
+                            st.akv_ever_dropped = false;
+                            st.compaction_cooldown_rounds = 2;
+                            st.last_emitted_harness_hash = harness_hash;
+                            st.messages.len()
+                        };
+                        let vars_note = if live_vars.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; {} live Python variable(s) preserved", live_vars.len())
+                        };
+                        transport.send_message_chunk(
+                            &session_id,
+                            &format!(
+                                "Compacted conversation ({pre_len} -> {new_len} messages{vars_note}). Archived transcript: {}",
+                                transcript_path.display()
+                            ),
+                        );
+                        return Ok("end_turn");
+                    }
+                    CompactionOutcome::Fallback => {
+                        transport.send_message_chunk(
+                            &session_id,
+                            "Compaction summary failed; conversation history left unchanged.",
+                        );
+                        return Ok("end_turn");
+                    }
+                }
+            }
+            SlashCommand::Refine { focus } => {
+                let has_python = sess_arc
+                    .lock()
+                    .map(|st| st.runtime.has_python())
+                    .unwrap_or(false);
+                if !has_python {
+                    transport.send_message_chunk(
+                        &session_id,
+                        "Switch runtime to `python` or `both` to run `/refine` via `rlm.harness.*`.",
+                    );
+                    return Ok("end_turn");
+                }
+                let (digest, _) = reload_harness_digest(&harness);
+                refine_prompt_override = Some(build_refine_prompt(focus.as_deref(), digest.as_deref()));
+            }
+        }
+    }
 
     // 1. Ensure m3tis serve is ready and hold a shared EngineLease for this prompt turn (S5).
     let ready = match engine.ensure_ready(&sel, Some(cancel), &|status| {
@@ -839,7 +1096,11 @@ fn run_prompt_turn(
     };
 
     // 2. Append the user's ACP content blocks as an OpenAI user message (including blob resources, S22).
-    let (mut user_msg, resource_warnings) = build_user_message(prompt_blocks, ready.health.vision);
+    let (mut user_msg, resource_warnings) = if let Some(refine_text) = refine_prompt_override {
+        (json!({ "role": "user", "content": refine_text }), Vec::new())
+    } else {
+        build_user_message(prompt_blocks, ready.health.vision)
+    };
     for warn in resource_warnings {
         transport.send_thought_chunk(&session_id, &format!("[context note] {warn}\n"));
     }
@@ -849,6 +1110,15 @@ fn run_prompt_turn(
         st.ensure_system_prompt();
         if let Some(notice) = st.take_runtime_switch_notice() {
             prepend_notice_to_user_msg(&mut user_msg, &notice);
+        }
+        let (harness_digest, cur_hash) = reload_harness_digest(&harness);
+        if cur_hash != st.last_emitted_harness_hash {
+            if let Some(digest) = harness_digest {
+                prepend_notice_to_user_msg(&mut user_msg, &digest);
+            } else if st.last_emitted_harness_hash != 0 {
+                prepend_notice_to_user_msg(&mut user_msg, "[harness cleared]");
+            }
+            st.last_emitted_harness_hash = cur_hash;
         }
         st.messages.push(user_msg);
         if !ready.health.vision {
@@ -879,6 +1149,7 @@ fn run_prompt_turn(
     // mutate the `<tools>` prefix rendered at token 0 in Qwen/Mistral/Gemma chat templates.
     // `execute_tool` enforces the active `RuntimeMode`.
     let session_tools_schema = tool_definitions(RuntimeMode::Both);
+    let mut loop_guard = ToolLoopGuard::new();
 
     // 3. Multi-step tool loop.
     for _round in 0..MAX_TOOL_ROUNDS {
@@ -944,6 +1215,7 @@ fn run_prompt_turn(
                 cfg.llm_timeout_secs,
                 mcp_hub.spill_dir(),
                 cancel,
+                None,
             ) {
                 CompactionOutcome::Cancelled => {
                     mcp_hub.wait_in_flight_settled(Duration::from_secs(3));
@@ -953,19 +1225,25 @@ fn run_prompt_turn(
                     summary,
                     transcript_path,
                 } => {
+                    let (harness_digest, harness_hash) = reload_harness_digest(&harness);
+                    let summary_with_harness = match harness_digest {
+                        Some(d) => format!("{summary}\n\n{d}"),
+                        None => summary,
+                    };
                     let applied_new_len = {
                         let mut st = sess_arc.lock().map_err(|_| "session lock poisoned")?;
                         if st.messages.len() == pre_len {
                             st.messages = rebuild_compacted_messages(
                                 &st.messages,
                                 split,
-                                &summary,
+                                &summary_with_harness,
                                 Some(&transcript_path),
                             );
                             st.last_prompt_tokens = 0;
                             st.compaction_cooldown_rounds = 2;
                             st.akv_dropped_indices.clear();
                             st.akv_ever_dropped = false;
+                            st.last_emitted_harness_hash = harness_hash;
                             Some(st.messages.len())
                         } else {
                             None
@@ -1190,6 +1468,24 @@ fn run_prompt_turn(
 
         let mut cancelled_mid_batch = false;
         let mut batch_images: Vec<ToolImageAttachment> = Vec::new();
+        let mut pending_active_fold: Option<PendingActiveFold> = None;
+        let subagent_env = SubagentRuntimeEnv {
+            session_id: session_id.clone(),
+            cwd: cwd.clone(),
+            base_url: ready.base_url.clone(),
+            default_model: ready.health.model.clone(),
+            max_ctx,
+            max_output_tokens,
+            llm_timeout_secs: cfg.llm_timeout_secs,
+            enable_thinking,
+            reasoning_effort: reasoning_effort.map(str::to_owned),
+            parent_runtime: runtime,
+            harness: Arc::clone(&harness),
+            mcp_hub: Arc::clone(&mcp_hub),
+            permissions: Arc::clone(&permissions),
+            transport: transport.clone(),
+            parent_cancel: Arc::clone(cancel),
+        };
         for (idx, tc) in resp.tool_calls.iter().enumerate() {
             if cancel.load(Ordering::Acquire) {
                 cancelled_mid_batch = true;
@@ -1242,7 +1538,23 @@ fn run_prompt_turn(
                 locations,
             );
 
-            let outcome = execute_tool(&exec_ctx, &tc.id, &tc.name, &parsed_args);
+            let mut host_bridge = SessionReplHostBridge {
+                cwd: &cwd,
+                vision_supported: ready.health.vision,
+                harness: &harness,
+                subagents: &subagents,
+                subagent_env: &subagent_env,
+                cancel,
+                pending_images: &mut batch_images,
+                pending_fold: &mut pending_active_fold,
+            };
+            let outcome = execute_tool_with_host(
+                &exec_ctx,
+                &tc.id,
+                &tc.name,
+                &parsed_args,
+                Some(&mut host_bridge),
+            );
             let status = if outcome.ok { "completed" } else { "failed" };
             transport.send_tool_call_update(
                 &session_id,
@@ -1268,6 +1580,12 @@ fn run_prompt_turn(
                 }
             }
 
+            if let Some(advisory) = loop_guard.record(&tc.name, &parsed_args) {
+                transport.send_thought_chunk(&session_id, &format!("{}\n", advisory.message()));
+                tool_content.push_str("\n\n");
+                tool_content.push_str(advisory.message());
+            }
+
             if let Ok(mut st) = sess_arc.lock() {
                 st.messages.push(json!({
                     "role": "tool",
@@ -1283,7 +1601,130 @@ fn run_prompt_turn(
             return Ok("cancelled");
         }
 
-        if !batch_images.is_empty() {
+        // Execute any active context fold requested by `rlm.compact(...)` cleanly after all
+        // tool results in this batch are recorded, keeping strict role alternation, live REPL
+        // vars, and any newly attached images from this batch.
+        let mut folded_this_round = false;
+        if let Some(fold_req) = pending_active_fold {
+            let pre_messages = {
+                let st = sess_arc.lock().map_err(|_| "session lock poisoned")?;
+                st.messages.clone()
+            };
+            let pre_len = pre_messages.len();
+            // S4: If preserve_tail > 0 already covers the entire history (no safe split exists),
+            // skip folding instead of dropping everything!
+            let active_split = if fold_req.preserve_tail > 0 {
+                match find_active_fold_split(&pre_messages, fold_req.preserve_tail) {
+                    Some(split) => Some(split),
+                    None => {
+                        transport.send_thought_chunk(
+                            &session_id,
+                            &format!(
+                                "[active context fold skipped: preserve_tail={} covers all {pre_len} message(s)]\n",
+                                fold_req.preserve_tail
+                            ),
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let should_fold = fold_req.preserve_tail == 0 || active_split.is_some();
+            let raw_json = should_fold
+                .then(|| serde_json::to_vec_pretty(&pre_messages).ok())
+                .flatten();
+            let direct_summary = fold_req
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let outcome = if !should_fold {
+                None
+            } else if let Some(summary) = direct_summary {
+                let transcript_path = raw_json
+                    .as_deref()
+                    .and_then(|b| {
+                        create_exclusive_spill_with_ext(mcp_hub.spill_dir(), "transcript", "json", b)
+                            .ok()
+                    });
+                Some((summary, transcript_path))
+            } else {
+                match run_prefix_reusing_summary_compaction(
+                    &ready.base_url,
+                    &ready.health.model,
+                    &pre_messages,
+                    &session_tools_schema,
+                    enable_thinking,
+                    reasoning_effort,
+                    max_ctx,
+                    cfg.llm_timeout_secs,
+                    mcp_hub.spill_dir(),
+                    cancel,
+                    None,
+                ) {
+                    CompactionOutcome::Cancelled => {
+                        mcp_hub.wait_in_flight_settled(Duration::from_secs(3));
+                        return Ok("cancelled");
+                    }
+                    CompactionOutcome::Compacted {
+                        summary,
+                        transcript_path,
+                    } => Some((summary, Some(transcript_path))),
+                    CompactionOutcome::Fallback => None,
+                }
+            };
+            if let Some((summary, transcript_path)) = outcome {
+                let live_vars = if fold_req.live_vars.is_empty() {
+                    query_live_repl_vars(&repl)
+                } else {
+                    fold_req.live_vars
+                };
+                let (harness_digest, harness_hash) = reload_harness_digest(&harness);
+                let new_len = {
+                    let mut st = sess_arc.lock().map_err(|_| "session lock poisoned")?;
+                    if let Some(rebuilt) = rebuild_active_folded_messages(
+                        &st.messages,
+                        fold_req.preserve_tail,
+                        &summary,
+                        transcript_path.as_deref(),
+                        &live_vars,
+                        harness_digest.as_deref(),
+                        &batch_images,
+                    ) {
+                        st.messages = rebuilt;
+                        st.last_prompt_tokens = 0;
+                        st.compaction_cooldown_rounds = 2;
+                        st.akv_dropped_indices.clear();
+                        st.akv_ever_dropped = false;
+                        st.last_emitted_harness_hash = harness_hash;
+                        Some(st.messages.len())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(new_len) = new_len {
+                    folded_this_round = true;
+                    loop_guard.reset();
+                    let archive_suffix = transcript_path
+                        .as_ref()
+                        .map(|p| format!("; transcript archived at {}", p.display()))
+                        .unwrap_or_default();
+                    transport.send_thought_chunk(
+                        &session_id,
+                        &format!(
+                            "[active context fold ({pre_len} -> {new_len} messages; {} live REPL vars){archive_suffix}]\n",
+                            live_vars.len()
+                        ),
+                    );
+                } else if let Some(tp) = transcript_path {
+                    let _ = std::fs::remove_file(tp);
+                }
+            }
+        }
+
+        if !folded_this_round && !batch_images.is_empty() {
             let mut parts: Vec<Value> = Vec::with_capacity(batch_images.len() * 2);
             for img in batch_images {
                 parts.push(json!({ "type": "text", "text": format!("Image {}:", img.path) }));
@@ -1325,10 +1766,10 @@ fn build_static_system_prompt(
          Active code runtime: {active_desc}.\n\n\
          Tools:\n\
          - read_file: view text files (targeted line ranges or offset/limit for large files) or image files (PNG, JPEG, BMP, PPM/PGM).\n\
-         - edit_file: exact-text replacements in an existing file; combine multiple non-overlapping changes to one file in one call via `edits`.\n\
+         - edit_file: exact-text replacements in an existing file; prefer flat `old_text`/`new_text` for a single edit, or `edits` when batching multiple non-overlapping changes to one file.\n\
          - write_file: create or overwrite a file.\n\
          - bash: each call runs in a fresh shell in {} (`cd` does not carry over). Default timeout is 120s (pass `timeout_secs` up to 600; exceeding 64 MiB output stops the command's process group). Background jobs (`&`, `nohup`) survive normal return until the session closes; start persistent daemons with `setsid CMD > /tmp/NAME.log 2>&1 < /dev/null &` so they also survive timeouts and session exit. Long output keeps start and end and saves full output to a file. Prefer `rg` over `grep`.\n\
-         - python: stateful exploration, data processing, and scripting in a persistent Python/IPython REPL (variables and imports persist across calls).\n",
+         - python: stateful exploration, data processing, and scripting in a persistent Python REPL (variables, imports, and top-level `await` persist across calls). Use preloaded `rlm` for parallel local subagents (`rlm.spawn`/`rlm.collect`/`rlm.run_subagent`), active context folding (`rlm.compact`), REPL state (`rlm.vars`/`snapshot`/`restore`), continual harness (`rlm.harness.*`, `rlm.goal`, `rlm.progress`), and `rlm.attach_image`.\n",
         cwd.display(),
         cwd.display()
     );
@@ -1392,6 +1833,374 @@ fn prepend_notice_to_user_msg(user_msg: &mut Value, notice: &str) {
         _ => {
             user_msg["content"] = Value::String(notice.to_owned());
         }
+    }
+}
+
+const MAX_REPL_ATTACHED_IMAGES_PER_BATCH: usize = 8;
+
+struct PendingActiveFold {
+    summary: Option<String>,
+    preserve_tail: usize,
+    live_vars: Vec<ReplVarInfo>,
+}
+
+struct SessionReplHostBridge<'a> {
+    cwd: &'a Path,
+    vision_supported: bool,
+    harness: &'a Arc<Mutex<ContinualHarness>>,
+    subagents: &'a Arc<SubagentManager>,
+    subagent_env: &'a SubagentRuntimeEnv,
+    cancel: &'a AtomicBool,
+    pending_images: &'a mut Vec<ToolImageAttachment>,
+    pending_fold: &'a mut Option<PendingActiveFold>,
+}
+
+impl ReplHostBridge for SessionReplHostBridge<'_> {
+    fn handle(&mut self, op: &str, payload: &Value) -> Result<Value, String> {
+        match op {
+            "subagent_spawn" => {
+                let req = parse_spawn_request_with_harness(payload, self.harness, 1, None)?;
+                self.subagents.spawn(self.subagent_env.clone(), req)
+            }
+            "subagent_collect" => {
+                let ids: Vec<String> = payload
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "subagent_collect requires 'ids' array".to_owned())?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let timeout_secs = payload
+                    .get("timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_SUBAGENT_TIMEOUT_SECS)
+                    .clamp(1, MAX_SUBAGENT_TIMEOUT_SECS);
+                let items = self.subagents.collect(
+                    &ids,
+                    Duration::from_secs(timeout_secs),
+                    Some(self.cancel),
+                )?;
+                Ok(Value::Array(items))
+            }
+            "subagent_list" => Ok(Value::Array(self.subagents.list()?)),
+            "subagent_cancel" => {
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "subagent_cancel requires string 'id'".to_owned())?;
+                self.subagents.cancel(id)
+            }
+            "subagent_delete" => {
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "subagent_delete requires string 'id'".to_owned())?;
+                self.subagents.delete(id)
+            }
+            "harness" => {
+                let mut h = self
+                    .harness
+                    .lock()
+                    .map_err(|_| "harness lock poisoned".to_owned())?;
+                h.handle_rpc(payload)
+            }
+            "goal" => {
+                let mut h = self
+                    .harness
+                    .lock()
+                    .map_err(|_| "harness lock poisoned".to_owned())?;
+                if payload.get("clear").and_then(Value::as_bool) == Some(true) {
+                    let version = h.set_goal(None)?;
+                    return Ok(json!({ "goal": Value::Null, "version": version }));
+                }
+                match payload.get("text") {
+                    None | Some(Value::Null) => {
+                        let _ = h.reload();
+                        Ok(json!({
+                            "goal": h.state().goal,
+                            "version": h.version(),
+                        }))
+                    }
+                    Some(Value::String(s)) => {
+                        let version = h.set_goal(Some(s.clone()))?;
+                        Ok(json!({
+                            "goal": h.state().goal,
+                            "version": version,
+                        }))
+                    }
+                    Some(_) => Err("goal 'text' must be a string or null".to_owned()),
+                }
+            }
+            "progress" => {
+                let note = payload
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "progress requires string 'note'".to_owned())?;
+                let mut h = self
+                    .harness
+                    .lock()
+                    .map_err(|_| "harness lock poisoned".to_owned())?;
+                let version = h.add_progress(note.to_owned())?;
+                Ok(json!({
+                    "version": version,
+                    "count": h.state().progress_notes.len(),
+                }))
+            }
+            "attach_image" => {
+                let path = payload
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "attach_image requires string 'path'".to_owned())?;
+                if self.pending_images.len() >= MAX_REPL_ATTACHED_IMAGES_PER_BATCH {
+                    return Err(format!(
+                        "attach_image limit reached (max {MAX_REPL_ATTACHED_IMAGES_PER_BATCH} images per tool batch)"
+                    ));
+                }
+                let (label, maybe_att) = load_image_attachment(self.cwd, path)?;
+                match maybe_att {
+                    Some(att) if self.vision_supported && is_supported_m3tis_image_mime(&att.mime) => {
+                        let mime = att.mime.clone();
+                        self.pending_images.push(att);
+                        Ok(json!({
+                            "attached": true,
+                            "label": label,
+                            "mime": mime,
+                        }))
+                    }
+                    Some(att) if !self.vision_supported => Ok(json!({
+                        "attached": false,
+                        "label": label,
+                        "mime": att.mime,
+                        "reason": "active model has no vision encoder",
+                    })),
+                    _ => Ok(json!({
+                        "attached": false,
+                        "label": label,
+                        "reason": "image unsupported or exceeds M3TiS vision limits",
+                    })),
+                }
+            }
+            "compact" => {
+                let summary = match payload.get("summary") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(_) => return Err("compact 'summary' must be a string or null".to_owned()),
+                };
+                let preserve_tail = match payload.get("preserve_tail") {
+                    None | Some(Value::Null) => 0usize,
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_else(|| "compact 'preserve_tail' must be a non-negative integer".to_owned())?
+                        as usize,
+                };
+                let live_vars: Vec<ReplVarInfo> = payload
+                    .get("live_vars")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let live_var_count = live_vars.len();
+                *self.pending_fold = Some(PendingActiveFold {
+                    summary,
+                    preserve_tail,
+                    live_vars,
+                });
+                Ok(json!({
+                    "queued": true,
+                    "live_var_count": live_var_count,
+                    "preserve_tail": preserve_tail,
+                }))
+            }
+            other => Err(format!("unknown REPL host operation '{other}'")),
+        }
+    }
+}
+
+fn query_live_repl_vars(repl: &Arc<Mutex<PythonRepl>>) -> Vec<ReplVarInfo> {
+    let Ok(mut guard) = repl.lock() else {
+        return Vec::new();
+    };
+    if !guard.is_running() {
+        return Vec::new();
+    }
+    guard.list_names().unwrap_or_default()
+}
+
+fn format_live_vars_note(vars: &[ReplVarInfo]) -> String {
+    if vars.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n\n[Live Python REPL variables preserved across fold:]");
+    for v in vars.iter().take(32) {
+        out.push_str(&format!("\n- {} ({}): {}", v.name, v.type_name, v.preview));
+    }
+    if vars.len() > 32 {
+        out.push_str(&format!("\n- ... ({} more variable(s))", vars.len() - 32));
+    }
+    out
+}
+
+/// End-of-turn `/compact` rebuild: preserves `messages[0]` and ends on `role: "assistant"`
+/// so the user's next prompt maintains strict user/assistant role alternation.
+fn rebuild_slash_compacted_messages(
+    messages: &[Value],
+    summary: &str,
+    transcript_path: Option<&Path>,
+    live_vars: &[ReplVarInfo],
+    harness_digest: Option<&str>,
+) -> Vec<Value> {
+    let vars_note = format_live_vars_note(live_vars);
+    let digest_note = harness_digest
+        .map(|d| format!("\n\n{d}"))
+        .unwrap_or_default();
+    let archive_note = transcript_path
+        .map(|p| format!("\n\n[Full pre-compaction transcript archived at: {}]", p.display()))
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(3);
+    if let Some(sys) = messages.first() {
+        out.push(sys.clone());
+    }
+    out.push(json!({
+        "role": "user",
+        "content": "[Context compacted] Summarize the progress, decisions, and state from the earlier conversation.",
+    }));
+    out.push(json!({
+        "role": "assistant",
+        "content": format!("{summary}{vars_note}{digest_note}{archive_note}"),
+    }));
+    out
+}
+
+fn reload_harness_digest(harness: &Arc<Mutex<ContinualHarness>>) -> (Option<String>, u64) {
+    let Ok(mut h) = harness.lock() else {
+        return (None, 0);
+    };
+    let _ = h.reload();
+    let digest = h.render_digest();
+    let hash = h.digest_hash();
+    (digest, hash)
+}
+
+/// Find the nearest safe tail boundary `split >= 2` at or before `len - preserve_tail` for
+/// active `rlm.compact(preserve_tail=N)` folding: picks the closest `assistant` OR genuine
+/// `user` boundary (never detaching an image user message from its preceding tool batch, never
+/// starting on a `tool` message), and returns `None` when `preserve_tail` already covers the
+/// whole history so callers skip the fold instead of dropping everything (S4).
+fn find_active_fold_split(messages: &[Value], preserve_tail: usize) -> Option<usize> {
+    if preserve_tail == 0 || messages.len() <= preserve_tail + 2 {
+        return None;
+    }
+    let target = messages
+        .len()
+        .saturating_sub(preserve_tail)
+        .min(messages.len() - 1);
+    let role_at = |i: usize| messages[i].get("role").and_then(Value::as_str);
+    for i in (2..=target).rev() {
+        let is_genuine_user = role_at(i) == Some("user") && role_at(i - 1) != Some("tool");
+        let is_assistant = role_at(i) == Some("assistant");
+        if is_genuine_user || is_assistant {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Mid-turn `rlm.compact(...)` active fold: preserves `messages[0]` and ends ready for the
+/// next assistant turn (preserving any images attached in the same tool batch). Returns `None`
+/// when `preserve_tail > 0` already covers the entire history (S4).
+fn rebuild_active_folded_messages(
+    messages: &[Value],
+    preserve_tail: usize,
+    summary: &str,
+    transcript_path: Option<&Path>,
+    live_vars: &[ReplVarInfo],
+    harness_digest: Option<&str>,
+    batch_images: &[ToolImageAttachment],
+) -> Option<Vec<Value>> {
+    let vars_note = format_live_vars_note(live_vars);
+    let digest_note = harness_digest
+        .map(|d| format!("\n\n{d}"))
+        .unwrap_or_default();
+    let enriched_summary = format!("{summary}{vars_note}{digest_note}");
+
+    if preserve_tail > 0 {
+        let split = find_active_fold_split(messages, preserve_tail)?;
+        let mut out =
+            rebuild_compacted_messages(messages, split, &enriched_summary, transcript_path);
+        if !batch_images.is_empty() {
+            append_images_to_messages(&mut out, batch_images);
+        }
+        return Some(out);
+    }
+
+    let mut out = Vec::with_capacity(2);
+    if let Some(sys) = messages.first() {
+        out.push(sys.clone());
+    }
+    let archive_note = transcript_path
+        .map(|p| format!("\n\n[Full pre-compaction transcript archived at: {}]", p.display()))
+        .unwrap_or_default();
+    let folded_text = format!(
+        "[Context folded by agent]{archive_note}\n\nSummary of progress so far:\n{enriched_summary}\n\nContinue from this folded state."
+    );
+    if batch_images.is_empty() {
+        out.push(json!({
+            "role": "user",
+            "content": folded_text,
+        }));
+    } else {
+        let mut parts = vec![json!({ "type": "text", "text": folded_text })];
+        for img in batch_images {
+            parts.push(json!({ "type": "text", "text": format!("Image {}:", img.path) }));
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": img.data_url },
+            }));
+        }
+        out.push(json!({
+            "role": "user",
+            "content": parts,
+        }));
+    }
+    Some(out)
+}
+
+fn append_images_to_messages(messages: &mut Vec<Value>, batch_images: &[ToolImageAttachment]) {
+    if batch_images.is_empty() {
+        return;
+    }
+    let last_is_user = messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        == Some("user");
+    if last_is_user {
+        let last = messages.last_mut().unwrap();
+        let mut parts = match last.get("content") {
+            Some(Value::Array(arr)) => arr.clone(),
+            Some(Value::String(s)) if !s.is_empty() => vec![json!({ "type": "text", "text": s })],
+            _ => Vec::new(),
+        };
+        for img in batch_images {
+            parts.push(json!({ "type": "text", "text": format!("Image {}:", img.path) }));
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": img.data_url },
+            }));
+        }
+        last["content"] = Value::Array(parts);
+    } else {
+        let mut parts: Vec<Value> = Vec::with_capacity(batch_images.len() * 2);
+        for img in batch_images {
+            parts.push(json!({ "type": "text", "text": format!("Image {}:", img.path) }));
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": img.data_url },
+            }));
+        }
+        messages.push(json!({
+            "role": "user",
+            "content": parts,
+        }));
     }
 }
 
@@ -1554,6 +2363,7 @@ fn run_prefix_reusing_summary_compaction(
     timeout_secs: u64,
     spill_dir: &Path,
     cancel: &AtomicBool,
+    focus: Option<&str>,
 ) -> CompactionOutcome {
     if cancel.load(Ordering::Acquire) {
         return CompactionOutcome::Cancelled;
@@ -1585,15 +2395,22 @@ fn run_prefix_reusing_summary_compaction(
         Err(_) => return CompactionOutcome::Fallback,
     };
 
+    let focus_block = focus
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|f| format!("\nAdditional focus to preserve: {f}"))
+        .unwrap_or_default();
     let mut compact_messages = pre_messages[..prefix_end].to_vec();
     compact_messages.push(json!({
         "role": "user",
-        "content": "The context window is nearing capacity. Write a concise, factual handoff summary of this session so far:\n\
-                    1. User goal, requirements, and constraints.\n\
-                    2. Files read or modified (exact paths and key changes).\n\
-                    3. Commands, tests, or checks run and their exact outcomes.\n\
-                    4. Open issues and concrete next steps.\n\
-                    Preserve exact file paths, symbol names, error messages, and numbers. Do not call any tools; reply in plain text only.",
+        "content": format!(
+            "The context window is nearing capacity. Write a concise, factual handoff summary of this session so far:\n\
+             1. User goal, requirements, and constraints.\n\
+             2. Files read or modified (exact paths and key changes).\n\
+             3. Commands, tests, or checks run and their exact outcomes.\n\
+             4. Open issues and concrete next steps.{focus_block}\n\
+             Preserve exact file paths, symbol names, error messages, and numbers. Do not call any tools; reply in plain text only."
+        ),
     }));
 
     let req = ChatRequest {
@@ -2162,6 +2979,10 @@ mod tests {
             mcp_hub.sock_path().to_path_buf(),
             mcp_hub.bin_dir().to_path_buf(),
         )));
+        let _h_tmp = tempfile::tempdir().unwrap();
+        let harness = Arc::new(Mutex::new(
+            ContinualHarness::open(_h_tmp.path(), Path::new("/tmp")).unwrap(),
+        ));
 
         let mut st = SessionState {
             id: "s-test".to_owned(),
@@ -2174,6 +2995,9 @@ mod tests {
             permissions,
             mcp_hub,
             repl,
+            harness,
+            last_emitted_harness_hash: 0,
+            subagents: SubagentManager::new(),
             messages: msgs,
             akv_dropped_indices: Vec::new(),
             akv_ever_dropped: false,
@@ -2405,6 +3229,10 @@ mod tests {
             mcp_hub.sock_path().to_path_buf(),
             mcp_hub.bin_dir().to_path_buf(),
         )));
+        let _h_tmp = tempfile::tempdir().unwrap();
+        let harness = Arc::new(Mutex::new(
+            ContinualHarness::open(_h_tmp.path(), Path::new("/tmp")).unwrap(),
+        ));
 
         let mut st = SessionState {
             id: "rt-test".to_owned(),
@@ -2417,6 +3245,9 @@ mod tests {
             permissions,
             mcp_hub,
             repl,
+            harness,
+            last_emitted_harness_hash: 0,
+            subagents: SubagentManager::new(),
             messages: Vec::new(),
             akv_dropped_indices: Vec::new(),
             akv_ever_dropped: false,
@@ -2556,6 +3387,49 @@ mod tests {
         assert_eq!(rebuilt_s[1]["role"], "user");
         assert_eq!(rebuilt_s[2]["role"], "assistant");
         assert_eq!(rebuilt_s[3]["role"], "tool");
+    }
+
+    #[test]
+    fn active_fold_preserve_tail_keeps_near_tail_and_skips_when_covering_history_s4() {
+        // Multi-turn history: turn 1 (user+assistant), then turn 2 with 10 tool rounds (26 msgs total).
+        let mut msgs = vec![
+            json!({"role": "system", "content": "SYS"}),
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "assistant", "content": "ans 1"}),
+            json!({"role": "user", "content": "turn 2"}),
+        ];
+        for i in 0..11 {
+            msgs.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}")}]}));
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": format!("out {i}")}));
+        }
+        assert_eq!(msgs.len(), 26);
+
+        // S4: preserve_tail=2 must split at the nearest assistant boundary (index 24), NOT jump
+        // back to turn 2's user message at index 3!
+        let split = find_active_fold_split(&msgs, 2).expect("must find near-tail split");
+        assert_eq!(split, 24);
+        let folded = rebuild_active_folded_messages(
+            &msgs,
+            2,
+            "Summary up to round 9.",
+            None,
+            &[],
+            None,
+            &[],
+        )
+        .expect("fold must succeed");
+        assert_eq!(folded.len(), 4, "expected [sys, user(summary), assistant_10, tool_10], got {folded:?}");
+        assert_eq!(folded[0], msgs[0]);
+        assert_eq!(folded[1]["role"], "user");
+        assert_eq!(folded[2], msgs[24]);
+        assert_eq!(folded[3], msgs[25]);
+
+        // S4: preserve_tail covering the whole history must return None (skip fold), NOT drop everything!
+        assert!(find_active_fold_split(&msgs, 500).is_none());
+        assert!(
+            rebuild_active_folded_messages(&msgs, 500, "Summary", None, &[], None, &[]).is_none(),
+            "preserve_tail >= len must skip folding rather than collapsing to 2 messages"
+        );
     }
 
     #[test]

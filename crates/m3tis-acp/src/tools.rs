@@ -18,7 +18,7 @@ use crate::acp::{
     tool_text_content,
 };
 use crate::mcp_hub::PermissionState;
-use crate::repl::PythonRepl;
+use crate::repl::{PythonRepl, ReplHostBridge};
 use crate::{PermissionMode, RuntimeMode};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{
@@ -501,7 +501,7 @@ pub fn tool_definitions(runtime: RuntimeMode) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Make targeted exact-text edits in an existing file. Pass old_text + new_text for one change, or edits: [{old_text, new_text}, ...] to apply several non-overlapping changes atomically in one call. Returns a compact diff of the changed lines.",
+                "description": "Make targeted exact-text edits in an existing file. Prefer flat top-level old_text + new_text for a single edit; pass edits: [{old_text, new_text}, ...] only when applying several non-overlapping changes to the same file atomically. Returns a compact diff of the changed lines.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -590,7 +590,7 @@ pub fn tool_definitions(runtime: RuntimeMode) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "python",
-                "description": "Execute code in a persistent per-session Python/IPython REPL. Variables, imports, and functions persist across calls. Preloaded `tools` object provides tools.list(), tools.search(q), tools.schema(name), tools.call(name, **kwargs).",
+                "description": "Execute code in a persistent per-session Python REPL (top-level await supported). Variables, imports, and functions persist across calls. Preloaded `tools` provides MCP access (tools.list/search/schema/call); preloaded `rlm` provides rlm.spawn/collect/run_subagent, rlm.compact, rlm.vars/snapshot/restore, rlm.harness.*, rlm.goal/progress, and rlm.attach_image; `emit(data)` emits structured output.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -990,6 +990,17 @@ pub fn execute_tool(
     name: &str,
     args: &Value,
 ) -> ToolOutcome {
+    execute_tool_with_host(ctx, tool_call_id, name, args, None)
+}
+
+/// Execute a built-in tool call with an optional bidirectional Python REPL host bridge.
+pub fn execute_tool_with_host(
+    ctx: &ToolExecCtx<'_>,
+    tool_call_id: &str,
+    name: &str,
+    args: &Value,
+    host: Option<&mut dyn ReplHostBridge>,
+) -> ToolOutcome {
     if ctx.cancel.load(Ordering::Acquire) {
         return err_outcome("Cancelled.");
     }
@@ -1078,7 +1089,7 @@ pub fn execute_tool(
             ) {
                 return denied;
             }
-            exec_python(ctx, &norm)
+            exec_python(ctx, &norm, host)
         }
         other => err_outcome(&format!("Unknown tool '{other}'.")),
     }
@@ -1693,6 +1704,91 @@ fn encode_base64(input: &[u8]) -> String {
         _ => {}
     }
     out
+}
+
+/// Validate and load an image file using the exact same format, size, and pixel-dimension
+/// checks as `read_file` (shared by `rlm.attach_image`).
+pub(crate) fn load_image_attachment(
+    cwd: &Path,
+    path_str: &str,
+) -> Result<(String, Option<ToolImageAttachment>), String> {
+    if path_str.trim().is_empty() {
+        return Err("attach_image: 'path' cannot be empty".to_owned());
+    }
+    let abs = join_path(cwd, path_str);
+    let mut file = File::open(&abs)
+        .map_err(|e| format!("attach_image '{}': {e}", abs.display()))?;
+    let file_len = match file.metadata() {
+        Ok(m) if m.is_dir() => {
+            return Err(format!("attach_image '{}': Is a directory", abs.display()));
+        }
+        Ok(m) => m.len(),
+        Err(e) => return Err(format!("attach_image '{}': {e}", abs.display())),
+    };
+    let mut header = [0u8; 32];
+    let hdr_len = read_file_header(&mut file, &mut header)
+        .map_err(|e| format!("attach_image '{}': {e}", abs.display()))?;
+    let Some(mime) = detect_image_mime(&header[..hdr_len], &abs) else {
+        return Err(format!(
+            "attach_image '{}': not a recognized image file (supported: PNG, JPEG, BMP, PPM/PGM)",
+            abs.display()
+        ));
+    };
+    if file_len as usize > MAX_IMAGE_READ_BYTES {
+        return Err(format!(
+            "attach_image '{}': image size ({file_len} bytes) exceeds {} MiB limit",
+            abs.display(),
+            MAX_IMAGE_READ_BYTES / (1024 * 1024)
+        ));
+    }
+    let max_rest = (MAX_IMAGE_READ_BYTES as u64)
+        .saturating_sub(hdr_len as u64)
+        .saturating_add(1);
+    let mut raw = Vec::with_capacity((file_len as usize).min(MAX_IMAGE_READ_BYTES));
+    raw.extend_from_slice(&header[..hdr_len]);
+    file.take(max_rest)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("attach_image '{}': {e}", abs.display()))?;
+    if raw.len() > MAX_IMAGE_READ_BYTES {
+        return Err(format!(
+            "attach_image '{}': image size exceeds {} MiB limit",
+            abs.display(),
+            MAX_IMAGE_READ_BYTES / (1024 * 1024)
+        ));
+    }
+    let parsed_dims = parse_image_dimensions(mime, &raw);
+    let dims = parsed_dims
+        .map(|(w, h)| format!("{w}x{h}, "))
+        .unwrap_or_default();
+    let mut label = format!("Image {} [{mime}, {dims}{} bytes]", abs.display(), raw.len());
+    let dims_exceed_limit = parsed_dims.is_some_and(|(w, h)| {
+        w == 0
+            || h == 0
+            || w > MAX_IMAGE_DIM
+            || h > MAX_IMAGE_DIM
+            || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
+    });
+    let attachment = if !is_m3tis_vision_mime(mime) {
+        label.push_str(&format!(
+            "\n[note: image format {mime} is not supported by M3TiS vision (supported: PNG, JPEG, BMP, PPM/PGM); image pixels were not attached]"
+        ));
+        None
+    } else if dims_exceed_limit {
+        let (w, h) = parsed_dims.unwrap();
+        label.push_str(&format!(
+            "\n[note: image dimensions {w}x{h} exceed M3TiS vision limits (max {MAX_IMAGE_DIM}px per side, {MAX_IMAGE_PIXELS} pixels); image pixels were not attached]"
+        ));
+        None
+    } else {
+        let b64 = encode_base64(&raw);
+        let data_url = format!("data:{mime};base64,{b64}");
+        Some(ToolImageAttachment {
+            path: abs.display().to_string(),
+            mime: mime.to_owned(),
+            data_url,
+        })
+    };
+    Ok((label, attachment))
 }
 
 fn exec_read_file(cwd: &Path, args: &Value) -> ToolOutcome {
@@ -3143,7 +3239,11 @@ fn exec_bash(ctx: &ToolExecCtx<'_>, args: &Value) -> ToolOutcome {
     }
 }
 
-fn exec_python(ctx: &ToolExecCtx<'_>, args: &Value) -> ToolOutcome {
+fn exec_python(
+    ctx: &ToolExecCtx<'_>,
+    args: &Value,
+    host: Option<&mut dyn ReplHostBridge>,
+) -> ToolOutcome {
     let Some(code) = args.get("code").and_then(Value::as_str) else {
         return err_outcome("python: missing required 'code' string");
     };
@@ -3161,11 +3261,25 @@ fn exec_python(ctx: &ToolExecCtx<'_>, args: &Value) -> ToolOutcome {
     if reset {
         repl.reset();
     }
-    match repl.execute(code, Duration::from_secs(timeout_secs), Some(ctx.cancel)) {
+    match repl.execute_with_host(code, Duration::from_secs(timeout_secs), Some(ctx.cancel), host) {
         Ok(res) => {
             let mut combined = String::new();
             if !res.stdout.is_empty() {
                 combined.push_str(&res.stdout);
+            }
+            if !res.display.is_empty() {
+                for item in &res.display {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    let rendered = match item {
+                        Value::String(s) => s.clone(),
+                        other => serde_json::to_string(other).unwrap_or_default(),
+                    };
+                    combined.push_str("[display] ");
+                    combined.push_str(&rendered);
+                    combined.push('\n');
+                }
             }
             if let Some(ref val) = res.result {
                 if !combined.is_empty() && !combined.ends_with('\n') {
