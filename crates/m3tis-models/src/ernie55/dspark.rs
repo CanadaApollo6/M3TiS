@@ -106,6 +106,7 @@ pub(super) struct Proposal {
     pub(super) tokens: Vec<i32>,
     /// Row zero processes the committed anchor. Row i+1 processes draft i.
     pub(super) cumulative: Vec<f32>,
+    pub(super) used_lookup: bool,
 }
 
 impl Ernie55Engine {
@@ -174,11 +175,20 @@ impl Ernie55Engine {
         req: &GenerateRequest,
     ) -> Result<Proposal> {
         let pos = self.state.pos;
-        if let Some(tokens) = crate::propose_ngram_copy(&self.state.prefix_tokens, anchor, want) {
-            return Ok(Proposal {
-                cumulative: vec![1.0; tokens.len() + 1],
-                tokens,
-            });
+        if self.use_ngram_lookup && want >= 2 {
+            if let Some(lp) = self
+                .ngram_index
+                .propose(anchor, want)
+                .filter(|p| p.is_standalone_accepted())
+            {
+                let take = lp.tokens.len().min(want);
+                let tokens = lp.tokens[..take].to_vec();
+                return Ok(Proposal {
+                    cumulative: vec![1.0; tokens.len() + 1],
+                    tokens,
+                    used_lookup: true,
+                });
+            }
         }
         let draft = self.dspark.as_mut().unwrap();
         let w = self.weights.dspark.as_ref().unwrap();
@@ -312,7 +322,11 @@ impl Ernie55Engine {
                 "[ernie55] DSpark pos={pos} anchor={anchor} draft={tokens:?} confidence={confs:?}"
             );
         }
-        Ok(Proposal { tokens, cumulative })
+        Ok(Proposal {
+            tokens,
+            cumulative,
+            used_lookup: false,
+        })
     }
 }
 

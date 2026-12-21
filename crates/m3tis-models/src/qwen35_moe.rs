@@ -4889,6 +4889,7 @@ pub struct Qwen35MoeModel {
     compute_stream: Stream,
     graphs_enabled: bool,
     use_ngram_copy: bool,
+    ngram_index: crate::ngram_index::FlatNgramIndex,
     prof_enabled: bool,
     prof: Qwen35Prof,
     pub lora_applied: usize,
@@ -6118,7 +6119,9 @@ impl Qwen35MoeModel {
             (cfg.is_dense || all_experts_in_vram) && !prof_enabled && std::env::var_os("M3TIS_NO_GRAPH").is_none();
         // On dense Qwen3.8-27B + DFlash2, pure DFlash2 reaches 92% acceptance (7.40 tok/rd) on code-edit
         // whereas blind 6-gram copy overrides DFlash2 across edit boundaries (75% acc, -12% tok/s).
-        let use_ngram_copy = if cfg.is_dense {
+        let use_ngram_copy = if crate::ngram_index::ngram_disabled_from_env() {
+            false
+        } else if cfg.is_dense {
             std::env::var_os("M3TIS_NGRAM_COPY").is_some()
         } else {
             std::env::var_os("M3TIS_NO_NGRAM_COPY").is_none()
@@ -6172,6 +6175,7 @@ impl Qwen35MoeModel {
                 compute_stream,
                 graphs_enabled,
                 use_ngram_copy,
+                ngram_index: crate::ngram_index::FlatNgramIndex::new(),
                 prof_enabled,
                 prof: Qwen35Prof::default(),
                 lora_applied,
@@ -12226,6 +12230,10 @@ impl Qwen35MoeModel {
                     VerifyCostTier::TieredStreaming
                 };
                 let mut hs_ctrl = HybridSpecController::new(max_drafts.saturating_add(1), hs_tier);
+                if self.use_ngram_copy {
+                    self.ngram_index.clear();
+                    self.ngram_index.extend_tokens(&st.live_tokens);
+                }
 
                 while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                     let pos0 = st.pos;
@@ -12285,6 +12293,10 @@ impl Qwen35MoeModel {
                         self.compute_stream.synchronize()?;
                         st.pos += 1;
                         st.live_tokens.push(cur_tok);
+                        if self.use_ngram_copy {
+                            self.ngram_index.record_accepted(0, false);
+                            self.ngram_index.push_token(cur_tok);
+                        }
                         let next_tok = st.h_argmax.as_i32_mut()[0];
                         if self.cfg.is_stop(next_tok) {
                             if next_tok == 248_046 && st.pos + 1 < st.max_ctx {
@@ -12334,7 +12346,7 @@ impl Qwen35MoeModel {
                         continue;
                     }
 
-                    // 1. Propose `k` speculative tokens: try exact 6-gram prompt/history copy first (<5 us CPU, 0 ms GPU!),
+                    // 1. Propose `k` speculative tokens: try O(1) FlatNgramIndex prompt/history copy first,
                     //    up to 7 tokens (stays in fast m8 swapped-operand graph!), falling back to DFlash on novel spans.
                     let t_round = Instant::now();
                     let t_dr = Instant::now();
@@ -12343,11 +12355,16 @@ impl Qwen35MoeModel {
                         .min(max_room.saturating_sub(1))
                         .min(remain_gen.saturating_sub(1));
                     let mut hs_pred_accept: Option<f64> = None;
-                    let drafts = if let Some(copied) = (self.use_ngram_copy && dice_cfg.is_none())
-                        .then(|| crate::propose_ngram_copy(&st.live_tokens, cur_tok, copy_d))
-                        .flatten()
-                    {
-                        copied
+                    let lookup_hit = if self.use_ngram_copy && dice_cfg.is_none() && copy_d >= 2 {
+                        self.ngram_index
+                            .propose(cur_tok, copy_d)
+                            .filter(|p| p.is_standalone_accepted())
+                    } else {
+                        None
+                    };
+                    let (drafts, used_lookup) = if let Some(lp) = lookup_hit {
+                        let take = lp.tokens.len().min(copy_d);
+                        (lp.tokens[..take].to_vec(), true)
                     } else {
                         let dr = self.drafter.as_mut().unwrap();
                         let embed = &self.embed;
@@ -12394,7 +12411,7 @@ impl Qwen35MoeModel {
                             hs_pred_accept =
                                 Some(HybridSpecController::expected_accept_raw(&cum, chosen_k));
                         }
-                        ds
+                        (ds, false)
                     };
                     spec_stats.draft_secs += t_dr.elapsed().as_secs_f64();
                     let k = drafts.len();
@@ -12486,6 +12503,11 @@ impl Qwen35MoeModel {
                     st.live_logits = None;
                     let t_com = Instant::now();
                     self.commit_verify(st, &verify_toks[..commit_len])?;
+                    if self.use_ngram_copy {
+                        self.ngram_index
+                            .record_accepted(commit_len.saturating_sub(1), used_lookup);
+                        self.ngram_index.extend_tokens(&verify_toks[..commit_len]);
+                    }
                     if let (Some(dr), Some(taps)) = (&mut self.drafter, &st.taps_bf16) {
                         dr.ingest_taps_async(
                             &self.compute_stream,

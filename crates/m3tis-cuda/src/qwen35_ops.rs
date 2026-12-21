@@ -80,6 +80,8 @@ pub struct Qwen35Ops {
     copy_tap_f32_to_bf16: CudaFunction,
     argmax_part_f32: CudaFunction,
     argmax_reduce_f32: CudaFunction,
+    argmax_prob_part_f32: CudaFunction,
+    argmax_prob_reduce_f32: CudaFunction,
     solospec_mask_logit_f32: CudaFunction,
     solospec_carry_topk8_f32: CudaFunction,
     gather_tree_verify_multi: CudaFunction,
@@ -199,6 +201,8 @@ impl Qwen35Ops {
             copy_tap_f32_to_bf16: module.function("m3tis_qwen35_copy_tap_f32_to_bf16")?,
             argmax_part_f32: module.function("m3tis_qwen35_argmax_part_f32")?,
             argmax_reduce_f32: module.function("m3tis_qwen35_argmax_reduce_f32")?,
+            argmax_prob_part_f32: module.function("m3tis_qwen35_argmax_prob_part_f32")?,
+            argmax_prob_reduce_f32: module.function("m3tis_qwen35_argmax_prob_reduce_f32")?,
             solospec_mask_logit_f32: module.function("m3tis_qwen35_solospec_mask_logit_f32")?,
             solospec_carry_topk8_f32: module.function("m3tis_qwen35_solospec_carry_topk8_f32")?,
             gather_tree_verify_multi: module.function("m3tis_qwen35_gather_tree_verify_multi")?,
@@ -2600,6 +2604,53 @@ impl Qwen35Ops {
         ];
         unsafe {
             self.argmax_reduce_f32
+                .launch((rows as u32, 1, 1), (32, 1, 1), 0, stream, &mut args2)
+        }
+    }
+
+    /// Single-pass two-stage exact GPU FP32 argmax + top-1 softmax probability `p_max`.
+    /// Writes packed `{int32 id, float p_max}` (`id` in low 32 bits, `p_max` in high 32 bits) to
+    /// `out_pair` (`rows * 8` bytes). `part_val`, `part_idx`, and `part_sum` must hold at least
+    /// `rows * 32 * 4` bytes each.
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_prob_f32(
+        &self,
+        stream: &Stream,
+        mut logits: CuDevicePtr,
+        mut part_val: CuDevicePtr,
+        mut part_idx: CuDevicePtr,
+        mut part_sum: CuDevicePtr,
+        mut out_pair: CuDevicePtr,
+        rows: usize,
+        vocab: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut v_i = vocab as i32;
+        let mut args1: [*mut c_void; 6] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut part_val as *mut _ as *mut c_void,
+            &mut part_idx as *mut _ as *mut c_void,
+            &mut part_sum as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut v_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_prob_part_f32
+                .launch((32, rows as u32, 1), (256, 1, 1), 0, stream, &mut args1)?;
+        }
+        let mut args2: [*mut c_void; 6] = [
+            &mut part_val as *mut _ as *mut c_void,
+            &mut part_idx as *mut _ as *mut c_void,
+            &mut part_sum as *mut _ as *mut c_void,
+            &mut out_pair as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut v_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_prob_reduce_f32
                 .launch((rows as u32, 1, 1), (32, 1, 1), 0, stream, &mut args2)
         }
     }
@@ -7455,5 +7506,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gpu_qwen35_argmax_prob_f32_parity_and_edge_cases() {
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let ops = Qwen35Ops::load(&ctx).expect("qwen35 ops");
+
+        // Test 6 rows at realistic Qwen4 vocab = 152_064 covering:
+        // 0: normal peaked distribution
+        // 1: exact tie at distant indices (lowest ID must win, p_max ~= 0.5)
+        // 2: large positive shift (+1000.0) + NaN + -Inf
+        // 3: all -Inf (valid=false -> id=0, p_max=0.0)
+        // 4: all NaN (valid=false -> id=0, p_max=0.0)
+        // 5: +Inf tie (lowest ID wins, p_max=0.5)
+        let vocab = 152_064usize;
+        let rows = 6usize;
+        let mut h_logits = vec![-20.0f32; rows * vocab];
+        // Row 0: varied logits with peak at 98_765
+        for c in 0..vocab {
+            h_logits[c] = -12.0 + ((c * 37) % 1000) as f32 * 0.005;
+        }
+        h_logits[98_765] = 4.5;
+        h_logits[12_345] = 3.2;
+        // Row 1: exact 2-way tie at 7_001 and 140_009
+        for c in 0..vocab {
+            h_logits[vocab + c] = -50.0;
+        }
+        h_logits[vocab + 7_001] = 10.0;
+        h_logits[vocab + 140_009] = 10.0;
+        // Row 2: large shift +1000 with NaN and -Inf
+        for c in 0..vocab {
+            h_logits[2 * vocab + c] = f32::NEG_INFINITY;
+        }
+        h_logits[2 * vocab + 42] = 1000.0;
+        h_logits[2 * vocab + 43] = 999.0;
+        h_logits[2 * vocab + 44] = f32::NAN;
+        // Row 3: all -Inf
+        for c in 0..vocab {
+            h_logits[3 * vocab + c] = f32::NEG_INFINITY;
+        }
+        // Row 4: all NaN
+        for c in 0..vocab {
+            h_logits[4 * vocab + c] = f32::NAN;
+        }
+        // Row 5: two +Inf values
+        for c in 0..vocab {
+            h_logits[5 * vocab + c] = 0.0;
+        }
+        h_logits[5 * vocab + 500] = f32::INFINITY;
+        h_logits[5 * vocab + 90_000] = f32::INFINITY;
+
+        let d_logits = ctx.alloc_device(h_logits.len() * 4).unwrap();
+        let d_pv = ctx.alloc_device(rows * 32 * 4).unwrap();
+        let d_pi = ctx.alloc_device(rows * 32 * 4).unwrap();
+        let d_ps = ctx.alloc_device(rows * 32 * 4).unwrap();
+        let d_out = ctx.alloc_device(rows * 8).unwrap();
+        let d_ref_out = ctx.alloc_device(rows * 4).unwrap();
+        unsafe {
+            stream
+                .htod_async(d_logits.ptr(), h_logits.as_ptr() as *const u8, h_logits.len() * 4)
+                .unwrap();
+        }
+        ops.argmax_prob_f32(
+            &stream, d_logits.ptr(), d_pv.ptr(), d_pi.ptr(), d_ps.ptr(), d_out.ptr(), rows, vocab,
+        )
+        .unwrap();
+        ops.argmax_f32(&stream, d_logits.ptr(), d_pv.ptr(), d_pi.ptr(), d_ref_out.ptr(), rows, vocab)
+            .unwrap();
+
+        let mut got_pairs = vec![0u64; rows];
+        let mut ref_ids = vec![0i32; rows];
+        unsafe {
+            stream
+                .dtoh_async(got_pairs.as_mut_ptr() as *mut u8, d_out.ptr(), rows * 8)
+                .unwrap();
+            stream
+                .dtoh_async(ref_ids.as_mut_ptr() as *mut u8, d_ref_out.ptr(), rows * 4)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        // CPU FP64 reference for finite rows 0..3
+        for r in 0..3 {
+            let row = &h_logits[r * vocab..(r + 1) * vocab];
+            let mut mx = f32::NEG_INFINITY;
+            let mut best_i = 0i32;
+            for (i, &v) in row.iter().enumerate() {
+                if !v.is_nan() && v > mx {
+                    mx = v;
+                    best_i = i as i32;
+                }
+            }
+            let sum: f64 = row
+                .iter()
+                .filter(|v| v.is_finite())
+                .map(|&v| ((v - mx) as f64).exp())
+                .sum();
+            let want_p = (1.0 / sum) as f32;
+            let got_id = got_pairs[r] as i32;
+            let got_p = f32::from_bits((got_pairs[r] >> 32) as u32);
+            assert_eq!(got_id, best_i, "row {r} id mismatch");
+            assert_eq!(got_id, ref_ids[r], "row {r} diverged from argmax_f32");
+            assert!(
+                (got_p - want_p).abs() < 1e-5,
+                "row {r} p_max mismatch: got {got_p} vs want {want_p}"
+            );
+        }
+        // Row 3 (all -Inf) & Row 4 (all NaN) -> (0, 0.0)
+        for r in [3usize, 4] {
+            assert_eq!(got_pairs[r] as i32, 0);
+            assert_eq!(f32::from_bits((got_pairs[r] >> 32) as u32), 0.0);
+        }
+        // Row 5 (+Inf tie at 500 & 90_000 -> id=500, p_max=0.5)
+        assert_eq!(got_pairs[5] as i32, 500);
+        assert!((f32::from_bits((got_pairs[5] >> 32) as u32) - 0.5).abs() < 1e-6);
     }
 }

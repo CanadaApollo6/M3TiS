@@ -72,6 +72,8 @@ pub struct Ernie55Engine {
     prefill_batch: usize,
     chunk_rows: usize,
     prefix_cache: PrefixCache,
+    ngram_index: crate::ngram_index::FlatNgramIndex,
+    use_ngram_lookup: bool,
     summary: LoadSummary,
     reap_profile: Option<ReapProfile>,
     reap_bufs: Option<(DeviceBuf, DeviceBuf)>,
@@ -278,6 +280,8 @@ impl Ernie55Engine {
             prefill_batch,
             chunk_rows,
             prefix_cache,
+            ngram_index: crate::ngram_index::FlatNgramIndex::new(),
+            use_ngram_lookup: !crate::ngram_index::ngram_disabled_from_env(),
             summary,
             reap_profile: None,
             reap_bufs: None,
@@ -489,6 +493,10 @@ impl Ernie55Engine {
         let mut rng = seed_or_default(req.seed);
         let start = Instant::now();
         let mut anchor = self.sample(req.temperature, req.top_p, &mut rng)?;
+        if self.use_ngram_lookup {
+            self.ngram_index.clear();
+            self.ngram_index.extend_tokens(&self.state.prefix_tokens);
+        }
         while emit(anchor, result, on_token) && result.generated_tokens.len() < limit {
             let pos = self.state.pos;
             let want = self.weights.dspark.as_ref().map_or(0, |w| {
@@ -503,6 +511,10 @@ impl Ernie55Engine {
             if want == 0 {
                 self.forward_decode_rows(&[anchor], None)?;
                 self.ingest_draft(pos, 1)?;
+                if self.use_ngram_lookup {
+                    self.ngram_index.record_accepted(0, false);
+                    self.ngram_index.push_token(anchor);
+                }
                 result.decode_steps += 1;
                 anchor = self.sample(req.temperature, req.top_p, &mut rng)?;
                 continue;
@@ -577,6 +589,10 @@ impl Ernie55Engine {
                 self.keep_logits(committed - 1)?;
             }
             self.ingest_draft(pos, committed)?;
+            if self.use_ngram_lookup {
+                self.ngram_index.record_accepted(accepted, proposal.used_lookup);
+                self.ngram_index.extend_tokens(&verify[..committed]);
+            }
             self.stream.synchronize()?;
             result.spec_stats.total_accepted += accepted;
             result.spec_stats.commit_secs += t.elapsed().as_secs_f64();

@@ -46,6 +46,7 @@ pub struct Mistral5Ops {
     gelu_tanh_bf16: CudaFunction,
     scatter_vision_embeds: CudaFunction,
     apply_min_p_f32: CudaFunction,
+    argmax_prob_f32: CudaFunction,
 }
 
 impl Mistral5Ops {
@@ -89,6 +90,7 @@ impl Mistral5Ops {
             gelu_tanh_bf16: module.function("m3tis_m5_gelu_tanh_bf16")?,
             scatter_vision_embeds: module.function("m3tis_m5_scatter_vision_embeds")?,
             apply_min_p_f32: module.function("m3tis_m5_apply_min_p_f32")?,
+            argmax_prob_f32: module.function("m3tis_m5_argmax_prob_f32")?,
             _module: module,
         })
     }
@@ -1557,6 +1559,34 @@ impl Mistral5Ops {
                 .launch((rows as u32, 1, 1), (256, 1, 1), 0, s, &mut args)
         }
     }
+
+    /// Fused exact greedy argmax + top-1 softmax probability `p_max` over `logits[rows, vocab]`.
+    /// Writes packed `{int32 id, float p_max}` (`id` in low 32 bits, `p_max` in high 32 bits) to
+    /// `out_pair` (`rows * 8` bytes). Matches `m3tis_dice_sample_f32` greedy lowest-ID tie-break.
+    pub fn argmax_prob_f32(
+        &self,
+        s: &Stream,
+        mut logits: CuDevicePtr,
+        mut out_pair: CuDevicePtr,
+        rows: usize,
+        vocab: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut r_i = rows as i32;
+        let mut v_i = vocab as i32;
+        let mut args: [*mut c_void; 4] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut out_pair as *mut _ as *mut c_void,
+            &mut r_i as *mut _ as *mut c_void,
+            &mut v_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.argmax_prob_f32
+                .launch((rows as u32, 1, 1), (256, 1, 1), 0, s, &mut args)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2642,6 +2672,80 @@ mod tests {
                 "REAP signed max mismatch route {rt}: got {} vs want {want_mx}",
                 got_max[rt]
             );
+        }
+    }
+
+    #[test]
+    fn gpu_mistral5_argmax_prob_f32_parity_and_edge_cases() {
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let s = ctx.stream().expect("stream");
+        let ops = Mistral5Ops::load(&ctx).expect("mistral5 ops");
+
+        // 5 rows at Tekken v15 vocab = 262_144:
+        // 0: normal peaked distribution
+        // 1: exact tie at 3_333 and 250_000 (lowest ID wins, p_max = 0.5)
+        // 2: large positive shift (+1000.0) + NaN + -Inf + +Inf (non-finite skipped, matching dice_ops)
+        // 3: all -Inf -> (0, 0.0)
+        // 4: all NaN / +Inf -> (0, 0.0)
+        let vocab = 262_144usize;
+        let rows = 5usize;
+        let mut h_logits = vec![-20.0f32; rows * vocab];
+        for c in 0..vocab {
+            h_logits[c] = -12.0 + ((c * 29) % 1000) as f32 * 0.005;
+        }
+        h_logits[200_123] = 5.0;
+        h_logits[11_111] = 3.8;
+        for c in 0..vocab {
+            h_logits[vocab + c] = -50.0;
+        }
+        h_logits[vocab + 3_333] = 9.0;
+        h_logits[vocab + 250_000] = 9.0;
+        for c in 0..vocab {
+            h_logits[2 * vocab + c] = f32::NEG_INFINITY;
+        }
+        h_logits[2 * vocab + 77] = 1000.0;
+        h_logits[2 * vocab + 78] = 999.0;
+        h_logits[2 * vocab + 79] = f32::NAN;
+        h_logits[2 * vocab + 80] = f32::INFINITY;
+        for c in 0..vocab {
+            h_logits[3 * vocab + c] = f32::NEG_INFINITY;
+        }
+        for c in 0..vocab {
+            h_logits[4 * vocab + c] = if c & 1 == 0 { f32::NAN } else { f32::INFINITY };
+        }
+
+        let d_logits = ctx.alloc_device(h_logits.len() * 4).unwrap();
+        let d_out = ctx.alloc_device(rows * 8).unwrap();
+        copy_slice_htod(&d_logits, &h_logits, &s).unwrap();
+        ops.argmax_prob_f32(&s, d_logits.ptr(), d_out.ptr(), rows, vocab).unwrap();
+        let got: Vec<u64> = copy_slice_dtoh(&d_out, rows, &s).unwrap();
+
+        for r in 0..3 {
+            let row = &h_logits[r * vocab..(r + 1) * vocab];
+            let mut mx = f32::NEG_INFINITY;
+            let mut best_i = 0i32;
+            for (i, &v) in row.iter().enumerate() {
+                if v.is_finite() && v > mx {
+                    mx = v;
+                    best_i = i as i32;
+                }
+            }
+            let sum: f64 = row
+                .iter()
+                .filter(|v| v.is_finite())
+                .map(|&v| ((v - mx) as f64).exp())
+                .sum();
+            let want_p = (1.0 / sum) as f32;
+            let got_id = got[r] as i32;
+            let got_p = f32::from_bits((got[r] >> 32) as u32);
+            assert_eq!(got_id, best_i, "row {r} id mismatch");
+            assert!(
+                (got_p - want_p).abs() < 1e-5,
+                "row {r} p_max mismatch: got {got_p} vs want {want_p}"
+            );
+        }
+        for r in [3usize, 4] {
+            assert_eq!(got[r], 0u64, "non-finite row {r} must return (0, 0.0)");
         }
     }
 }

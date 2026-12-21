@@ -429,6 +429,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--lora",
     "--max-ctx",
     "--max-drafts",
+    "--mtp-tau",
     "--max-tokens",
     "--model",
     "--model-name",
@@ -571,6 +572,7 @@ fn parse_decode_tuning(
                 cpu_hybrid_always: false,
                 adaptive_draft: false,
                 tree_verify: true,
+                mtp_tau: 0.0,
             },
             max_drafts: 7,
             draft_conf: 0.7,
@@ -600,6 +602,7 @@ fn parse_decode_tuning(
                 cpu_hybrid_always: false,
                 adaptive_draft: false,
                 tree_verify: true,
+                mtp_tau: 0.0,
             },
             max_drafts: 4,
             draft_conf: 0.75,
@@ -629,6 +632,7 @@ fn parse_decode_tuning(
                 cpu_hybrid_always: false,
                 adaptive_draft: false,
                 tree_verify: true,
+                mtp_tau: 0.0,
             },
             max_drafts: 4,
             draft_conf: 0.75,
@@ -658,6 +662,7 @@ fn parse_decode_tuning(
                 cpu_hybrid_always: false,
                 adaptive_draft: false,
                 tree_verify: true,
+                mtp_tau: 0.0,
             },
             max_drafts: 4,
             draft_conf: 0.75,
@@ -687,6 +692,7 @@ fn parse_decode_tuning(
                 cpu_hybrid_always: false,
                 adaptive_draft: false,
                 tree_verify: false,
+                mtp_tau: 0.0,
             },
             max_drafts: 7,
             draft_conf: 0.45,
@@ -736,6 +742,7 @@ fn parse_decode_tuning(
     }
     t.max_drafts = parse_flag(args, "--max-drafts", t.max_drafts);
     t.draft_conf = parse_flag(args, "--draft-conf", t.draft_conf);
+    t.fwd.mtp_tau = parse_flag_checked(args, "--mtp-tau", t.fwd.mtp_tau)?;
     if is_qwen4_exp {
         t.prewarm_vram = true;
         t.prewarm_ram = true;

@@ -252,12 +252,26 @@ impl LookupProposal {
         self.match_len >= STRONG_MATCH_LEN || self.cursor_locked
     }
 
+    /// True when this history-only proposal can stand alone without model-draft corroboration
+    /// (`is_strong()` or `match_len >= AGREE_FALLBACK_MATCH_LEN`, matching the legacy 6-gram gate
+    /// plus locked warm-cursor hits).
+    #[inline]
+    pub fn is_standalone_accepted(&self) -> bool {
+        self.is_strong() || self.match_len >= AGREE_FALLBACK_MATCH_LEN
+    }
+
     /// True when this proposal qualifies for a full `wide_d`-token BurstEdit verify pass,
     /// bypassing the narrower model drafter.
     #[inline]
     pub fn qualifies_wide_burst(&self, wide_d: usize) -> bool {
         self.is_strong() && self.tokens.len() >= wide_d
     }
+}
+
+/// Shared opt-out check matching `muse_glimmer`: `M3TIS_DISABLE_NGRAM` disables `FlatNgramIndex`.
+#[inline]
+pub fn ngram_disabled_from_env() -> bool {
+    std::env::var_os("M3TIS_DISABLE_NGRAM").is_some()
 }
 
 /// Per-request intrusive trigram lookup index with a warm forward cursor.
@@ -493,6 +507,35 @@ pub fn fuse_lookup_and_model_draft(
     } else {
         model_only()
     }
+}
+
+/// Build lossless per-position draft distributions for a hybrid lookup decision at `T > 0`.
+///
+/// For [`DraftSource::LookupAgreed`], the branch decision was conditioned on the model drafter's
+/// sampled prefix agreeing with the lookup; preserving `model_dists` for that agreed prefix
+/// ensures the unconditional proposal law matches across both branches, while positions past
+/// the agreed prefix (reached only after the prefix is accepted) and history-only strong/wide
+/// lookups safely use exact delta distributions `[(tok, 1.0)]`.
+pub fn build_hybrid_draft_dists(
+    decision: &HybridDraftDecision,
+    model_dists: &[Vec<(usize, f64)>],
+) -> Vec<Vec<(usize, f64)>> {
+    let keep_model = match decision.source {
+        DraftSource::LookupAgreed => model_dists
+            .len()
+            .min(MIN_AGREE_TOKENS)
+            .min(decision.tokens.len()),
+        _ => 0,
+    };
+    let mut out = Vec::with_capacity(decision.tokens.len());
+    for (i, &tok) in decision.tokens.iter().enumerate() {
+        if i < keep_model {
+            out.push(model_dists[i].clone());
+        } else {
+            out.push(vec![(tok as usize, 1.0f64)]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -914,5 +957,79 @@ mod tests {
             fuse_lookup_and_model_draft(Some(&one_agree_six), &[10], 4).source,
             DraftSource::LookupAgreed
         );
+    }
+
+    #[test]
+    fn build_hybrid_draft_dists_preserves_agreed_model_prefix_and_standalone_gate() {
+        let model_dists = vec![
+            vec![(10, 0.7), (11, 0.3)],
+            vec![(20, 0.6), (21, 0.4)],
+            vec![(30, 0.9), (31, 0.1)],
+        ];
+        // LookupAgreed MUST preserve model_dists[..MIN_AGREE_TOKENS] for S1 lossless T > 0.
+        let agreed = HybridDraftDecision {
+            tokens: vec![10, 20, 77, 88],
+            source: DraftSource::LookupAgreed,
+        };
+        let built = build_hybrid_draft_dists(&agreed, &model_dists);
+        assert_eq!(built.len(), 4);
+        assert_eq!(built[0], model_dists[0]);
+        assert_eq!(built[1], model_dists[1]);
+        assert_eq!(built[2], vec![(77, 1.0)]);
+        assert_eq!(built[3], vec![(88, 1.0)]);
+
+        // LookupStrong is history-only -> exact delta distributions everywhere.
+        let strong = HybridDraftDecision {
+            tokens: vec![10, 20, 77],
+            source: DraftSource::LookupStrong,
+        };
+        let built_strong = build_hybrid_draft_dists(&strong, &model_dists);
+        assert_eq!(
+            built_strong,
+            vec![vec![(10, 1.0)], vec![(20, 1.0)], vec![(77, 1.0)]]
+        );
+
+        // ModelOnly -> exact delta fallback when passed directly (callers normally keep model_dists).
+        let model_only = HybridDraftDecision {
+            tokens: vec![10, 20],
+            source: DraftSource::ModelOnly,
+        };
+        assert_eq!(
+            build_hybrid_draft_dists(&model_only, &model_dists),
+            vec![vec![(10, 1.0)], vec![(20, 1.0)]]
+        );
+
+        // LookupAgreed with shorter model_dists (e.g., 1 token on 6-gram fallback) clamps cleanly.
+        let short_agreed = HybridDraftDecision {
+            tokens: vec![10, 77, 88],
+            source: DraftSource::LookupAgreed,
+        };
+        let built_short = build_hybrid_draft_dists(&short_agreed, &model_dists[..1]);
+        assert_eq!(built_short[0], model_dists[0]);
+        assert_eq!(built_short[1], vec![(77, 1.0)]);
+        assert_eq!(built_short[2], vec![(88, 1.0)]);
+
+        // Standalone gate matches legacy >= 6-gram threshold plus locked cursor matches.
+        let five = LookupProposal {
+            tokens: vec![1, 2, 3],
+            match_len: 5,
+            from_cursor: false,
+            cursor_locked: false,
+        };
+        let six = LookupProposal {
+            tokens: vec![1, 2, 3],
+            match_len: 6,
+            from_cursor: false,
+            cursor_locked: false,
+        };
+        let locked = LookupProposal {
+            tokens: vec![1, 2, 3],
+            match_len: 3,
+            from_cursor: true,
+            cursor_locked: true,
+        };
+        assert!(!five.is_standalone_accepted());
+        assert!(six.is_standalone_accepted());
+        assert!(locked.is_standalone_accepted());
     }
 }

@@ -20,6 +20,18 @@ __device__ __forceinline__ uint32_t ld_nc32(const uint32_t* p) {
     return v;
 }
 
+__device__ __forceinline__ uint32_t ld_cs_nc32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cs.nc.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
+    return v;
+}
+
+#if __CUDA_ARCH__ == 860
+constexpr bool SM86 = true;
+#else
+constexpr bool SM86 = false;
+#endif
+
 __device__ __forceinline__ void mma_m16n8k16_f16(
     float (&d)[4],
     const uint32_t (&a)[4],
@@ -107,7 +119,7 @@ __device__ __forceinline__ void lane_start(int lane, int& word, int& offset) {
     offset = first & 31;
 }
 
-template <int K2>
+template <int K2, bool CS = false>
 __device__ __forceinline__ void ldg_lane_words(
     const uint32_t* tile,
     int lane,
@@ -117,7 +129,8 @@ __device__ __forceinline__ void ldg_lane_words(
     lane_start<K2>(lane, word, offset);
 #pragma unroll
     for (int i = 0; i < lane_words<K2>(); ++i) {
-        w[i] = ld_nc32(tile + (word + i) % tile_words<K2>());
+        const uint32_t* p = tile + (word + i) % tile_words<K2>();
+        w[i] = CS ? ld_cs_nc32(p) : ld_nc32(p);
     }
 }
 
@@ -265,6 +278,8 @@ __device__ __forceinline__ void warp_tiles_swapped(
     int lane,
     float (&acc)[NT][4]
 ) {
+    // Evict-first streaming loads win consistently on sm_86 MUL1 m1/m8 decode/verify (64/65 m1, 65/65 m8).
+    constexpr bool STREAM = SM86 && CB == 2;
     constexpr int TW = tile_words<K2>();
     constexpr int LW = lane_words<K2>();
     const size_t kstride = (size_t)ntiles * (size_t)TW;
@@ -274,7 +289,7 @@ __device__ __forceinline__ void warp_tiles_swapped(
     if constexpr (AHEAD) {
         if (nkt > 0) {
 #pragma unroll
-            for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tb + j * TW, lane, nx[j]);
+            for (int j = 0; j < NT; ++j) ldg_lane_words<K2, STREAM>(tb + j * TW, lane, nx[j]);
         }
     }
 
@@ -288,12 +303,12 @@ __device__ __forceinline__ void warp_tiles_swapped(
             if (i + 1 < nkt) {
                 const uint32_t* tn = tb + (size_t)(i + 1) * kstride;
 #pragma unroll
-                for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tn + j * TW, lane, nx[j]);
+                for (int j = 0; j < NT; ++j) ldg_lane_words<K2, STREAM>(tn + j * TW, lane, nx[j]);
             }
         } else {
             const uint32_t* tc = tb + (size_t)i * kstride;
 #pragma unroll
-            for (int j = 0; j < NT; ++j) ldg_lane_words<K2>(tc + j * TW, lane, w[j]);
+            for (int j = 0; j < NT; ++j) ldg_lane_words<K2, STREAM>(tc + j * TW, lane, w[j]);
         }
 
         const int k = (kt0 + i) * 16;

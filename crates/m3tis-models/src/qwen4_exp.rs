@@ -4182,6 +4182,9 @@ pub struct Qwen4ExpEngine {
     drafter_ctx_log: Vec<u16>,
     /// Live, host-RAM, and persistent NVMe prefix cache.
     prefix_cache: prefix_cache::PrefixCache,
+    /// Persistent trigram lookup index with warm forward cursor (`M3TIS_DISABLE_NGRAM=1` disables).
+    ngram_index: crate::ngram_index::FlatNgramIndex,
+    use_ngram_lookup: bool,
 }
 impl Qwen4ExpEngine {
     pub fn load(
@@ -4336,6 +4339,8 @@ impl Qwen4ExpEngine {
             drafter,
             drafter_ctx_log: Vec::new(),
             prefix_cache: prefix_cache::PrefixCache::new(pfx_slots, pfx_disk),
+            ngram_index: crate::ngram_index::FlatNgramIndex::new(),
+            use_ngram_lookup: !crate::ngram_index::ngram_disabled_from_env(),
         })
     }
     #[inline]
@@ -4789,6 +4794,7 @@ impl InferenceEngine for Qwen4ExpEngine {
                 mrope_all.as_ref(),
                 limit,
                 req.max_drafts,
+                req.fwd_opts.mtp_tau,
                 req.temperature,
                 req.top_p,
                 req.seed,

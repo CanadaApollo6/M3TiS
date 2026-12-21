@@ -82,6 +82,7 @@ pub(super) struct Scratch {
     pub(super) verify_logits: DeviceBuf,   // [MTP_MAX_VERIFY, vocab_size] f32
     pub(super) filtered_logits: DeviceBuf, // [MTP_MAX_VERIFY, vocab_size] f32 (scratch for min_p so verify_logits/last_logits stay pristine)
     pub(super) greedy_id: DeviceBuf,       // [MTP_MAX_VERIFY] i32
+    pub(super) argmax_prob: DeviceBuf,     // [MTP_MAX_VERIFY] packed {i32 id, f32 p_max}
 }
 
 impl Scratch {
@@ -178,6 +179,7 @@ impl Scratch {
             verify_logits: a(MTP_MAX_VERIFY * cfg.vocab_size * 4)?,
             filtered_logits: a(MTP_MAX_VERIFY * cfg.vocab_size * 4)?,
             greedy_id: a(MTP_MAX_VERIFY * 4)?,
+            argmax_prob: a(MTP_MAX_VERIFY * 8)?,
         })
     }
 }

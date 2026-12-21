@@ -87,6 +87,10 @@ pub struct Mistral5Engine {
     chunk_rows: usize,
     prefill_batch: usize,
     summary: LoadSummary,
+    ngram_index: crate::ngram_index::FlatNgramIndex,
+    use_ngram_lookup: bool,
+    #[cfg(test)]
+    lookup_rounds: usize,
     pub(super) reap_profile: Option<ReapProfile>,
     pub(super) reap_bufs: Option<(DeviceBuf, DeviceBuf)>,
 }
@@ -319,6 +323,10 @@ impl Mistral5Engine {
             chunk_rows,
             prefill_batch,
             summary,
+            ngram_index: crate::ngram_index::FlatNgramIndex::new(),
+            use_ngram_lookup: !crate::ngram_index::ngram_disabled_from_env(),
+            #[cfg(test)]
+            lookup_rounds: 0,
             reap_profile: None,
             reap_bufs: None,
         })
@@ -435,8 +443,48 @@ impl Mistral5Engine {
         Ok(())
     }
 
+    /// Fused exact greedy argmax + raw-logit top-1 softmax probability `p_max` for row 0 of
+    /// `scratch.verify_logits` via ONE 8-byte GPU->host copy (`{int32 id, float p_max}`).
+    fn argmax_prob_first_row(&self) -> Result<(i32, f32)> {
+        let vocab = self.cfg.vocab_size;
+        self.ops.argmax_prob_f32(
+            &self.stream,
+            self.scratch.verify_logits.ptr(),
+            self.scratch.argmax_prob.ptr(),
+            1,
+            vocab,
+        )?;
+        let mut word = 0u64;
+        unsafe {
+            self.stream.dtoh_async(
+                (&mut word as *mut u64).cast::<u8>(),
+                self.scratch.argmax_prob.ptr(),
+                8,
+            )?;
+        }
+        self.stream.synchronize()?;
+        let raw_id = word as i32;
+        let p_max = f32::from_bits((word >> 32) as u32);
+        let id = if (0..vocab as i32).contains(&raw_id) {
+            raw_id
+        } else {
+            0
+        };
+        let p = if p_max.is_finite() {
+            p_max.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Ok((id, p))
+    }
+
     /// Run `draft_k` (`1..=3`) autoregressive MTP draft steps starting from `(tok_0, mtp.last_h)`
     /// at MTP position `state.pos - 1`.
+    ///
+    /// At greedy decode, reads `{int32 id, float p_max}` in ONE 8-byte GPU->host copy.
+    /// At `T > 0`, samples via DICE (`sample_verify_rows`); when `tau > 0.0`, reads raw-logit
+    /// distribution `p_max` (never the sampled token's probability!) for cumulative early stop.
+    #[allow(clippy::too_many_arguments)]
     fn draft_mtp_tokens(
         &mut self,
         tok_0: i32,
@@ -445,26 +493,44 @@ impl Mistral5Engine {
         top_p: f32,
         min_p: f32,
         eff_seed: u64,
+        tau: f32,
     ) -> Result<Vec<i32>> {
         let d = self.cfg.dim;
         let base_state_pos = self.state.pos;
         debug_assert!(base_state_pos >= 1);
+        let is_greedy = temperature <= 0.0 || top_p <= 0.0;
         let mut drafts = Vec::with_capacity(draft_k);
+        let mut cum_p = 1.0f32;
 
         // Step 0: `(emb(tok_0), mtp.last_h = h[L - 1])` at MTP pos `L - 1` -> predicts pos `L + 1`
         self.upload_embeddings(&[tok_0], 0, &[], self.scratch.mtp_emb.ptr())?;
         let h0_ptr = self.state.mtp.as_ref().unwrap().last_h.ptr();
         self.run_mtp_rows(1, base_state_pos - 1, self.scratch.mtp_emb.ptr(), h0_ptr, true)?;
-        let d0 = self.sample_verify_rows(
-            1,
-            (base_state_pos + 1) as u64,
-            temperature,
-            top_p,
-            min_p,
-            eff_seed,
-        )?[0];
+        let (d0, p0) = if is_greedy {
+            self.argmax_prob_first_row()?
+        } else {
+            // Read raw-logit `p_max` before sampling.
+            let p = if tau > 0.0 {
+                self.argmax_prob_first_row()?.1
+            } else {
+                1.0
+            };
+            let tok = self.sample_verify_rows(
+                1,
+                (base_state_pos + 1) as u64,
+                temperature,
+                top_p,
+                min_p,
+                eff_seed,
+            )?[0];
+            (tok, p)
+        };
         drafts.push(d0);
         if d0 == EOS_TOKEN_ID {
+            return Ok(drafts);
+        }
+        let (_, cont) = crate::mtp_tau_step(0, &mut cum_p, p0, tau);
+        if !cont {
             return Ok(drafts);
         }
 
@@ -482,16 +548,33 @@ impl Mistral5Engine {
                 self.scratch.mtp_h_in.ptr(),
                 true,
             )?;
-            let dk = self.sample_verify_rows(
-                1,
-                (base_state_pos + 1 + step) as u64,
-                temperature,
-                top_p,
-                min_p,
-                eff_seed,
-            )?[0];
-            drafts.push(dk);
-            if dk == EOS_TOKEN_ID {
+            let (dk, pk) = if is_greedy {
+                self.argmax_prob_first_row()?
+            } else {
+                // Read raw-logit `p_max` before sampling.
+                let p = if tau > 0.0 {
+                    self.argmax_prob_first_row()?.1
+                } else {
+                    1.0
+                };
+                let tok = self.sample_verify_rows(
+                    1,
+                    (base_state_pos + 1 + step) as u64,
+                    temperature,
+                    top_p,
+                    min_p,
+                    eff_seed,
+                )?[0];
+                (tok, p)
+            };
+            let (keep, cont) = crate::mtp_tau_step(step, &mut cum_p, pk, tau);
+            if keep {
+                drafts.push(dk);
+                if dk == EOS_TOKEN_ID {
+                    break;
+                }
+            }
+            if !cont {
                 break;
             }
         }
@@ -869,6 +952,11 @@ impl Mistral5Engine {
                 .map_or(0, |m| m.depth)
                 .min(MTP_MAX_VERIFY - 1);
             let max_drafts = req.max_drafts.min(mtp_max_depth);
+            let mtp_tau = crate::resolve_mtp_tau(req.fwd_opts.mtp_tau);
+            if self.use_ngram_lookup {
+                self.ngram_index.clear();
+                self.ngram_index.extend_tokens(&self.state.prefix_tokens);
+            }
 
             'decode: while generated.len() < req.max_tokens && self.state.pos < self.state.max_ctx {
                 let rem_tokens = req.max_tokens - generated.len();
@@ -918,6 +1006,10 @@ impl Mistral5Engine {
                     }
                     self.state.pos += 1;
                     self.state.prefix_tokens.push(cur_tok);
+                    if self.use_ngram_lookup {
+                        self.ngram_index.record_accepted(0, false);
+                        self.ngram_index.push_token(cur_tok);
+                    }
                     self.state.has_logits = true;
                     decode_steps += 1;
 
@@ -942,16 +1034,36 @@ impl Mistral5Engine {
                     continue;
                 }
 
-                // Speculative MTP round (`1 anchor + draft_k drafts`)
+                // Speculative MTP / FlatNgramIndex round (`1 anchor + drafts`)
                 let t_draft = Instant::now();
-                let drafts = self.draft_mtp_tokens(
-                    cur_tok,
-                    draft_k,
-                    req.temperature,
-                    req.top_p,
-                    req.min_p,
-                    eff_seed,
-                )?;
+                let lookup_hit = if self.use_ngram_lookup && draft_k >= 2 {
+                    self.ngram_index
+                        .propose(cur_tok, draft_k)
+                        .filter(|lp| lp.is_standalone_accepted())
+                } else {
+                    None
+                };
+                let (drafts, used_lookup) = if let Some(lp) = lookup_hit {
+                    #[cfg(test)]
+                    {
+                        self.lookup_rounds += 1;
+                    }
+                    let take = lp.tokens.len().min(draft_k);
+                    (lp.tokens[..take].to_vec(), true)
+                } else {
+                    (
+                        self.draft_mtp_tokens(
+                            cur_tok,
+                            draft_k,
+                            req.temperature,
+                            req.top_p,
+                            req.min_p,
+                            eff_seed,
+                            mtp_tau,
+                        )?,
+                        false,
+                    )
+                };
                 spec_stats.draft_secs += t_draft.elapsed().as_secs_f64();
 
                 let mut verify_toks = Vec::with_capacity(1 + draft_k);
@@ -1026,7 +1138,20 @@ impl Mistral5Engine {
                     )?;
                 }
 
-                // MTP catch-up: overwrite provisional positions `base_pos .. base_pos + accepted`
+                // MTP catch-up: when `used_lookup` skipped `draft_mtp_tokens`, first write the
+                // exact anchor position `base_pos - 1` using `(emb(verify_toks[0]), mtp.last_h)`.
+                if used_lookup && self.state.mtp.is_some() {
+                    self.upload_embeddings(&verify_toks[..1], 0, &[], self.scratch.mtp_emb.ptr())?;
+                    let prev_h = self.state.mtp.as_ref().unwrap().last_h.ptr();
+                    self.run_mtp_rows(
+                        1,
+                        base_pos - 1,
+                        self.scratch.mtp_emb.ptr(),
+                        prev_h,
+                        false,
+                    )?;
+                }
+                // Overwrite provisional positions `base_pos .. base_pos + accepted`
                 // with exact true-trunk `(emb(drafts[..accepted]), verify_h[..accepted])`.
                 if accepted > 0 {
                     self.upload_embeddings(
@@ -1052,6 +1177,10 @@ impl Mistral5Engine {
                 self.state
                     .prefix_tokens
                     .extend_from_slice(&verify_toks[..committed]);
+                if self.use_ngram_lookup {
+                    self.ngram_index.record_accepted(accepted, used_lookup);
+                    self.ngram_index.extend_tokens(&verify_toks[..committed]);
+                }
                 self.state.has_logits = true;
                 spec_stats.commit_secs += t_commit.elapsed().as_secs_f64();
 
@@ -2590,6 +2719,198 @@ mod tests {
                     b.max_activation
                 );
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn gpu_mistral5_lookup_and_mtp_tau_preserve_exact_mtp_kv_and_indexer() {
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+
+        let dump_mtp_and_trunk = |eng: &Mistral5Engine| -> (usize, Option<usize>, Vec<u8>) {
+            let mut out = Vec::new();
+            let mut push_prefix = |buf: &m3tis_cuda::DeviceBuf, len: usize| {
+                if len == 0 {
+                    return;
+                }
+                let mut tmp = vec![0u8; len];
+                unsafe {
+                    eng.stream
+                        .dtoh_async(tmp.as_mut_ptr(), buf.ptr(), len)
+                        .unwrap();
+                }
+                eng.stream.synchronize().unwrap();
+                out.extend_from_slice(&tmp);
+            };
+            let max_ctx = eng.state.max_ctx;
+            let trunk_pos = eng.state.pos;
+            for d in &eng.state.dsa_layers {
+                let kv_row = d.kv_cache.len() / max_ctx;
+                let idx_row = d.idx_k_cache.len() / max_ctx;
+                push_prefix(&d.kv_cache, trunk_pos * kv_row);
+                push_prefix(&d.idx_k_cache, trunk_pos * idx_row);
+            }
+            let mtp_pos = eng.state.mtp.as_ref().map(|m| m.pos);
+            if let Some(m) = &eng.state.mtp {
+                let kv_row = m.dsa.kv_cache.len() / max_ctx;
+                let idx_row = m.dsa.idx_k_cache.len() / max_ctx;
+                push_prefix(&m.dsa.kv_cache, m.pos * kv_row);
+                push_prefix(&m.dsa.idx_k_cache, m.pos * idx_row);
+                push_prefix(&m.last_h, m.last_h.len());
+            }
+            (trunk_pos, mtp_pos, out)
+        };
+
+        for flash_mode in [false, true] {
+            let tag = if flash_mode { "m5_s1_flash" } else { "m5_s1_nano" };
+            let dir = temp_dir(tag);
+            let (ckpt, pack) = write_synthetic_mistral5_with_experts(&dir, flash_mode, 32, 2);
+            let opts = LoadOptions {
+                vram_gib: Some(0.5),
+                ram_gib: 0.5,
+                max_ctx: 256,
+                ..LoadOptions::default()
+            };
+
+            // Build a prompt that deterministically triggers a >=6-gram lookup hit on Round 1
+            // where the lookup draft (`[70, 71, 72]`) differs from the model's next token, so
+            // `cur_tok` after verify differs from `verify_toks[0]` (catching S1 immediately!).
+            let anchor = [21i32, 22, 23, 24, 25];
+            let mut seen: Vec<i32> = Vec::new();
+            let mut prompt = Vec::new();
+            {
+                let mut probe = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+                probe.use_ngram_lookup = false;
+                for _ in 0..16 {
+                    prompt.clear();
+                    for &t in &seen {
+                        prompt.extend_from_slice(&anchor);
+                        prompt.push(t);
+                        prompt.extend_from_slice(&[70, 71, 72, 73]);
+                    }
+                    prompt.extend_from_slice(&anchor);
+                    let r = probe
+                        .generate_stream(
+                            &GenerateRequest {
+                                prompt_tokens: &prompt,
+                                max_tokens: 1,
+                                max_drafts: 0,
+                                conf_threshold: 0.0,
+                                temperature: 0.0,
+                                top_p: 1.0,
+                                min_p: 0.0,
+                                seed: 7,
+                                fwd_opts: ForwardOpts::default(),
+                                vision_spans: &[],
+                            },
+                            &mut |_| true,
+                        )
+                        .unwrap();
+                    let t0 = r.generated_tokens[0];
+                    if seen.contains(&t0) {
+                        break;
+                    }
+                    seen.push(t0);
+                }
+            }
+            assert!(
+                !seen.is_empty(),
+                "{tag}: failed to construct lookup-triggering prompt"
+            );
+
+            let base_req = GenerateRequest {
+                prompt_tokens: &prompt,
+                max_tokens: 10,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 7,
+                fwd_opts: ForwardOpts::default(),
+                vision_spans: &[],
+            };
+
+            // 1. Fresh serial reference (max_drafts = 0)
+            let mut eng_serial = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            eng_serial.use_ngram_lookup = false;
+            let out_serial = eng_serial.generate_stream(&base_req, &mut |_| true).unwrap();
+            let state_serial = dump_mtp_and_trunk(&eng_serial);
+
+            // 2. Fresh lookup + MTP engine (must trigger >= 1 lookup round AND match ALL MTP KV
+            //    & indexer rows byte-for-byte with serial!)
+            let mut eng_lookup = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            eng_lookup.use_ngram_lookup = true;
+            let out_lookup = eng_lookup
+                .generate_stream(
+                    &GenerateRequest {
+                        max_drafts: 3,
+                        ..base_req
+                    },
+                    &mut |_| true,
+                )
+                .unwrap();
+            assert!(
+                eng_lookup.lookup_rounds >= 1,
+                "{tag}: expected >= 1 lookup round to exercise S1 catch-up"
+            );
+            assert_eq!(out_lookup.generated_tokens, out_serial.generated_tokens);
+            assert_eq!(
+                dump_mtp_and_trunk(&eng_lookup),
+                state_serial,
+                "{tag}: MTP KV/indexer rows after lookup round diverged from serial!"
+            );
+
+            // 3. Fresh MTP tau=0.99 engine (greedy + DICE T=0.7 invariance)
+            let mut eng_tau = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            eng_tau.use_ngram_lookup = false;
+            let out_tau = eng_tau
+                .generate_stream(
+                    &GenerateRequest {
+                        max_drafts: 3,
+                        fwd_opts: ForwardOpts {
+                            mtp_tau: 0.99,
+                            ..ForwardOpts::default()
+                        },
+                        ..base_req
+                    },
+                    &mut |_| true,
+                )
+                .unwrap();
+            assert_eq!(out_tau.generated_tokens, out_serial.generated_tokens);
+            assert_eq!(dump_mtp_and_trunk(&eng_tau), state_serial);
+
+            // DICE T=0.7 output invariance across tau=0.0 vs tau=0.99
+            let dice_req = GenerateRequest {
+                max_drafts: 3,
+                temperature: 0.7,
+                top_p: 0.95,
+                min_p: 0.05,
+                seed: 123,
+                ..base_req
+            };
+            let mut eng_d0 = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            eng_d0.use_ngram_lookup = false;
+            let out_d0 = eng_d0.generate_stream(&dice_req, &mut |_| true).unwrap();
+            let mut eng_d1 = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            eng_d1.use_ngram_lookup = false;
+            let out_d1 = eng_d1
+                .generate_stream(
+                    &GenerateRequest {
+                        fwd_opts: ForwardOpts {
+                            mtp_tau: 0.99,
+                            ..ForwardOpts::default()
+                        },
+                        ..dice_req
+                    },
+                    &mut |_| true,
+                )
+                .unwrap();
+            assert_eq!(
+                out_d1.generated_tokens, out_d0.generated_tokens,
+                "{tag}: DICE output must be identical across mtp_tau=0.0 and 0.99"
+            );
+
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

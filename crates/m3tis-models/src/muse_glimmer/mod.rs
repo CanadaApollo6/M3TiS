@@ -26,8 +26,7 @@ use crate::engine::{
 };
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
 use crate::ngram_index::{
-    DraftSource, FlatNgramIndex, HybridDraftDecision, MIN_AGREE_TOKENS,
-    fuse_lookup_and_model_draft,
+    DraftSource, FlatNgramIndex, build_hybrid_draft_dists, fuse_lookup_and_model_draft,
 };
 use crate::vision::{
     detect_vision_spec_from_loaded, encode_images_on_demand, validate_vision_spans, EncodedImage,
@@ -1641,35 +1640,6 @@ fn speculative_reject_sample_filtered(
     let last_row = &flat_logits[drafts.len() * vocab..(drafts.len() + 1) * vocab];
     let bonus = sample_logits_filtered(last_row, temperature, top_p, min_p, rng);
     (accepted, bonus)
-}
-
-/// Build lossless per-position draft distributions for a hybrid lookup decision at `T > 0`.
-///
-/// For [`DraftSource::LookupAgreed`], the branch decision was conditioned on the model drafter's
-/// sampled prefix agreeing with the lookup; preserving `model_dists` for that agreed prefix
-/// ensures the unconditional proposal law matches across both branches, while positions past
-/// the agreed prefix (reached only after the prefix is accepted) and history-only strong/wide
-/// lookups safely use exact delta distributions `[(tok, 1.0)]`.
-fn build_hybrid_draft_dists(
-    decision: &HybridDraftDecision,
-    model_dists: &[Vec<(usize, f64)>],
-) -> Vec<Vec<(usize, f64)>> {
-    let keep_model = match decision.source {
-        DraftSource::LookupAgreed => model_dists
-            .len()
-            .min(MIN_AGREE_TOKENS)
-            .min(decision.tokens.len()),
-        _ => 0,
-    };
-    let mut out = Vec::with_capacity(decision.tokens.len());
-    for (i, &tok) in decision.tokens.iter().enumerate() {
-        if i < keep_model {
-            out.push(model_dists[i].clone());
-        } else {
-            out.push(vec![(tok as usize, 1.0f64)]);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

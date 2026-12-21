@@ -392,6 +392,8 @@ pub struct ForwardOpts {
     pub adaptive_draft: bool,
     /// Milestone 8: Zero-extra-GPU-pass 2-Branch DFlash2 Speculative Tree Verification (100% lossless greedy parity!).
     pub tree_verify: bool,
+    /// Cumulative MTP `p_max` early-stop threshold (`0.0` = disabled; overridable via `M3TIS_MTP_TAU`).
+    pub mtp_tau: f32,
 }
 
 impl ForwardOpts {
@@ -428,6 +430,7 @@ impl Default for ForwardOpts {
             cpu_hybrid_always: false,
             adaptive_draft: false,
             tree_verify: true,
+            mtp_tau: 0.0,
         }
     }
 }
@@ -1169,8 +1172,9 @@ pub struct Glm53State {
     spec_keys: Vec<usize>,
     spec_ram_keys: Vec<usize>,
     warp_missing: Vec<(usize, f32)>,
-    // Exact committed token history (`len == pos`) for 0 ms 6-gram prompt-copy speculation
+    // Exact committed token history (`len == pos`) for prefix caching & n-gram index seeding
     live_tokens: Vec<i32>,
+    ngram_index: crate::ngram_index::FlatNgramIndex,
     /// True only while every committed step since reset/restore ran exact top-k routing.
     pub live_is_exact: bool,
     pending_verify: Option<PendingVerify>,
@@ -1442,7 +1446,8 @@ impl Glm53State {
         let d_step_ctrl = ctx.alloc_device(16)?;
         let step_ctrl_ev = ctx.event()?;
         let graphs_enabled = std::env::var_os("M3TIS_NO_GRAPH").is_none();
-        let ngram_copy_enabled = std::env::var_os("M3TIS_NO_NGRAM_COPY").is_none();
+        let ngram_copy_enabled = !crate::ngram_index::ngram_disabled_from_env()
+            && std::env::var_os("M3TIS_NO_NGRAM_COPY").is_none();
 
         let vram_bytes = kda_rec[0].len()
             + kda_rec[1].len()
@@ -1600,6 +1605,7 @@ impl Glm53State {
             spec_ram_keys: Vec::with_capacity(64),
             warp_missing: Vec::with_capacity(512),
             live_tokens: Vec::with_capacity(max_ctx.min(8192)),
+            ngram_index: crate::ngram_index::FlatNgramIndex::new(),
             live_is_exact: true,
             pending_verify: None,
             ngram_copy_enabled,
@@ -1623,6 +1629,7 @@ impl Glm53State {
         self.kda_cur = 0;
         self.warp_heal_steps = 0;
         self.live_tokens.clear();
+        self.ngram_index.clear();
         self.live_is_exact = true;
         self.pending_verify = None;
         stream.memset_d32_async(self.kda_rec[0].ptr(), 0, self.kda_rec[0].len() / 4)?;
@@ -2163,6 +2170,7 @@ impl Glm53Model {
         st.pos = 0;
         st.kda_cur = 0;
         st.live_tokens.clear();
+        st.ngram_index.clear();
         st.live_is_exact = false;
         st.pending_verify = None;
         let mla_n = self.cfg.mla_layers();
@@ -2787,15 +2795,29 @@ impl Glm53Model {
             let k_max = opts.self_spec_k.clamp(1, st.max_verify.saturating_sub(1));
             let rec_bytes = st.kda_rec[0].len();
             let conv_bytes = st.kda_conv.len();
+            if st.ngram_copy_enabled {
+                st.ngram_index.clear();
+                st.ngram_index.extend_tokens(&st.live_tokens);
+            }
             while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                 let max_room = (st.max_ctx - 1 - st.pos).min(k_max);
                 let remain_gen = max_tokens.saturating_sub(generated.len());
                 let copy_d = max_room.min(DF_BLOCK - 1).min(remain_gen.saturating_sub(1));
                 let td0 = Instant::now();
-                let copied = if st.ngram_copy_enabled {
-                    crate::propose_ngram_copy(&st.live_tokens, anchor, copy_d)
+                let (copied, used_lookup) = if st.ngram_copy_enabled && copy_d >= 2 {
+                    match st
+                        .ngram_index
+                        .propose(anchor, copy_d)
+                        .filter(|p| p.is_standalone_accepted())
+                    {
+                        Some(lp) => {
+                            let take = lp.tokens.len().min(copy_d);
+                            (Some(lp.tokens[..take].to_vec()), true)
+                        }
+                        None => (None, false),
+                    }
                 } else {
-                    None
+                    (None, false)
                 };
                 let drafts = if let Some(c) = copied {
                     c
@@ -2941,6 +2963,10 @@ impl Glm53Model {
 
                 let tc0 = Instant::now();
                 self.commit_verify(st, rows, keep)?;
+                if st.ngram_copy_enabled {
+                    st.ngram_index.record_accepted(accepted, used_lookup);
+                    st.ngram_index.extend_tokens(&verify_toks[..keep]);
+                }
                 committed_tokens.extend_from_slice(&verify_toks[..keep]);
                 decode_steps += keep;
                 spec_stats.commit_secs += tc0.elapsed().as_secs_f64();
@@ -5285,6 +5311,10 @@ impl Glm53Model {
         let mut anchor = first_token;
         let rec_bytes = st.kda_rec[0].len();
         let conv_bytes = st.kda_conv.len();
+        if st.ngram_copy_enabled {
+            st.ngram_index.clear();
+            st.ngram_index.extend_tokens(&st.live_tokens);
+        }
 
         while generated.len() < max_tokens && !self.cfg.eos_tokens.contains(&anchor) {
             if st.pos + 1 >= st.max_ctx {
@@ -5294,13 +5324,23 @@ impl Glm53Model {
             let remain_gen = max_tokens.saturating_sub(generated.len());
             let copy_d = max_room.min(DF_BLOCK - 1).min(remain_gen.saturating_sub(1));
 
-            // 1. Try 0 ms 6-gram prompt/history copy first; otherwise draft up to `max_room` tokens
+            // 1. Try O(1) FlatNgramIndex prompt/history copy first; otherwise draft up to `max_room` tokens
             //    on GPU using ONLY VRAM-resident experts (ZERO NVMe!)
             let td0 = Instant::now();
-            let copied = if st.ngram_copy_enabled {
-                crate::propose_ngram_copy(&st.live_tokens, anchor, copy_d)
+            let (copied, used_lookup) = if st.ngram_copy_enabled && copy_d >= 2 {
+                match st
+                    .ngram_index
+                    .propose(anchor, copy_d)
+                    .filter(|p| p.is_standalone_accepted())
+                {
+                    Some(lp) => {
+                        let take = lp.tokens.len().min(copy_d);
+                        (Some(lp.tokens[..take].to_vec()), true)
+                    }
+                    None => (None, false),
+                }
             } else {
-                None
+                (None, false)
             };
             let drafts = if let Some(c) = copied {
                 c
@@ -5423,6 +5463,10 @@ impl Glm53Model {
             // 4. Commit exact accepted prefix
             let tc0 = Instant::now();
             self.commit_verify(st, rows, keep)?;
+            if st.ngram_copy_enabled {
+                st.ngram_index.record_accepted(accepted, used_lookup);
+                st.ngram_index.extend_tokens(&verify_toks[..keep]);
+            }
             stats.commit_secs += tc0.elapsed().as_secs_f64();
 
             if hit_eos {

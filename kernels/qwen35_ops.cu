@@ -3347,6 +3347,159 @@ __global__ void __launch_bounds__(32) m3tis_qwen35_argmax_reduce_f32(
     }
 }
 
+// Bitwise IEEE classification helpers (immune to --use_fast_math folding).
+__device__ __forceinline__ bool m3tis_is_nan_f32(float x) {
+    const uint32_t u = __float_as_uint(x);
+    return ((u & 0x7f800000u) == 0x7f800000u) && ((u & 0x007fffffu) != 0u);
+}
+
+__device__ __forceinline__ bool m3tis_is_finite_f32(float x) {
+    return (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+__device__ __forceinline__ float m3tis_safe_exp_neg(float d) {
+    if (d >= 0.0f) return 1.0f;
+    if (d < -103.97f) return 0.0f;
+    return __expf(d);
+}
+
+__device__ __forceinline__ void m3tis_argmax_prob_merge(
+    float& av, int32_t& ai, float& as,
+    float bv, int32_t bi, float bs
+) {
+    if (m3tis_is_nan_f32(bv)) return;
+    if (bv > av) {
+        if (m3tis_is_finite_f32(av) && m3tis_is_finite_f32(bv)) {
+            as = as * m3tis_safe_exp_neg(av - bv) + bs;
+        } else {
+            as = bs;
+        }
+        av = bv;
+        ai = bi;
+    } else if (bv == av) {
+        if (bi < ai) ai = bi;
+        as += bs;
+    } else if (m3tis_is_finite_f32(av) && m3tis_is_finite_f32(bv)) {
+        as += bs * m3tis_safe_exp_neg(bv - av);
+    }
+}
+
+// 10a. Single-pass two-stage exact FP32 argmax + top-1 softmax probability `p_max`.
+// Matches `m3tis_qwen35_argmax_part_f32`/`reduce_f32` lowest-ID tie-break identically, and packs
+// `{int32 id, float p_max}` into one 8-byte word per row (`id` in low 32 bits, `p_max` in high 32).
+// Stage 1: grid(32, rows, 1), block(256, 1, 1).
+__global__ void __launch_bounds__(256) m3tis_qwen35_argmax_prob_part_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ part_val,   // [rows, 32]
+    int32_t* __restrict__ part_idx, // [rows, 32]
+    float* __restrict__ part_sum,   // [rows, 32]
+    int32_t rows,
+    int32_t vocab
+) {
+    const int b = blockIdx.x; // 0..31
+    const int r = blockIdx.y;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const float* row = logits + (size_t)r * (size_t)vocab;
+    float best_v = -__int_as_float(0x7f800000); // -INFINITY
+    int32_t best_i = vocab;
+    float sum_exp = 0.0f;
+    for (int i = b * 256 + tid; i < vocab; i += 32 * 256) {
+        const float v = row[i];
+        if (m3tis_is_nan_f32(v)) continue;
+        if (v > best_v) {
+            if (m3tis_is_finite_f32(best_v) && m3tis_is_finite_f32(v)) {
+                sum_exp = sum_exp * m3tis_safe_exp_neg(best_v - v) + 1.0f;
+            } else {
+                sum_exp = 1.0f;
+            }
+            best_v = v;
+            best_i = i;
+        } else if (v == best_v) {
+            if (i < best_i) best_i = i;
+            sum_exp += 1.0f;
+        } else if (m3tis_is_finite_f32(best_v) && m3tis_is_finite_f32(v)) {
+            sum_exp += m3tis_safe_exp_neg(v - best_v);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        const float os = __shfl_xor_sync(0xffffffffu, sum_exp, off);
+        m3tis_argmax_prob_merge(best_v, best_i, sum_exp, ov, oi, os);
+    }
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    __shared__ float sm_s[8];
+    if (lane == 0) {
+        sm_v[warp] = best_v;
+        sm_i[warp] = best_i;
+        sm_s[warp] = sum_exp;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float bv = (lane < 8) ? sm_v[lane] : -__int_as_float(0x7f800000);
+        int32_t bi = (lane < 8) ? sm_i[lane] : vocab;
+        float bs = (lane < 8) ? sm_s[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            const float os = __shfl_xor_sync(0xffffffffu, bs, off);
+            m3tis_argmax_prob_merge(bv, bi, bs, ov, oi, os);
+        }
+        if (lane == 0) {
+            const size_t dst = (size_t)r * 32 + b;
+            part_val[dst] = bv;
+            part_idx[dst] = bi;
+            part_sum[dst] = bs;
+        }
+    }
+}
+
+// Stage 2: grid(rows, 1, 1), block(32, 1, 1) -> writes packed `{int32 id, float p_max}` per row.
+__global__ void __launch_bounds__(32) m3tis_qwen35_argmax_prob_reduce_f32(
+    const float* __restrict__ part_val,
+    const int32_t* __restrict__ part_idx,
+    const float* __restrict__ part_sum,
+    uint64_t* __restrict__ out_pair,
+    int32_t rows,
+    int32_t vocab
+) {
+    const int r = blockIdx.x;
+    const int lane = threadIdx.x; // 0..31
+    if (r >= rows) return;
+    const size_t src = (size_t)r * 32 + lane;
+    float bv = part_val[src];
+    int32_t bi = part_idx[src];
+    float bs = part_sum[src];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        const float os = __shfl_xor_sync(0xffffffffu, bs, off);
+        m3tis_argmax_prob_merge(bv, bi, bs, ov, oi, os);
+    }
+    if (lane == 0) {
+        const float neg_inf = -__int_as_float(0x7f800000);
+        const bool valid = (bi < vocab) && (bv > neg_inf);
+        const int32_t out_id = valid ? bi : 0;
+        float p_max = 0.0f;
+        if (valid && m3tis_is_finite_f32(bs)) {
+            const float denom = fmaxf(bs, 1.0f);
+            const float inv = __fdividef(1.0f, denom);
+            if (m3tis_is_finite_f32(inv) && inv > 0.0f && inv <= 1.0f) {
+                p_max = inv;
+            }
+        }
+        out_pair[r] = (uint64_t)uint32_t(out_id) | ((uint64_t)__float_as_uint(p_max) << 32);
+    }
+}
+
 // 10b. Suppress a single token column (`mask_id`) to -INFINITY across `rows` rows of FP32 logits.
 // Launch: grid((rows + 31) / 32, 1, 1), block(32, 1, 1)
 __global__ void m3tis_qwen35_solospec_mask_logit_f32(

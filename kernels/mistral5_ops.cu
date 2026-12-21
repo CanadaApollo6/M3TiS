@@ -1458,3 +1458,87 @@ KERNEL m3tis_m5_apply_min_p_f32(float *logits, int vocab, float temperature, flo
             row[i] = -CUDART_INF_F;
     }
 }
+
+// =================================================================================================
+// 7. Fused greedy argmax + exact top-1 softmax probability `p_max` (`{int32 id, float p_max}` packed)
+// =================================================================================================
+
+// Compiled with --ftz=false for exact IEEE FP32. Skips non-finite logits and breaks ties by lowest
+// token ID, matching `m3tis_dice_sample_f32` greedy path (`dice_ops.cu`).
+// Grid: (rows, 1, 1), Block: 256. Output word: `id` in low 32 bits, `p_max` bits in high 32 bits.
+KERNEL m3tis_m5_argmax_prob_f32(const float *logits, uint64_t *out_pair, int rows, int vocab) {
+    int r = blockIdx.x;
+    if (r >= rows)
+        return;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    const float *row = logits + size_t(r) * size_t(vocab);
+
+    float best_v = -CUDART_INF_F;
+    int32_t best_i = vocab;
+    for (int i = tid; i < vocab; i += 256) {
+        float v = row[i];
+        if (isfinite(v) && (v > best_v || (v == best_v && i < best_i))) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (oi < vocab && (best_i >= vocab || ov > best_v || (ov == best_v && oi < best_i))) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    __shared__ float s_max;
+    __shared__ int32_t s_idx;
+    if (lane == 0) {
+        sm_v[warp] = best_v;
+        sm_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = sm_v[0];
+        int32_t bi = sm_i[0];
+        for (int w = 1; w < 8; ++w) {
+            if (sm_i[w] < vocab &&
+                (bi >= vocab || sm_v[w] > bv || (sm_v[w] == bv && sm_i[w] < bi))) {
+                bv = sm_v[w];
+                bi = sm_i[w];
+            }
+        }
+        s_max = bv;
+        s_idx = bi;
+    }
+    __syncthreads();
+
+    int32_t win_i = s_idx;
+    if (win_i >= vocab) {
+        if (tid == 0)
+            out_pair[r] = 0ULL;
+        return;
+    }
+    float mx = s_max;
+    float sum_exp = 0.0f;
+    for (int i = tid; i < vocab; i += 256) {
+        float v = row[i];
+        if (isfinite(v)) {
+            float diff = v - mx;
+            if (diff > -104.0f)
+                sum_exp += expf(diff);
+        }
+    }
+    float total = block_sum(sum_exp);
+    if (tid == 0) {
+        float denom = fmaxf(total, 1.0f);
+        float p_max = (isfinite(denom) && denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        if (!(p_max > 0.0f && p_max <= 1.0f))
+            p_max = 0.0f;
+        out_pair[r] = uint64_t(uint32_t(win_i)) | (uint64_t(__float_as_uint(p_max)) << 32);
+    }
+}

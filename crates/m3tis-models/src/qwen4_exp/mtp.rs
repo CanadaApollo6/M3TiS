@@ -325,6 +325,70 @@ impl Qwen4ExpModel {
         let token = self.greedy_row(&mixed, 0)?;
         Ok((x, Some(token)))
     }
+    /// Same as `mtp_forward`, but returns `(output_stacks, Some((greedy_id, p_max)))` using a single
+    /// 8-byte GPU->host copy when `draft` is true.
+    pub(super) fn mtp_forward_with_prob(
+        &mut self,
+        stack: CuDevicePtr,
+        tokens: &[i32],
+        pos: usize,
+        draft: bool,
+        commit_kv: bool,
+    ) -> Result<(DeviceBuf, Option<(i32, f32)>)> {
+        let r = tokens.len();
+        if r > self.mtp_room(pos) { return Err("MTP rows exceed the MTP cache".into()); }
+        let at = pos + position_shift();
+        let first = self.mtp.as_ref().ok_or("MTP head not loaded")?.tile_rows(at, r);
+        if commit_kv && first < r {
+            let row_bytes = self.dev.dims.hd * 4;
+            let (a, _) = self.mtp_forward(stack, &tokens[..first], pos, false, true)?;
+            let (b, pair) = self.mtp_forward_with_prob(
+                stack + (first * row_bytes) as u64,
+                &tokens[first..],
+                pos + first,
+                draft,
+                true,
+            )?;
+            let joined = self.dev.ctx.alloc_device(r * row_bytes)?;
+            self.dev.s.dtod_async(joined.ptr(), a.ptr(), a.len())?;
+            self.dev.s.dtod_async(joined.at(a.len()), b.ptr(), b.len())?;
+            return Ok((joined, pair));
+        }
+        let emb = self.embedding_with_vision(tokens, 0, &[])?;
+        let d = &self.dev;
+        let dims = d.dims;
+        let mtp = self.mtp.as_mut().ok_or("MTP head not loaded (M3TIS_QWEN4_MTP=1)")?;
+        let normed = d.temp(r * dims.hd * 4)?;
+        d.op.norm(&d.s, stack, mtp.norm_hidden.ptr(), normed.ptr(), dims.d, r * 4)?;
+        let h = d.exl(normed.ptr(), InputDType::F32, &mtp.fc_hidden, 4 * r, InputDType::F32)?;
+        let en = d.temp(r * dims.d * 4)?;
+        d.op.norm(&d.s, emb.ptr(), mtp.norm_embed.ptr(), en.ptr(), dims.d, r)?;
+        let e = d.exl(en.ptr(), InputDType::F32, &mtp.fc_embedding, r, InputDType::F32)?;
+        let x = d.ctx.alloc_device(r * dims.hd * 4)?;
+        d.op.mtp_combine(&d.s, h.ptr(), e.ptr(), x.ptr(), dims.d, r, mean_tap())?;
+        let view = mtp.view(dims);
+        let state = mtp.state.as_mut().expect("MTP state");
+        let (y, post) = d.mlp_input(&x, &mtp.layer, state, pos + position_shift(), r)?;
+        let picks = d.temp(r * dims.top_k * 4)?;
+        let weights = d.temp(r * dims.top_k * 4)?;
+        d.route(&y, &mtp.layer.moe, None, &picks, &weights, r, None)?;
+        let routed = d.temp(r * dims.d * 4)?;
+        d.experts.run_moe_ext(&d.s, &view, &d.es, y.ptr(), dims.d, InputDType::F32, picks.ptr(),
+            weights.ptr(), routed.ptr(), r, dims.top_k, true, (dims.top_k * r).min(dims.num_experts), false)?;
+        let (shared, gate) = d.shared(&y, &mtp.layer.moe, r)?;
+        d.q.shared_residual_add(&d.s, routed.ptr(), shared.ptr(), gate.ptr(), r, dims.d)?;
+        d.op.apply(&d.s, x.ptr(), post.ptr(), routed.ptr(), dims.d, r * dims.hd)?;
+        if commit_kv { state.commit_trunk_kv(d, d.active_kv_session(), at, r)?; }
+        if !draft {
+            return Ok((x, None));
+        }
+        let last = d.temp(dims.hd * 4)?;
+        d.s.dtod_async(last.ptr(), x.at((r - 1) * dims.hd * 4), dims.hd * 4)?;
+        let (mixed, _) = d.mix(&last, &mtp.final_site, 1)?;
+        let scores = self.device_logits_row(&mixed, 0)?;
+        let pair = self.greedy_with_prob(&scores)?;
+        Ok((x, Some(pair)))
+    }
     /// Zero-alloc fast path for `r <= MAX_VERIFY_GRAPH_ROWS`: writes MTP output stacks into one
     /// of the two ping-pong buffers owned by `MtpHead`, returning its device pointer and optional
     /// greedy draft token (or full FP32 logits when `want_logits` is true for stochastic drafting).
@@ -337,7 +401,39 @@ impl Qwen4ExpModel {
         want_logits: bool,
         commit_kv: bool,
     ) -> Result<(CuDevicePtr, Option<i32>, Option<Vec<f32>>)> {
-        self.mtp_forward_fast_impl(stack, tokens, pos, draft_greedy, want_logits, None, commit_kv)
+        let (ptr, tok, logits, _) = self.mtp_forward_fast_impl(
+            stack,
+            tokens,
+            pos,
+            draft_greedy,
+            want_logits,
+            false,
+            None,
+            commit_kv,
+        )?;
+        Ok((ptr, tok, logits))
+    }
+
+    /// Zero-alloc greedy MTP draft step returning `(output_stack_ptr, token_id, p_max)` via a
+    /// single 8-byte GPU->host copy (`{int32 id, float p_max}`).
+    pub(super) fn mtp_forward_fast_greedy_prob(
+        &mut self,
+        stack: CuDevicePtr,
+        tokens: &[i32],
+        pos: usize,
+        commit_kv: bool,
+    ) -> Result<(CuDevicePtr, i32, f32)> {
+        let (ptr, tok, _, p_max) = self.mtp_forward_fast_impl(
+            stack,
+            tokens,
+            pos,
+            true,
+            false,
+            true,
+            None,
+            commit_kv,
+        )?;
+        Ok((ptr, tok.expect("MTP greedy draft"), p_max))
     }
 
     pub(super) fn mtp_forward_fast_dice(
@@ -347,11 +443,20 @@ impl Qwen4ExpModel {
         pos: usize,
         draw_pos: u64,
         dcfg: crate::dice::DiceConfig,
+        want_pmax: bool,
         commit_kv: bool,
-    ) -> Result<(CuDevicePtr, i32)> {
-        let (ptr, tok, _) =
-            self.mtp_forward_fast_impl(stack, tokens, pos, false, false, Some((draw_pos, dcfg)), commit_kv)?;
-        Ok((ptr, tok.expect("MTP DICE draft")))
+    ) -> Result<(CuDevicePtr, i32, f32)> {
+        let (ptr, tok, _, p_max) = self.mtp_forward_fast_impl(
+            stack,
+            tokens,
+            pos,
+            false,
+            false,
+            want_pmax,
+            Some((draw_pos, dcfg)),
+            commit_kv,
+        )?;
+        Ok((ptr, tok.expect("MTP DICE draft"), p_max))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -362,9 +467,10 @@ impl Qwen4ExpModel {
         pos: usize,
         draft_greedy: bool,
         want_logits: bool,
+        want_pmax: bool,
         dice_draft: Option<(u64, crate::dice::DiceConfig)>,
         commit_kv: bool,
-    ) -> Result<(CuDevicePtr, Option<i32>, Option<Vec<f32>>)> {
+    ) -> Result<(CuDevicePtr, Option<i32>, Option<Vec<f32>>, f32)> {
         let r = tokens.len();
         if r == 0 || r > MAX_VERIFY_GRAPH_ROWS {
             return Err(format!("mtp_forward_fast expects 1..={MAX_VERIFY_GRAPH_ROWS} rows, got {r}").into());
@@ -375,12 +481,13 @@ impl Qwen4ExpModel {
         if commit_kv && first < r {
             let row_bytes = self.dev.dims.hd * 4;
             let (before, _) = self.mtp_forward(stack, &tokens[..first], pos, false, true)?;
-            let (after, token, logits) = self.mtp_forward_fast_impl(
+            let (after, token, logits, p_max) = self.mtp_forward_fast_impl(
                 stack + (first * row_bytes) as u64,
                 &tokens[first..],
                 pos + first,
                 draft_greedy,
                 want_logits,
+                want_pmax,
                 dice_draft,
                 true,
             )?;
@@ -389,7 +496,7 @@ impl Qwen4ExpModel {
             mtp.draft_ping ^= 1;
             self.dev.s.dtod_async(joined, before.ptr(), before.len())?;
             self.dev.s.dtod_async(joined + before.len() as u64, after, (r - first) * row_bytes)?;
-            return Ok((joined, token, logits));
+            return Ok((joined, token, logits, p_max));
         }
         let d = &self.dev;
         let dims = d.dims;
@@ -428,7 +535,7 @@ impl Qwen4ExpModel {
         d.op.apply(&d.s, x_ptr, post.ptr(), routed.ptr(), dims.d, r * dims.hd)?;
         if commit_kv { state.commit_trunk_kv(d, d.active_kv_session(), at, r)?; }
         if !draft_greedy && !want_logits && dice_draft.is_none() {
-            return Ok((x_ptr, None, None));
+            return Ok((x_ptr, None, None, 1.0));
         }
         let last = d.temp(dims.hd * 4)?;
         d.s.dtod_async(last.ptr(), x_ptr + ((r - 1) * dims.hd * 4) as CuDevicePtr, dims.hd * 4)?;
@@ -445,14 +552,22 @@ impl Qwen4ExpModel {
                 },
                 ..dcfg
             };
+            let p_max = if want_pmax {
+                self.greedy_with_prob(&scores)?.1
+            } else {
+                1.0
+            };
             let token = self.dice_pick(&scores, draw_pos, eff_cfg)?;
-            Ok((x_ptr, Some(token), None))
+            Ok((x_ptr, Some(token), None, p_max))
         } else if want_logits {
             let host = d.read::<f32>(&scores)?;
-            Ok((x_ptr, None, Some(host)))
+            Ok((x_ptr, None, Some(host), 1.0))
+        } else if want_pmax {
+            let (token, p_max) = self.greedy_with_prob(&scores)?;
+            Ok((x_ptr, Some(token), None, p_max))
         } else {
             let token = self.greedy(&scores)?;
-            Ok((x_ptr, Some(token), None))
+            Ok((x_ptr, Some(token), None, 1.0))
         }
     }
 
@@ -468,6 +583,30 @@ impl Qwen4ExpModel {
         d.q.argmax_f32(&d.s, scores.ptr(), values.ptr(), indices.ptr(), winner.ptr(), 1, VOCAB)?;
         let id = d.read::<i32>(&winner)?[0];
         Ok(if (0..VOCAB as i32).contains(&id) { id } else { 0 })
+    }
+    /// Single-pass fused argmax + top-1 softmax probability `p_max` in ONE 8-byte GPU->host copy.
+    pub(super) fn greedy_with_prob(&self, scores: &DeviceBuf) -> Result<(i32, f32)> {
+        let d = &self.dev;
+        let values = d.temp(32 * 4)?;
+        let indices = d.temp(32 * 4)?;
+        let sums = d.temp(32 * 4)?;
+        let winner = d.temp(8)?;
+        d.q.argmax_prob_f32(
+            &d.s,
+            scores.ptr(),
+            values.ptr(),
+            indices.ptr(),
+            sums.ptr(),
+            winner.ptr(),
+            1,
+            VOCAB,
+        )?;
+        let pair = d.read::<u32>(&winner)?;
+        let raw_id = pair[0] as i32;
+        let p_max = f32::from_bits(pair[1]);
+        let id = if (0..VOCAB as i32).contains(&raw_id) { raw_id } else { 0 };
+        let p = if p_max.is_finite() { p_max.clamp(0.0, 1.0) } else { 0.0 };
+        Ok((id, p))
     }
     /// Batched device argmax across `rows` contiguous `[rows, VOCAB]` logit vectors (one D2H sync).
     pub(super) fn greedy_batch(&self, scores: &DeviceBuf, rows: usize) -> Result<Vec<i32>> {
