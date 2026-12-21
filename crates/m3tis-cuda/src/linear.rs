@@ -38,6 +38,8 @@ impl Q3Weight {
 
 pub struct LinearKernels {
     _module: CudaModule,
+    dequant_q4: CudaFunction,
+    dequant_q3: CudaFunction,
     pack_bf16_to_q4: CudaFunction,
     linear_q4: CudaFunction,
     linear_q4_tc: CudaFunction,
@@ -64,6 +66,8 @@ impl LinearKernels {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = ctx.load_module(LINEAR_Q4_CUBIN)?;
         Ok(Self {
+            dequant_q4: module.function("m3tis_dequant_q4_to_bf16")?,
+            dequant_q3: module.function("m3tis_dequant_q3_to_bf16")?,
             pack_bf16_to_q4: module.function("m3tis_pack_bf16_to_q4")?,
             linear_q4: module.function("m3tis_linear_q4")?,
             linear_q4_tc: module.function("m3tis_linear_q4_tc")?,
@@ -86,6 +90,36 @@ impl LinearKernels {
             lora_add_b: module.function("m3tis_lora_add_b")?,
             _module: module,
         })
+    }
+
+    pub fn dequant_q4_rows_to_bf16(
+        &self, stream: &Stream, w: &Q4Weight, row_start: usize, n_rows: usize, out_bf16: CuDevicePtr,
+    ) -> Result<()> {
+        assert!(row_start <= w.n && n_rows <= w.n - row_start);
+        Self::dequant_rows(&self.dequant_q4, stream, w.qdata.at(row_start * (w.k / 64) * 32),
+            w.scales.at(row_start * (w.k / 64) * 4), out_bf16, n_rows, w.k)
+    }
+
+    pub fn dequant_q3_rows_to_bf16(
+        &self, stream: &Stream, w: &Q3Weight, row_start: usize, n_rows: usize, out_bf16: CuDevicePtr,
+    ) -> Result<()> {
+        assert!(row_start <= w.n && n_rows <= w.n - row_start);
+        Self::dequant_rows(&self.dequant_q3, stream, w.qdata.at(row_start * (w.k / 64) * 24),
+            w.scales.at(row_start * (w.k / 64) * 4), out_bf16, n_rows, w.k)
+    }
+
+    fn dequant_rows(
+        kernel: &CudaFunction, stream: &Stream, mut q: CuDevicePtr, mut scales: CuDevicePtr,
+        mut out: CuDevicePtr, n: usize, k: usize,
+    ) -> Result<()> {
+        if n == 0 { return Ok(()); }
+        let mut ni = n as i32;
+        let mut ki = k as i32;
+        let mut args = [
+            (&raw mut q).cast(), (&raw mut scales).cast(), (&raw mut out).cast(),
+            (&raw mut ni).cast(), (&raw mut ki).cast(),
+        ];
+        unsafe { kernel.launch((n as u32, (k / 64) as u32, 1), (32, 1, 1), 0, stream, &mut args) }
     }
 
     /// Pack a device-resident row-major BF16 weight matrix `[N, K]` (`K % 64 == 0`) into affine Q4 (`gs = 64`).
@@ -703,6 +737,57 @@ mod tests {
             nb += (y as f64) * (y as f64);
         }
         dot / (na.sqrt() * nb.sqrt())
+    }
+
+    #[test]
+    fn gpu_dequant_q4_q3_matches_gemv_and_repacks() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+        let (n, k) = (9, 192);
+        let host: Vec<_> = (0..n * k).map(|i| {
+            let x = ((i * 17 + i / 64) % 64) as f32;
+            f32_to_bf16(if i / 64 == 5 { 0.125 } else { (x - 31.0) / 32.0 })
+        }).collect();
+        let upload = |v: &[u16]| {
+            let buf = ctx.alloc_device(v.len() * 2).unwrap();
+            unsafe { stream.htod_async(buf.ptr(), v.as_ptr().cast(), buf.len()).unwrap(); }
+            stream.synchronize().unwrap();
+            buf
+        };
+        let download = |buf: &DeviceBuf| {
+            let mut v = vec![0u8; buf.len()];
+            unsafe { stream.dtoh_async(v.as_mut_ptr(), buf.ptr(), v.len()).unwrap(); }
+            stream.synchronize().unwrap();
+            v
+        };
+        let src = upload(&host);
+        let mut eye = vec![0u16; k * k];
+        for j in 0..k { eye[j * k + j] = f32_to_bf16(1.0); }
+        let x = upload(&eye);
+        let out = ctx.alloc_device(n * k * 2).unwrap();
+        let gemv = ctx.alloc_device(n * k * 2).unwrap();
+        macro_rules! check {
+            ($pack:ident, $unpack:ident, $linear:ident) => {{
+                let w = lin.$pack(&ctx, &stream, src.ptr(), n, k).unwrap();
+                lin.$unpack(&stream, &w, 0, 3, out.ptr()).unwrap();
+                lin.$unpack(&stream, &w, 3, n - 3, out.at(3 * k * 2)).unwrap();
+                for j in 0..k {
+                    lin.$linear(&stream, x.at(j * k * 2), k, &w, gemv.at(j * n * 2), n, 1, false).unwrap();
+                }
+                let got = download(&out);
+                let reference = download(&gemv);
+                for i in 0..n * k {
+                    let j = (i % k) * n + i / k;
+                    assert_eq!(&got[i*2..i*2+2], &reference[j*2..j*2+2], "weight {i}");
+                }
+                let repacked = lin.$pack(&ctx, &stream, out.ptr(), n, k).unwrap();
+                assert_eq!(download(&w.qdata), download(&repacked.qdata));
+                assert_eq!(download(&w.scales), download(&repacked.scales));
+            }};
+        }
+        check!(pack_bf16_to_q4, dequant_q4_rows_to_bf16, linear_q4);
+        check!(pack_bf16_to_q3, dequant_q3_rows_to_bf16, linear_q3);
     }
 
     #[test]

@@ -105,6 +105,7 @@ impl Ernie55Engine {
         pack: &Path,
         opts: &LoadOptions,
     ) -> Result<Self> {
+        opts.reject_weight_patch()?;
         let start = Instant::now();
         let raw_config = std::fs::read(dir.join("config.json"))?;
         let cfg = Ernie55Config::parse(&raw_config)?;

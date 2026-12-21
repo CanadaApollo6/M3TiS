@@ -119,6 +119,7 @@ impl MuseGlimmerEngine {
         ckpt_dir: &Path,
         opts: &LoadOptions,
     ) -> Result<Self, Box<dyn Error>> {
+        opts.reject_weight_patch()?;
         let t0 = Instant::now();
         let st = SafetensorsIndex::open_dir(ckpt_dir)?;
         let cfg = MuseGlimmerConfig::from_ckpt_dir(ckpt_dir, &st)?;

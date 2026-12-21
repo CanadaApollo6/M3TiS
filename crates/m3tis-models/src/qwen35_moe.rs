@@ -4902,6 +4902,7 @@ impl Qwen35MoeModel {
         pack_path: &Path,
         opts: &LoadOptions,
     ) -> Result<(Self, Qwen35MoeState), Box<dyn Error>> {
+        opts.reject_weight_patch()?;
         let t0 = Instant::now();
         let mut st = SafetensorsIndex::open_dir(ckpt_dir)?;
         if opts.prefix_cache_dir.is_some() || opts.weight_cache_dir.is_some() {

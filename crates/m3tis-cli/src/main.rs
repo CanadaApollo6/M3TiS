@@ -85,6 +85,7 @@ fn main() {
         "serve" => cmd_serve(&args[2..], false),
         "pi" => cmd_pi(&args[2..]),
         "info" => cmd_info(&args[2..]),
+        "patch" => cmd_patch(&args[2..]),
         "bench-io" => cmd_bench_io(&args[2..]),
         "bench-pool" => cmd_bench_pool(&args[2..]),
         "bench-moe" => cmd_bench_moe(&args[2..]),
@@ -125,6 +126,7 @@ fn print_usage() {
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
+    eprintln!("      [--weight-patch <patch.safetensors>] (run and serve, Qwen3 or GLM-5.3)");
     eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
     eprintln!("  m3tis acp [stop|status] [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>] [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
     eprintln!("  m3tis tool [list|search|schema|call] ...  (MCP control-plane CLI used inside `m3tis acp` sessions)");
@@ -132,6 +134,7 @@ fn print_usage() {
     eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force] [--prune-dead] [--prune-dead-exp <1..=254>]");
     eprintln!("      (build an expert pack for EXL3, ERNIE-5.5 MXFP4, or Mistral 5 MXFP4 with optional per-expert dead-neuron pruning)");
     eprintln!("  m3tis info <pack.m3tis>");
+    eprintln!("  m3tis patch info <patch.safetensors>");
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
@@ -141,6 +144,7 @@ fn print_usage() {
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
+    eprintln!("      [--weight-patch <patch.safetensors>] [--wsp-probe <dir>] (use --max-tokens 0 for prefill only)");
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-budget 0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--batch 1..=8] [--temp 0.0] [--suffixes \"a|b\"] [--warm-runs 1] [--save-zipf <path>]");
@@ -487,6 +491,8 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--warm-runs",
     "--weight-cache-dir",
     "--weight-cache-max-gib",
+    "--weight-patch",
+    "--wsp-probe",
     "--zero-stall",
     "--zero-stall-mass",
     "--zipf",
@@ -1306,6 +1312,37 @@ fn cmd_bench_moe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn optional_path(args: &[String], flag: &str) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    if !has_flag(args, flag) {
+        return Ok(None);
+    }
+    let value = parse_flag_checked(args, flag, String::new())?;
+    if value.is_empty() {
+        return Err(format!("expected a non-empty path for {flag}").into());
+    }
+    Ok(Some(PathBuf::from(value)))
+}
+
+fn cmd_patch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use m3tis_format::weight_patch::{FORMAT, WeightPatch, sha256_hex};
+    let [command, file] = args else { return Err("usage: m3tis patch info <file>".into()) };
+    if command != "info" {
+        return Err("usage: m3tis patch info <file>".into());
+    }
+    let patch = WeightPatch::load(Path::new(file))?;
+    println!("format={FORMAT} arch={} sha256={} ops={}", patch.target_arch.as_deref().unwrap_or("any"),
+        sha256_hex(&patch.sha256), patch.ops.len());
+    if let Some(desc) = patch.description {
+        println!("description={desc}");
+    }
+    for (i, op) in patch.ops.iter().enumerate() {
+        let multiplier = if op.name() == "scale" { "factor" } else { "alpha" };
+        println!("[{i}] {} {} {multiplier}={} keep_bf16={} {}", op.tensor, op.name(), op.alpha,
+            op.keep_bf16, op.details());
+    }
+    Ok(())
+}
+
 /// Milestone 3A/3B end-to-end GLM-5.3-Flash 320B-A18B forward & decode verification on RTX 3090.
 fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (kv_offload_mib, kv_offload_dir) = parse_kv_offload(args)?;
@@ -1519,7 +1556,11 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     } else {
         return Err("missing --tokens <csv>, --prompt <text>, or --prompt-file <path>".into());
     };
-    let max_tokens: usize = parse_flag(args, "--max-tokens", 32);
+    let max_tokens: usize = parse_flag_checked(args, "--max-tokens", 32)?;
+    let probe = optional_path(args, "--wsp-probe")?;
+    if probe.is_some() && !matches!(arch, ModelArch::Qwen3 | ModelArch::Glm5Next) {
+        return Err(format!("--wsp-probe is unsupported for {}", arch.as_str()).into());
+    }
     let max_ctx: usize = parse_flag(args, "--max-ctx", 2048);
     let batch_size: usize = parse_flag_checked(args, "--batch", 1)?;
     if batch_size == 0 || batch_size > MAX_SHARED_PREFIX_BATCH {
@@ -1539,6 +1580,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         return Err(format!("--min-p must be in 0..=1 (got {min_p})").into());
     }
     let suffixes_raw: String = parse_flag_checked(args, "--suffixes", String::new())?;
+    if probe.is_some() && batch_size > 1 {
+        return Err("--wsp-probe writes one prompt per directory, use --batch 1".into());
+    }
     let suffix_token_lists: Vec<Vec<i32>> = if suffixes_raw.is_empty() {
         vec![Vec::new(); batch_size]
     } else {
@@ -1655,6 +1699,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     let load_opts = Glm53LoadOptions {
+        weight_patch_path: optional_path(args, "--weight-patch")?,
         pack_dense_q4: !bf16_dense,
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
         pack_dense_q3_moe: tuning.dense_q3_moe && !bf16_dense,
@@ -1725,11 +1770,13 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     );
 
     if arch != ModelArch::Glm5Next
+        || probe.is_some()
         || batch_size > 1
         || !suffixes_raw.is_empty()
         || temperature > 1e-5
     {
         let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
+        engine.set_wsp_probe(probe)?;
         let ls = engine.load_summary().clone();
         let (free1, _) = ctx.mem_info()?;
         let eff_max_drafts = if load_opts.solospec_dir.is_some() {
@@ -2015,7 +2062,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 } else {
                     String::new()
                 };
-                let pf_toks = if max_tokens == 0 { 0 } else { res.prompt_tokens };
+                let pf_toks = if res.prefill_secs > 0.0 { res.prompt_tokens } else { 0 };
                 let pf_tps = if res.prefill_secs > 0.0 {
                     pf_toks as f64 / res.prefill_secs
                 } else {
@@ -2140,6 +2187,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             top5
         );
 
+        if max_tokens == 0 {
+            continue;
+        }
         // 2. Greedy decode (DFlash2 speculative, OR Zero-NVMe Resident Self-Spec, OR serial)
         let first_tok = top5[0].0 as i32;
         model.reset_decode_prof();
@@ -2525,6 +2575,9 @@ fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// OpenAI-compatible HTTP/1.1 + SSE server (`m3tis serve` / `m3tis run`).
 fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if has_flag(args, "--wsp-probe") {
+        return Err("--wsp-probe is available on forward-check only".into());
+    }
     let (kv_offload_mib, kv_offload_dir) = parse_kv_offload(args)?;
     let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
     let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled())?;
@@ -2659,6 +2712,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         }
     }
     let load_opts = LoadOptions {
+        weight_patch_path: optional_path(args, "--weight-patch")?,
         pack_dense_q4: !bf16_dense,
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
         pack_dense_q3_moe: tuning.dense_q3_moe && !bf16_dense,
@@ -3057,6 +3111,10 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // Validate URL scheme and forwarded MoE routing flags eagerly before starting the ACP transport.
     let (norm_url, _, _) = m3tis_acp::daemon::parse_http_base_url(&server_url)?;
     let _ = parse_moe_routing_opts(&extra_serve_args)?;
+    if has_flag(&extra_serve_args, "--wsp-probe") {
+        return Err("--wsp-probe is available on forward-check only".into());
+    }
+    optional_path(&extra_serve_args, "--weight-patch")?;
 
     // Real serving-path prerequisite check run before stopping a healthy running daemon (S7).
     // Validates the exact effective serve argument list using cmd_serve's own flag parsers and
@@ -3188,6 +3246,8 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 drafter.dir(Some(arch), &resolved.ckpt_dir, || resolved.auto_drafter)
             };
             let load_opts = LoadOptions {
+                weight_patch_path: optional_path(serve_args, "--weight-patch")
+                    .map_err(|e| format!("model preflight failed: {e}"))?,
                 dense_exl3,
                 weight_cache_dir,
                 weight_cache_max_gib,
@@ -3241,6 +3301,22 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_wsp_paths_and_rejects_missing_values() {
+        let s = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let args = s(&["--weight-patch", "edit.safetensors", "--wsp-probe", "out"]);
+        assert_eq!(optional_path(&args, "--weight-patch").unwrap(), Some("edit.safetensors".into()));
+        assert_eq!(optional_path(&args, "--wsp-probe").unwrap(), Some("out".into()));
+        assert_eq!(optional_path(&[], "--weight-patch").unwrap(), None);
+        for flag in ["--weight-patch", "--wsp-probe"] {
+            for value in ["", "--max-tokens", "--weight-patch", "--wsp-probe"] {
+                assert!(optional_path(&s(&[flag, value]), flag).is_err());
+            }
+            assert!(optional_path(&s(&[flag]), flag).is_err());
+        }
+        assert!(cmd_patch(&s(&["unknown", "x"])).is_err());
+    }
 
     #[test]
     fn parses_qwen4_kv_offload_flags() {

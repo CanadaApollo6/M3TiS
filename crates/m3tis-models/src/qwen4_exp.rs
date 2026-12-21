@@ -4190,6 +4190,7 @@ impl Qwen4ExpEngine {
         pack: &Path,
         opts: &LoadOptions,
     ) -> Result<Self> {
+        opts.reject_weight_patch()?;
         let start = Instant::now();
         if !opts.disable_drafter
             && let Some(ref d) = opts.drafter_dir

@@ -228,9 +228,15 @@ pub struct SafetensorsIndex {
 }
 
 impl SafetensorsIndex {
+    const HEADER_SEED: u64 = 0xcbf29ce484222325;
+
+    pub(crate) fn matches_single_header(&self, header: &[u8]) -> bool {
+        self.shards.len() == 1 && self.header_digest == fast_digest_bytes(Self::HEADER_SEED, header)
+    }
+
     /// Open a single explicit `.safetensors` file (e.g., `adapter_model.safetensors` or `mtp.safetensors`).
     pub fn open_file(path: &Path) -> io::Result<Self> {
-        Self::open_files(vec![path.to_path_buf()])
+        Self::open_files(vec![path.to_path_buf()], false)
     }
 
     /// Open all `*.safetensors` files in `dir` except auxiliary standalone files (like `mtp.safetensors`)
@@ -260,16 +266,17 @@ impl SafetensorsIndex {
                 format!("no *.safetensors found in {}", dir.display()),
             ));
         }
-        Self::open_files(shards)
+        Self::open_files(shards, true)
     }
 
-    fn open_files(shards: Vec<PathBuf>) -> io::Result<Self> {
-        let mut files = Vec::with_capacity(shards.len());
-        let mut direct_files = Vec::with_capacity(shards.len());
+    fn open_files(paths: Vec<PathBuf>, checkpoint: bool) -> io::Result<Self> {
+        let mut shards = Vec::with_capacity(paths.len());
+        let mut files = Vec::with_capacity(paths.len());
+        let mut direct_files = Vec::with_capacity(paths.len());
         let mut tensors = HashMap::new();
-        let mut header_digest = 0xcbf29ce484222325u64;
-        for (shard_idx, path) in shards.iter().enumerate() {
-            let mut f = File::open(path)?;
+        let mut header_digest = Self::HEADER_SEED;
+        for path in paths {
+            let mut f = File::open(&path)?;
             let mut len_buf = [0u8; 8];
             f.read_exact(&mut len_buf)?;
             let hdr_len = u64::from_le_bytes(len_buf) as usize;
@@ -278,14 +285,33 @@ impl SafetensorsIndex {
             }
             let mut hdr_bytes = vec![0u8; hdr_len];
             f.read_exact(&mut hdr_bytes)?;
-            header_digest = fast_digest_bytes(header_digest, &hdr_bytes);
             let hdr_str = std::str::from_utf8(&hdr_bytes)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            // A colocated patch or probe may sit in the checkpoint dir. Never include its
+            // payload or header in the base weights or their cache identity.
+            if checkpoint
+                && (hdr_str.contains("\"m3tis_patch_format\"")
+                    || hdr_str.contains("\"m3tis_probe_format\""))
+                && crate::json::parse_json(&hdr_bytes).is_ok_and(|root| {
+                    root.get("__metadata__").is_some_and(|m| {
+                        m.get("m3tis_patch_format").is_some()
+                            || m.get("m3tis_probe_format").is_some()
+                    })
+                })
+            {
+                continue;
+            }
+            let shard_idx = shards.len();
+            header_digest = fast_digest_bytes(header_digest, &hdr_bytes);
             let data_base = 8u64 + hdr_len as u64;
             parse_safetensors_header(hdr_str, shard_idx, data_base, &mut tensors)?;
-            let df = open_direct_matching(path, &f);
+            let df = open_direct_matching(&path, &f);
+            shards.push(path);
             files.push(f);
             direct_files.push(df);
+        }
+        if shards.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no checkpoint shards found"));
         }
         Ok(Self {
             shards,
@@ -642,7 +668,8 @@ fn parse_safetensors_header(
                     shard_idx,
                     dtype,
                     shape,
-                    file_offset: data_base + off_start,
+                    file_offset: data_base.checked_add(off_start).ok_or_else(||
+                        io::Error::new(io::ErrorKind::InvalidData, "safetensors offset overflow"))?,
                     nbytes: (off_end - off_start) as usize,
                 },
             );
@@ -712,7 +739,8 @@ fn parse_u64_array(b: &[u8], i: &mut usize) -> io::Result<Vec<u64>> {
         let mut n = 0u64;
         let mut any = false;
         while *i < b.len() && b[*i].is_ascii_digit() {
-            n = n * 10 + (b[*i] - b'0') as u64;
+            n = n.checked_mul(10).and_then(|n| n.checked_add((b[*i] - b'0') as u64))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "safetensors integer overflow"))?;
             *i += 1;
             any = true;
         }

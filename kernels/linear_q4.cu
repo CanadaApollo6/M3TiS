@@ -102,6 +102,41 @@ __global__ void m3tis_pack_bf16_to_q4(
     }
 }
 
+// One warp per 64-weight group. Match the affine FMA in GEMV before BF16 rounding.
+__global__ void m3tis_dequant_q4_to_bf16(
+    const uint32_t* qdata, const half2* scales, __nv_bfloat16* out, int32_t N, int32_t K
+) {
+    if (blockIdx.x >= N) return;
+    const size_t g = (size_t)blockIdx.x * (K / 64) + blockIdx.y;
+    const int lane = threadIdx.x;
+    const half2 sz = scales[g];
+    const uint32_t pair = qdata[g * 8 + lane / 4] >> ((lane % 4) * 8);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float code = (float)((pair >> (4 * i)) & 15u);
+        out[g * 64 + lane * 2 + i] = __float2bfloat16_rn(fmaf(code, __low2float(sz), __high2float(sz)));
+    }
+}
+
+__global__ void m3tis_dequant_q3_to_bf16(
+    const uint32_t* qdata, const half2* scales, __nv_bfloat16* out, int32_t N, int32_t K
+) {
+    if (blockIdx.x >= N) return;
+    const size_t g = (size_t)blockIdx.x * (K / 64) + blockIdx.y;
+    const int lane = threadIdx.x;
+    const half2 sz = scales[g];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t* w = qdata + g * 6 + i * 3;
+        // The last two codes straddle the high bits of three words.
+        uint32_t code;
+        if (lane == 30) code = (w[0] >> 30) | ((w[1] >> 28) & 4u);
+        else if (lane == 31) code = (w[1] >> 31) | ((w[2] >> 29) & 6u);
+        else code = (w[lane / 10] >> (3 * (lane % 10))) & 7u;
+        out[g * 64 + i * 32 + lane] = __float2bfloat16_rn(fmaf((float)code, __low2float(sz), __high2float(sz)));
+    }
+}
+
 // Vectorized 128-bit Q4 GEMV/GEMM: Y[rows, N] = X[rows, K] @ W_q4[N, K]^T.
 // Uses 128-bit uint4 loads (32 4-bit weights per lane = 1,024 weights/warp/iter) for near-peak HBM bandwidth!
 // Launch: grid((N + 3) / 4, (rows + 3) / 4, 1), block(128, 1, 1) — 4 warps = 4 output rows/block.

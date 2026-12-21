@@ -18,11 +18,20 @@ use m3tis_cuda::CudaContext;
 use m3tis_format::image::DecodedImage;
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Unified load options shared across model architectures.
 pub type LoadOptions = Glm53LoadOptions;
+
+impl LoadOptions {
+    pub(crate) fn reject_weight_patch(&self) -> Result<(), Box<dyn Error>> {
+        if self.weight_patch_path.is_some() {
+            return Err("--weight-patch is supported only for qwen3 and glm5_next".into());
+        }
+        Ok(())
+    }
+}
 
 /// Supported (and planned) model architecture families detected from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,6 +496,13 @@ pub struct SharedPrefixBatchResult {
 /// Each implementation owns both its model weights and its mutable sequence/KV state so
 /// callers (`m3tis serve`, CLI commands) never pass paired `(model, state)` handles around.
 pub trait InferenceEngine {
+    fn set_wsp_probe(&mut self, out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+        if out_dir.is_some() {
+            return Err(format!("--wsp-probe is unsupported for {}", self.arch().as_str()).into());
+        }
+        Ok(())
+    }
+
     fn arch(&self) -> ModelArch;
     fn chat_template(&self) -> ChatTemplateKind;
     fn load_summary(&self) -> &LoadSummary;
@@ -726,6 +742,10 @@ impl Glm53Engine {
 }
 
 impl InferenceEngine for Glm53Engine {
+    fn set_wsp_probe(&mut self, out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+        self.model.set_wsp_probe(out_dir)
+    }
+
     fn arch(&self) -> ModelArch {
         ModelArch::Glm5Next
     }
@@ -1036,6 +1056,10 @@ pub fn preflight_engine_cpu(
 ) -> Result<ModelArch, Box<dyn Error>> {
     let arch = detect_model_arch(ckpt_dir)?;
     validate_moe_routing_arch(arch, opts)?;
+    if !matches!(arch, ModelArch::Glm5Next | ModelArch::Qwen3) {
+        opts.reject_weight_patch()?;
+    }
+    crate::weight_patch::load(opts.weight_patch_path.as_deref(), arch.as_str())?;
     if opts.ark_gdn_dir.is_some()
         && !matches!(
             arch,
@@ -1986,6 +2010,30 @@ mod tests {
             .unwrap();
         assert_eq!(ok.prompt_tokens, 4);
         assert_eq!(hybrid.seen_prompts, vec![vec![10, 20, 50, 60]]);
+    }
+
+    #[test]
+    fn gpu_wsp_unsupported_engines_and_preflight_reject_edits() {
+        let ctx = CudaContext::new(0).unwrap();
+        let dir = crate::wsp_probe::tests::TempDir::new("unsupported");
+        let opts = LoadOptions {
+            weight_patch_path: Some(dir.0.join("unused.safetensors")),
+            ..LoadOptions::default()
+        };
+        for arch in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe", "inkling2",
+                     "inkling2_loop", "ernie5_5_moe", "muse_glimmer", "mistral5"] {
+            if arch == "mistral5" {
+                fs::write(dir.0.join("params.json"),
+                    r#"{"hybrid_layer_pattern":[],"gdp":true,"wide_residual":true}"#).unwrap();
+            } else {
+                fs::write(dir.0.join("config.json"), format!(r#"{{"model_type":"{arch}"}}"#)).unwrap();
+            }
+            let cpu = preflight_engine_cpu(&dir.0, Path::new(""), &opts).unwrap_err();
+            let gpu = open_engine(&ctx, &dir.0, Path::new(""), &opts).err().unwrap();
+            for error in [cpu, gpu] {
+                assert!(error.to_string().contains("--weight-patch"), "{arch}: {error}");
+            }
+        }
     }
 
     #[test]

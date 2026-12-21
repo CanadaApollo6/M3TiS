@@ -14,6 +14,8 @@
 //!   backed by Scan-Resistant 2Q/LFU Pinned RAM and dual-ring `io_uring` NVMe with Lever 2 speculative prefetch.
 
 use crate::dflash2::{DFlash2Drafter, DraftTree, DF_BLOCK, tap_slot_for_layer};
+use crate::weight_patch::{patch_device_bf16, patch_device_f32, patch_q3_weight, patch_q4_weight, read_bf16};
+use crate::wsp_probe::WspProbe;
 use crate::prefix_disk::{
     digest_pack_identity, fnv1a_u64, max_bytes_from_gib, read_blob, read_f32_vec, read_i64_le,
     read_u32_le, read_u8, write_blob, write_f32_slice, write_i64_le, write_u32_le, write_u8,
@@ -36,6 +38,7 @@ use m3tis_cuda::{
     Stream,
 };
 use m3tis_format::safetensors::SafetensorsIndex;
+use m3tis_format::weight_patch::{PatchOp, PatchTracker, WeightPatch, sha256_hex};
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -206,6 +209,8 @@ impl MoeTopkNormCalibration {
 
 #[derive(Debug, Clone)]
 pub struct Glm53LoadOptions {
+    /// Optional M3TISPAT-v1 edits applied after loading or caching clean weights.
+    pub weight_patch_path: Option<PathBuf>,
     /// Pack large dense/attention/shared linears to on-GPU affine Q4 (`gs=64`).
     pub pack_dense_q4: bool,
     /// Pack large dense/attention/shared linears to on-GPU affine Q3 (`gs=64`, 3.50 bpw -> frees ~940 MiB VRAM & -22% dense HBM!).
@@ -292,6 +297,7 @@ pub struct Glm53LoadOptions {
 impl Default for Glm53LoadOptions {
     fn default() -> Self {
         Self {
+            weight_patch_path: None,
             pack_dense_q4: true,
             pack_dense_q3: false,
             pack_dense_q3_moe: false,
@@ -1651,6 +1657,8 @@ pub struct DecodeProf {
 }
 
 pub struct Glm53Model {
+    pub patch_sha256: Option<[u8; 32]>,
+    wsp_probe_dir: Option<PathBuf>,
     pub cfg: Glm53Config,
     pub ctx: Arc<CudaContext>,
     pub compute_stream: Stream,
@@ -2297,14 +2305,14 @@ impl Glm53Model {
         prompt_tokens: &[i32],
         _opts: ForwardOpts,
     ) -> Result<(Vec<f32>, usize, bool), Box<dyn Error>> {
-        let reap_active = self.reap_profile.is_some();
-        let ram_best = if reap_active {
+        let bypass_cache = self.reap_profile.is_some() || self.wsp_probe_dir.is_some();
+        let ram_best = if bypass_cache {
             None
         } else {
             self.prefix_cache.find_best_idx(prompt_tokens, st.max_ctx)
         };
         let ram_len = ram_best.map_or(0, |i| self.prefix_cache.entries[i].tokens.len());
-        let disk_best = if reap_active {
+        let disk_best = if bypass_cache {
             None
         } else {
             self.prefix_cache
@@ -2417,7 +2425,7 @@ impl Glm53Model {
             self.forward_prefill(st, prompt_tokens)?
         };
 
-        if !reap_active
+        if !bypass_cache
             && (self.prefix_cache.max_entries > 0 || self.prefix_cache.disk.is_some())
             && st.live_is_exact
             && prompt_tokens.len() >= 8
@@ -2466,7 +2474,7 @@ impl Glm53Model {
             )
             .into());
         }
-        if max_tokens == 0 && self.reap_profile.is_none() {
+        if max_tokens == 0 && self.reap_profile.is_none() && self.wsp_probe_dir.is_none() {
             return Ok(GenerateResult {
                 prompt_tokens: prompt_tokens.len(),
                 finish_reason: "length",
@@ -2972,7 +2980,8 @@ impl Glm53Model {
 
         // Save turn-end prefix snapshot so multi-turn follow-ups skip the entire prior conversation
         // (only when every committed decode step used exact top-k routing!).
-        if (self.prefix_cache.max_entries > 0 || self.prefix_cache.disk.is_some())
+        if self.wsp_probe_dir.is_none()
+            && (self.prefix_cache.max_entries > 0 || self.prefix_cache.disk.is_some())
             && st.live_is_exact
             && committed_tokens.len() > prompt_tokens.len()
             && st.pos == committed_tokens.len()
@@ -3275,7 +3284,115 @@ fn try_load_glm_dense_from_cache(
     Ok((final_norm, lm_head, layers, dense_vram_bytes))
 }
 
+fn glm_prefix_fingerprint(mut base: String, patch: Option<[u8; 32]>) -> u64 {
+    if let Some(hash) = patch {
+        base.push_str(":wpat=");
+        base.push_str(&sha256_hex(&hash));
+    }
+    fnv1a_u64(base.as_bytes())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_glm_patch(
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    lin: &LinearKernels,
+    cfg: &Glm53Config,
+    patch: &WeightPatch,
+    final_norm: &mut DeviceBuf,
+    lm_head: &mut LinearWeight,
+    layers: &mut [LayerWeights],
+) -> Result<usize, Box<dyn Error>> {
+    let linear = |weight: &mut LinearWeight, ops: Vec<&PatchOp>| -> Result<(), Box<dyn Error>> {
+        let (promoted, n, k) = match weight {
+            LinearWeight::Bf16 { buf, n, k } => return patch_device_bf16(stream, buf, &[*n, *k], &ops),
+            LinearWeight::Q4(w) => (patch_q4_weight(ctx, stream, lin, w, &ops)?, w.n, w.k),
+            LinearWeight::Q3(w) => (patch_q3_weight(ctx, stream, lin, w, &ops)?, w.n, w.k),
+        };
+        if let Some(buf) = promoted {
+            *weight = LinearWeight::Bf16 { buf, n, k };
+        }
+        Ok(())
+    };
+    let bf16 = |buf: &mut DeviceBuf, shape: &[usize], ops: Vec<&PatchOp>| {
+        patch_device_bf16(stream, buf, shape, &ops)
+    };
+    let fp32 = |buf: &mut DeviceBuf, shape: &[usize], ops: Vec<&PatchOp>| {
+        patch_device_f32(stream, buf, shape, &ops)
+    };
+    let mut tracker = PatchTracker::new(patch);
+    let d = cfg.hidden;
+    bf16(final_norm, &[d], tracker.take("final_norm"))?;
+    linear(lm_head, tracker.take("lm_head"))?;
+    for (l, layer) in layers.iter_mut().enumerate() {
+        let mut take = |key: &str| tracker.take(&format!("layers.{l}.{key}"));
+        bf16(&mut layer.in_norm, &[d], take("in_norm"))?;
+        bf16(&mut layer.post_norm, &[d], take("post_norm"))?;
+        for (key, hc) in [("attn_hc", &mut layer.attn_hc), ("ffn_hc", &mut layer.ffn_hc)] {
+            bf16(&mut hc.fn_w, &[24, cfg.hc_mult * d], take(&format!("{key}.fn_w")))?;
+            fp32(&mut hc.base, &[24], take(&format!("{key}.base")))?;
+            fp32(&mut hc.scale, &[3], take(&format!("{key}.scale")))?;
+        }
+        match &mut layer.mixer {
+            MixerWeights::Kda { w, .. } => {
+                let n = cfg.kda_heads * cfg.kda_dim;
+                linear(&mut w.qkv_proj, take("kda.qkv_proj"))?;
+                bf16(&mut w.fgb_proj, &[2 * cfg.kda_dim + cfg.kda_heads, d], take("kda.fgb_proj"))?;
+                bf16(&mut w.f_b_proj, &[n, cfg.kda_dim], take("kda.f_b_proj"))?;
+                bf16(&mut w.g_b_proj, &[n, cfg.kda_dim], take("kda.g_b_proj"))?;
+                linear(&mut w.o_proj, take("kda.o_proj"))?;
+                fp32(&mut w.conv_w, &[cfg.kda_conv_c(), 4], take("kda.conv_w"))?;
+                fp32(&mut w.a_log, &[cfg.kda_heads], take("kda.a_log"))?;
+                fp32(&mut w.dt_bias, &[n], take("kda.dt_bias"))?;
+                bf16(&mut w.o_norm, &[cfg.kda_dim], take("kda.o_norm"))?;
+            }
+            MixerWeights::Mla { w, .. } => {
+                linear(&mut w.q_a_proj, take("mla.q_a_proj"))?;
+                bf16(&mut w.q_a_norm, &[cfg.q_lora], take("mla.q_a_norm"))?;
+                linear(&mut w.q_b_proj, take("mla.q_b_proj"))?;
+                linear(&mut w.kv_a_proj, take("mla.kv_a_proj"))?;
+                bf16(&mut w.kv_a_norm, &[cfg.kv_lora], take("mla.kv_a_norm"))?;
+                bf16(&mut w.wk, &[cfg.mla_heads, cfg.kv_lora, cfg.qk_nope], take("mla.wk"))?;
+                bf16(&mut w.wv, &[cfg.mla_heads, cfg.dv, cfg.kv_lora], take("mla.wv"))?;
+                linear(&mut w.o_proj, take("mla.o_proj"))?;
+            }
+        }
+        match &mut layer.ffn {
+            FfnWeights::Dense(w) => {
+                linear(&mut w.gate, take("mlp.gate"))?;
+                linear(&mut w.up, take("mlp.up"))?;
+                linear(&mut w.down, take("mlp.down"))?;
+            }
+            FfnWeights::Moe(w) => {
+                bf16(&mut w.router, &[cfg.num_experts, d], take("moe.router"))?;
+                fp32(&mut w.bias, &[cfg.num_experts], take("moe.bias"))?;
+                linear(&mut w.shared_gu, take("moe.shared_gu"))?;
+                linear(&mut w.shared_down, take("moe.shared_down"))?;
+            }
+        }
+    }
+    tracker.finish()?;
+    Ok(final_norm.len() + lm_head.vram_bytes() + layers.iter().map(LayerWeights::vram_bytes).sum::<usize>())
+}
+
 impl Glm53Model {
+    pub fn set_wsp_probe(&mut self, dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+        self.wsp_probe_dir = dir;
+        Ok(())
+    }
+
+    fn start_probe(&self, last_prefill: bool) -> Option<WspProbe> {
+        let dir = self.wsp_probe_dir.as_ref().filter(|_| last_prefill)?;
+        Some(WspProbe::new(dir, "glm5_next", self.patch_sha256,
+            self.cfg.num_layers, self.cfg.hidden, self.cfg.num_experts))
+    }
+
+    fn probe_hidden(&self, st: &Glm53State, x: CuDevicePtr) -> Result<Vec<f32>, Box<dyn Error>> {
+        self.glm.stream_mean_bf16(&self.compute_stream, x, st.final_hidden.ptr(), 1,
+            self.cfg.hidden, self.cfg.hc_mult)?;
+        read_bf16(&self.compute_stream, st.final_hidden.ptr(), self.cfg.hidden)
+    }
+
     pub fn load(
         ctx: &Arc<CudaContext>,
         ckpt_dir: &Path,
@@ -3283,6 +3400,7 @@ impl Glm53Model {
         opts: &Glm53LoadOptions,
     ) -> Result<(Self, Glm53State), Box<dyn Error>> {
         crate::engine::validate_moe_routing_arch(crate::engine::ModelArch::Glm5Next, opts)?;
+        let weight_patch = crate::weight_patch::load(opts.weight_patch_path.as_deref(), "glm5_next")?;
         let t0 = Instant::now();
         m3tis_format::PackCatalog::open_exl3(pack_path)?;
         let cfg = Glm53Config::default();
@@ -3422,7 +3540,7 @@ impl Glm53Model {
         };
 
         // 2 & 3. Load final norm, lm_head, and all 45 layers (from M3TISWGT cache or cold BF16->Q4/Q3 pack)
-        let (final_norm, lm_head, layers, dense_vram_bytes) = if let Some(hit) = cached_dense {
+        let (mut final_norm, mut lm_head, mut layers, mut dense_vram_bytes) = if let Some(hit) = cached_dense {
             hit
         } else {
             // Single reusable 128 MiB staging buffer (host + device) for packing Q4 linears with ZERO VRAM spikes!
@@ -3905,6 +4023,15 @@ impl Glm53Model {
             (final_norm, lm_head, layers, dense_vram_bytes)
         };
 
+        // Both paths now own clean weights and the cold path has finished writing M3TISWGT.
+        let patch_sha256 = if let Some(patch) = weight_patch {
+            dense_vram_bytes = apply_glm_patch(ctx, &compute_stream, &lin, &cfg, &patch,
+                &mut final_norm, &mut lm_head, &mut layers)?;
+            Some(patch.sha256)
+        } else {
+            None
+        };
+
         // 4. Optional DFlash2 speculative drafter (~650 MiB VRAM in Q4, ~505 MiB in Q3!)
         let drafter = match &opts.drafter_dir {
             Some(dir) => Some(DFlash2Drafter::load(
@@ -4113,7 +4240,7 @@ impl Glm53Model {
                 if pruned_hash != 0 {
                     fp_str.push_str(&format!(":reap={pruned_hash:016x}"));
                 }
-                Ok(fnv1a_u64(fp_str.as_bytes()))
+                Ok(glm_prefix_fingerprint(fp_str, patch_sha256))
             })();
             match fp_res {
                 Ok(fp) => {
@@ -4146,6 +4273,8 @@ impl Glm53Model {
         };
 
         let model = Self {
+            patch_sha256,
+            wsp_probe_dir: None,
             cfg,
             ctx: Arc::clone(ctx),
             compute_stream,
@@ -4197,7 +4326,8 @@ impl Glm53Model {
         tokens: &[i32],
         opts: ForwardOpts,
     ) -> Result<Vec<f32>, Box<dyn Error>> {
-        self.forward_inner(state, tokens, opts, false)
+        let probe_prompt = self.wsp_probe_dir.is_some() && state.pos == 0;
+        self.forward_inner(state, tokens, opts, probe_prompt)
     }
 
     /// Run exact prefill routing over prompt tokens or a prompt suffix (including 1-token suffixes!),
@@ -6428,6 +6558,12 @@ impl Glm53Model {
             0
         };
 
+        let mut probe = self.start_probe(compute_logits && mode == ChunkMode::Prefill);
+        let last_x = st.x.at((rows - 1) * s * d * 2);
+        if let Some(p) = &mut probe {
+            p.state(self.probe_hidden(st, last_x)?);
+        }
+
         // 2b. Graph B (WarpZeroSync / DraftResident) OR eager loop for remaining layers
         let mut head_launched = false;
         if can_graph_warp_tail && start_layer == first_moe_layer {
@@ -6530,6 +6666,9 @@ impl Glm53Model {
                     self.decode_prof.attn_secs += t.elapsed().as_secs_f64();
                 }
 
+                if let Some(p) = &mut probe {
+                    p.mixer(self.probe_hidden(st, last_x)?);
+                }
                 // --- B. FFN / MoE Sublayer ---
                 let tp_ffn = if do_prof { Some(Instant::now()) } else { None };
                 {
@@ -6626,6 +6765,9 @@ impl Glm53Model {
                             d,
                             true,
                         )?;
+                        if let Some(p) = &mut probe {
+                            p.router(&self.compute_stream, st.router_logits.at((rows - 1) * e_cnt * 4))?;
+                        }
                         let dyn_mass = if is_decode_step { opts.dyn_topk_mass } else { 0.0 };
                         let (rbias, rstrict) = if is_decode_step && !is_draft_resident && opts.residency_bias > 0.0 {
                             (opts.residency_bias, opts.residency_strict_k as i32)
@@ -7996,6 +8138,9 @@ impl Glm53Model {
                     rows,
                     d,
                 )?;
+                if let Some(p) = &mut probe {
+                    p.state(self.probe_hidden(st, last_x)?);
+                }
                 if capture_taps {
                     if let Some(slot) = tap_slot_for_layer(l) {
                         self.glm.tap_stream_mean(
@@ -8110,6 +8255,10 @@ impl Glm53Model {
             if is_warp_zero_sync {
                 self.post_warp_zero_sync(st, rows, is_verify, opts)?;
             }
+        }
+        if let Some(p) = probe {
+            p.finish(&self.compute_stream, st.final_normed.ptr(),
+                &st.h_logits.as_f32_mut()[..self.cfg.vocab], st.pos)?;
         }
         if let Some(t) = tp_head {
             self.decode_prof.head_secs += t.elapsed().as_secs_f64();
@@ -8403,6 +8552,11 @@ impl Glm53Model {
             codebook: Codebook::Mcg,
         };
 
+        let mut probe = self.start_probe(compute_logits);
+        let last_x = pf.x.at((rows - 1) * s * d * 2);
+        if let Some(p) = &mut probe {
+            p.state(self.probe_hidden(st, last_x)?);
+        }
         // 2. Run all 45 layers
         for l in 0..self.layers.len() {
             // --- A. Attention / Mixer Sublayer (micro-batched to `micro` rows -> 0 extra activation VRAM!) ---
@@ -8865,6 +9019,9 @@ impl Glm53Model {
                 t_attn += t0.elapsed().as_secs_f64();
             }
 
+            if let Some(p) = &mut probe {
+                p.mixer(self.probe_hidden(st, last_x)?);
+            }
             // --- B. FFN / Expert-Major Streaming MoE Sublayer ---
             {
                 let layer = &self.layers[l];
@@ -8986,6 +9143,9 @@ impl Glm53Model {
                                 d,
                                 true,
                             )?;
+                            if r0 + m == rows && let Some(p) = &mut probe {
+                                p.router(&self.compute_stream, st.router_logits.at((m - 1) * e_cnt * 4))?;
+                            }
                             self.router_remap.sigmoid_topk_residency(
                                 &self.compute_stream,
                                 st.router_logits.ptr(),
@@ -9398,6 +9558,9 @@ impl Glm53Model {
                 }
             }
 
+            if let Some(p) = &mut probe {
+                p.state(self.probe_hidden(st, last_x)?);
+            }
             // Capture DFlash2 target taps (mean of 4 streams -> pinned host RAM, 0 extra GPU VRAM!)
             if capture_taps {
                 if let Some(slot) = tap_slot_for_layer(l) {
@@ -9471,7 +9634,6 @@ impl Glm53Model {
 
         // 4. Final logits on the LAST token row (if last super-batch)
         if compute_logits {
-            let last_x = pf.x.at((rows - 1) * s * d * 2);
             self.glm.stream_mean_bf16(
                 &self.compute_stream,
                 last_x,
@@ -9510,6 +9672,10 @@ impl Glm53Model {
             }
         }
         self.compute_stream.synchronize()?;
+        if let Some(p) = probe {
+            p.finish(&self.compute_stream, st.final_normed.ptr(),
+                &st.h_logits.as_f32_mut()[..self.cfg.vocab], st.pos)?;
+        }
         if do_prof {
             eprintln!(
                 "  [pf-profile rows={rows}] attn={t_attn:.2}s b1={t_b1:.2}s vram={t_vram:.2}s({n_vram_tot}) ram={t_ram:.2}s({n_ram_tot}) nvme_io={t_nvme_io:.2}s nvme_gpu={t_nvme_gpu:.2}s({n_nvme_tot}) post={t_post:.2}s"
@@ -9933,6 +10099,8 @@ mod tests {
         };
 
         let model = Glm53Model {
+            patch_sha256: None,
+            wsp_probe_dir: None,
             cfg,
             ctx: Arc::clone(ctx),
             compute_stream,
@@ -10026,6 +10194,120 @@ mod tests {
                 "{tag}: row {r} graph unused tap slots modified"
             );
         }
+    }
+
+    #[test]
+    fn wsp_glm_prefix_v2_keeps_unpatched_fingerprint() {
+        let base = "glm53:v2:base:reap=01";
+        assert_eq!(glm_prefix_fingerprint(base.into(), None), fnv1a_u64(base.as_bytes()));
+        let expected = format!("{base}:wpat={}", "ab".repeat(32));
+        assert_eq!(glm_prefix_fingerprint(base.into(), Some([0xab; 32])), fnv1a_u64(expected.as_bytes()));
+        assert_ne!(glm_prefix_fingerprint(base.into(), Some([0; 32])), fnv1a_u64(base.as_bytes()));
+    }
+
+    #[test]
+    fn gpu_wsp_glm53_patch_and_probe_eager_and_streaming() {
+        use crate::weight_patch::read_f32;
+        use crate::wsp_probe::tests::{TempDir, check, read};
+
+        let ctx = CudaContext::new(0).unwrap();
+        let (mut model, _pack) = build_synthetic_model(&ctx);
+        let cfg = model.cfg;
+        let dir = TempDir::new("glm");
+        let path = dir.0.join("patch.safetensors");
+        let out = dir.0.join("probe");
+        let apply = |model: &mut Glm53Model, ops: &str| -> Result<usize, Box<dyn Error>> {
+            WeightPatch::write_safetensors(&path, ops, Some("glm5_next"), None, &[])?;
+            let patch = WeightPatch::load(&path)?;
+            let bytes = apply_glm_patch(&ctx, &model.compute_stream, &model.lin, &cfg, &patch,
+                &mut model.final_norm, &mut model.lm_head, &mut model.layers)?;
+            model.patch_sha256 = Some(patch.sha256);
+            Ok(bytes)
+        };
+        let mut st = Glm53State::alloc(&ctx, &model.compute_stream, &cfg, 128, 16, 0, false, false).unwrap();
+        let tokens: Vec<_> = (1..52).collect();
+        let clean = model.forward_prefill(&mut st, &tokens).unwrap();
+        let store = WeightCacheStore::open(&dir.0.join("weights"), "glm53", 1, 1.).unwrap().unwrap();
+        let mut writer = store.begin_writer(&ctx).unwrap();
+        save_glm_dense_to_cache(&mut writer, &model.compute_stream, &model.final_norm,
+            &model.lm_head, &model.layers).unwrap();
+        assert!(writer.finish(1, 0, 0).unwrap().0);
+        let bytes = apply(&mut model, "[]").unwrap();
+        model.reset_sequence(&mut st).unwrap();
+        assert_eq!(model.forward_prefill(&mut st, &tokens).unwrap(), clean);
+        assert!(apply(&mut model, r#"[{"tensor":"layers.0.mla.wk","op":"scale"}]"#)
+            .unwrap_err().to_string().contains("layers.0.mla.wk"));
+
+        let edits = r#"[
+            {"tensor":"lm_head","op":"scale","factor":-1,"keep_bf16":true},
+            {"tensor":"layers.3.moe.router","op":"scale","factor":0},
+            {"tensor":"layers.0.kda.conv_w","op":"scale","factor":0.5},
+            {"tensor":"layers.0.mlp.gate","op":"scale","factor":0.5},
+            {"tensor":"layers.3.mla.wk","op":"scale","factor":0.75},
+            {"tensor":"layers.3.attn_hc.base","op":"scale","factor":0.75}
+        ]"#;
+        let edited_bytes = apply(&mut model, edits).unwrap();
+        assert!(edited_bytes > bytes);
+        assert!(matches!(model.lm_head, LinearWeight::Bf16 { .. }));
+        let emb_offset = *tokens.last().unwrap() as usize * cfg.hidden * 2;
+        let embedding: Vec<_> = model.embed_host.as_slice()[emb_offset..][..cfg.hidden*2].chunks_exact(2)
+            .map(|b| f32::from_bits((u16::from_le_bytes([b[0],b[1]]) as u32) << 16)).collect();
+        let opts = ForwardOpts::default();
+        for pf_rows in [0, 32] {
+            model.prefix_cache = PrefixCache::new(2);
+            model.set_wsp_probe(None).unwrap();
+            let mut state = Glm53State::alloc(&ctx, &model.compute_stream, &cfg, 128, 16, pf_rows, false, false).unwrap();
+            let (expected, _, _) = model.prefill_with_prefix_cache(&mut state, &tokens, opts).unwrap();
+            assert_ne!(expected, clean);
+            assert_eq!(model.prefix_cache.entries.len(), 1);
+            model.set_wsp_probe(Some(out.clone())).unwrap();
+            let result = model.generate_stream(&mut state, &tokens, 0, 0, 0., 0., 1., 42, opts,
+                |_| panic!("unexpected decode")).unwrap();
+            assert_eq!(result.prefix_cached_tokens, 0);
+            assert_eq!(result.decode_steps, 0);
+            assert_eq!(model.prefix_cache.hits, 0);
+            let norm = read_bf16(&model.compute_stream, state.final_normed.ptr(), cfg.hidden).unwrap();
+            let index = check(&out, "glm5_next", model.patch_sha256, tokens.len(), cfg.num_layers, &embedding, &norm, &expected);
+            let states = read(&index, "hidden_states", &[cfg.num_layers+1,cfg.hidden]);
+            let final_hidden = read_bf16(&model.compute_stream, state.final_hidden.ptr(), cfg.hidden).unwrap();
+            assert_eq!(&states[cfg.num_layers * cfg.hidden..], final_hidden);
+            let router = read(&index, "router_logits", &[cfg.moe_layers(), cfg.num_experts]);
+            assert!(router[..cfg.num_experts].iter().all(|&x| x == 0.));
+            let row = (tokens.len()-1) % 16;
+            let last = read_f32(&model.compute_stream, state.router_logits.at(row * cfg.num_experts * 4), cfg.num_experts).unwrap();
+            assert!(last.iter().any(|&v| v != 0.));
+            assert_eq!(&router[router.len()-cfg.num_experts..], last);
+        }
+
+        // A cache hit must restore clean logits, then accept the same post-load edits exactly once.
+        model.set_wsp_probe(None).unwrap();
+        model.reset_sequence(&mut st).unwrap();
+        let edited = model.forward_prefill(&mut st, &tokens).unwrap();
+        let mut hc = Vec::new();
+        for (l,layer) in model.layers.iter().enumerate() {
+            let a = &layer.attn_hc;
+            for (key,buf,dtype,size) in [("fn",&a.fn_w,"BF16",2), ("base",&a.base,"F32",4), ("scale",&a.scale,"F32",4)] {
+                hc.push((format!("{PREFIX}layers.{l}.hc_attn_{key}"), dtype, [buf.len()/size], download_bytes(&model.compute_stream, buf)));
+            }
+        }
+        let raw: Vec<_> = hc.iter().map(|(key,dtype,shape,data)| (key.as_str(),*dtype,shape.as_slice(),data.as_slice())).collect();
+        let header = dir.0.join("hc.safetensors");
+        m3tis_format::weight_patch::write_safetensors(&header, &[], &raw).unwrap();
+        let index = SafetensorsIndex::open_file(&header).unwrap();
+        let mut reader = store.open_reader(&ctx).unwrap().unwrap();
+        let q = GlmDenseMode::Q4;
+        let (norm, head, layers, restored) = try_load_glm_dense_from_cache(&ctx, &model.compute_stream,
+            &index, &cfg, q, q, q, true, &mut reader).unwrap();
+        reader.finish_verify(&model.compute_stream).unwrap();
+        assert_eq!(restored, bytes);
+        model.final_norm = norm;
+        model.lm_head = head;
+        model.layers = layers;
+        model.reset_sequence(&mut st).unwrap();
+        assert_eq!(model.forward_prefill(&mut st, &tokens).unwrap(), clean);
+        assert_eq!(apply(&mut model, edits).unwrap(), edited_bytes);
+        model.reset_sequence(&mut st).unwrap();
+        assert_eq!(model.forward_prefill(&mut st, &tokens).unwrap(), edited);
     }
 
     #[test]

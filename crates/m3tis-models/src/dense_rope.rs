@@ -15,6 +15,8 @@ use crate::engine::{
     ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch,
 };
 use crate::glm53::{GenerateResult, LoadSummary, SpecDecodeStats};
+use crate::weight_patch::{patch_device_bf16, patch_host_bf16, patch_q4_weight, read_bf16};
+use crate::wsp_probe::WspProbe;
 use m3tis_cache::PoolStats;
 use m3tis_cuda::ark_gdn::{
     ArkGdnForceMode, ArkGdnLayerState, ArkGdnLayerWeights, ArkGdnOps, ArkGdnParams, ArkGdnScratch,
@@ -27,9 +29,10 @@ use m3tis_format::ark_gdn::ArkGdnAdapter;
 use m3tis_format::exl3_ref::f32_to_bf16;
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::safetensors::SafetensorsIndex;
+use m3tis_format::weight_patch::{PatchOp, PatchTracker};
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -167,6 +170,20 @@ enum LinearWeight {
 }
 
 impl LinearWeight {
+    fn patch(
+        &mut self, ctx: &Arc<CudaContext>, stream: &Stream, lin: &LinearKernels, ops: &[&PatchOp],
+    ) -> Result<(), Box<dyn Error>> {
+        match self {
+            Self::Bf16 { buf, n, k } => patch_device_bf16(stream, buf, &[*n, *k], ops)?,
+            Self::Q4(w) => {
+                if let Some(buf) = patch_q4_weight(ctx, stream, lin, w, ops)? {
+                    *self = Self::Bf16 { buf, n: w.n, k: w.k };
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn from_bf16_host(
         ctx: &Arc<CudaContext>,
         stream: &Stream,
@@ -293,6 +310,8 @@ pub struct ArkGdnRuntimeStats {
 }
 
 pub struct DenseRopeEngine {
+    patch_sha256: Option<[u8; 32]>,
+    wsp_probe_dir: Option<PathBuf>,
     ctx: Arc<CudaContext>,
     stream: Stream,
     linear: LinearKernels,
@@ -426,7 +445,24 @@ impl DenseRopeEngine {
             }
         });
 
-        let embed_host_bf16 = read_bf16_vec(&index, "model.embed_tokens.weight")?;
+        let patch = crate::weight_patch::load(opts.weight_patch_path.as_deref(), "qwen3")?;
+        let tied_head = cfg.tie_word_embeddings || !index.tensors.contains_key("lm_head.weight");
+        if tied_head {
+            if let Some(p) = &patch {
+                let first_head = p.ops.iter().position(|op| op.tensor == "lm_head.weight");
+                let last_embed = p.ops.iter().rposition(|op| op.tensor == "embed_tokens.weight");
+                if let (Some(h), Some(e)) = (first_head, last_embed) {
+                    if h < e {
+                        return Err(
+                            "on a tied checkpoint, embed_tokens.weight ops must precede lm_head.weight ops"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        let mut tracker = patch.as_ref().map(PatchTracker::new);
+        let mut embed_host_bf16 = read_bf16_vec(&index, "model.embed_tokens.weight")?;
         if embed_host_bf16.len() != cfg.vocab_size * cfg.hidden_size {
             return Err(format!(
                 "embed_tokens size mismatch: got {}, expected {} * {}",
@@ -437,6 +473,11 @@ impl DenseRopeEngine {
             .into());
         }
 
+        // A tied head starts from the edited embeddings. Head-only edits stay on the GPU.
+        if let Some(t) = &mut tracker {
+            patch_host_bf16(&mut embed_host_bf16, &[cfg.vocab_size, cfg.hidden_size],
+                &t.take("embed_tokens.weight"))?;
+        }
         let lm_head_host = if cfg.tie_word_embeddings
             || !index.tensors.contains_key("lm_head.weight")
         {
@@ -451,7 +492,7 @@ impl DenseRopeEngine {
         } else {
             lm_head_host
         };
-        let lm_head = LinearWeight::from_bf16_host(
+        let mut lm_head = LinearWeight::from_bf16_host(
             ctx,
             &stream,
             &linear,
@@ -460,7 +501,11 @@ impl DenseRopeEngine {
             cfg.hidden_size,
             opts.pack_head_q4,
         )?;
-        let final_norm = upload_bf16_tensor(ctx, &stream, &index, "model.norm.weight")?;
+        let mut final_norm = upload_bf16_tensor(ctx, &stream, &index, "model.norm.weight")?;
+        if let Some(t) = &mut tracker {
+            lm_head.patch(ctx, &stream, &linear, &t.take("lm_head.weight"))?;
+            patch_device_bf16(&stream, &mut final_norm, &[cfg.hidden_size], &t.take("final_norm.weight"))?;
+        }
 
         let mut layers = Vec::with_capacity(cfg.num_layers);
         let mut kv_states = Vec::with_capacity(cfg.num_layers);
@@ -587,7 +632,7 @@ impl DenseRopeEngine {
                 _ => None,
             };
 
-            let layer = DenseRopeLayer {
+            let mut layer = DenseRopeLayer {
                 input_ln,
                 qkv_proj,
                 q_norm,
@@ -598,6 +643,21 @@ impl DenseRopeEngine {
                 down_proj,
                 ark_gdn,
             };
+            if let Some(t) = &mut tracker {
+                let mut take = |key: &str| t.take(&format!("layers.{l}.{key}"));
+                for (key, buf) in [("input_ln", &mut layer.input_ln), ("post_attn_ln", &mut layer.post_attn_ln)] {
+                    patch_device_bf16(&stream, buf, &[cfg.hidden_size], &take(key))?;
+                }
+                for (key, norm) in [("q_norm", &mut layer.q_norm), ("k_norm", &mut layer.k_norm)] {
+                    if let Some(buf) = norm {
+                        patch_device_bf16(&stream, buf, &[cfg.head_dim], &take(key))?;
+                    }
+                }
+                layer.qkv_proj.patch(ctx, &stream, &linear, &take("qkv_proj"))?;
+                layer.o_proj.patch(ctx, &stream, &linear, &take("o_proj"))?;
+                layer.gate_up_proj.patch(ctx, &stream, &linear, &take("gate_up_proj"))?;
+                layer.down_proj.patch(ctx, &stream, &linear, &take("down_proj"))?;
+            }
             backbone_bytes += layer.backbone_vram_bytes();
             adapter_bytes += layer.adapter_vram_bytes();
             let layer_is_adapted = layer.ark_gdn.is_some();
@@ -627,6 +687,10 @@ impl DenseRopeEngine {
             kv_states.push(kv);
         }
 
+        if let Some(t) = tracker {
+            t.finish()?;
+        }
+        let patch_sha256 = patch.map(|p| p.sha256);
         let ark_scratch = match ark_params.as_ref() {
             Some(ap) => Some(ArkGdnScratch::new(ctx, ap, max_chunk)?),
             None => None,
@@ -707,6 +771,8 @@ impl DenseRopeEngine {
         );
 
         Ok(Self {
+            patch_sha256,
+            wsp_probe_dir: None,
             ctx: Arc::clone(ctx),
             stream,
             linear,
@@ -826,12 +892,18 @@ impl DenseRopeEngine {
         Ok(())
     }
 
-    fn run_layers_prefill_chunk(&self, rows: usize, pos0: usize) -> Result<(), Box<dyn Error>> {
+    fn run_layers_prefill_chunk(
+        &self, rows: usize, pos0: usize, mut probe: Option<&mut WspProbe>,
+    ) -> Result<(), Box<dyn Error>> {
         let h = self.cfg.hidden_size;
         let q_dim = self.cfg.q_dim();
         let kv_dim = self.cfg.kv_dim();
         let qkv_stride = q_dim + 2 * kv_dim;
 
+        let last_row = || read_bf16(&self.stream, self.d_x.at((rows - 1) * h * 2), h);
+        if let Some(p) = &mut probe {
+            p.state(last_row()?);
+        }
         for (l, layer) in self.layers.iter().enumerate() {
             self.ops.rmsnorm_bf16(
                 &self.stream,
@@ -944,6 +1016,10 @@ impl DenseRopeEngine {
             self.ops
                 .residual_add_bf16(&self.stream, self.d_x.ptr(), self.d_proj_out.ptr(), rows * h)?;
 
+            if let Some(p) = &mut probe {
+                p.mixer(last_row()?);
+            }
+
             // MLP block: RMSNorm -> fused gate_up -> SwiGLU -> down -> residual
             self.ops.rmsnorm_bf16(
                 &self.stream,
@@ -985,6 +1061,9 @@ impl DenseRopeEngine {
             )?;
             self.ops
                 .residual_add_bf16(&self.stream, self.d_x.ptr(), self.d_proj_out.ptr(), rows * h)?;
+            if let Some(p) = &mut probe {
+                p.state(last_row()?);
+            }
         }
         Ok(())
     }
@@ -1256,6 +1335,10 @@ impl DenseRopeEngine {
     }
 
     fn prefill_tail_and_logits(&mut self, tail: &[i32]) -> Result<Vec<f32>, Box<dyn Error>> {
+        self.prefill_tail(tail, Some(self.pos + tail.len()))
+    }
+
+    fn prefill_tail(&mut self, tail: &[i32], final_prompt_len: Option<usize>) -> Result<Vec<f32>, Box<dyn Error>> {
         if tail.is_empty() {
             return Err("empty prefill tail".into());
         }
@@ -1270,12 +1353,16 @@ impl DenseRopeEngine {
         let res = (|| -> Result<Vec<f32>, Box<dyn Error>> {
             let mut offset = 0usize;
             let mut last_chunk = 0usize;
+            let mut probe = self.wsp_probe_dir.as_ref().filter(|_| final_prompt_len.is_some()).map(|dir| {
+                WspProbe::new(dir, "qwen3", self.patch_sha256, self.cfg.num_layers, self.cfg.hidden_size, 0)
+            });
             while offset < tail.len() {
                 let chunk = (tail.len() - offset).min(self.max_chunk);
                 let pos0 = self.pos;
                 self.ensure_ark_pool_headroom(chunk)?;
                 self.upload_embeddings(&tail[offset..offset + chunk])?;
-                self.run_layers_prefill_chunk(chunk, pos0)?;
+                let capture = if offset + chunk == tail.len() { probe.as_mut() } else { None };
+                self.run_layers_prefill_chunk(chunk, pos0, capture)?;
                 offset += chunk;
                 self.pos = pos0 + chunk;
                 last_chunk = chunk;
@@ -1312,6 +1399,9 @@ impl DenseRopeEngine {
                 )?;
             }
             self.stream.synchronize()?;
+            if let (Some(probe), Some(len)) = (probe, final_prompt_len) {
+                probe.finish(&self.stream, self.d_norm.ptr(), &logits, len)?;
+            }
             Ok(logits)
         })();
         if res.is_err() {
@@ -1333,7 +1423,7 @@ impl DenseRopeEngine {
         }
         self.reset_state()?;
         let logits = self.prefill_tail_and_logits(tokens)?;
-        if !self.is_ark_gdn() {
+        if !self.is_ark_gdn() && self.wsp_probe_dir.is_none() {
             self.live_tokens = tokens.to_vec();
             self.live_raw_tokens = tokens.to_vec();
             self.live_applied_ops = AkvCacheOps::default();
@@ -1361,7 +1451,7 @@ impl DenseRopeEngine {
         let effective_tokens = ops.apply_to_tokens(prompt);
 
         if !self.is_ark_gdn() {
-            if self.live_tokens.len() == self.pos {
+            if self.wsp_probe_dir.is_none() && self.live_tokens.len() == self.pos {
                 let raw_matched = common_prefix_len(&self.live_raw_tokens, prompt);
                 if raw_matched >= ops.max_drop_end() {
                     if let Some(delta) = ops.incremental_delta_from(&self.live_applied_ops) {
@@ -1463,9 +1553,19 @@ impl DenseRopeEngine {
                 let prefix_dropped: usize = prefix_drops.iter().map(|&(s, e)| e - s).sum();
                 if raw_prefill_end > prefix_dropped {
                     self.reset_state()?;
-                    let raw_logits = self.prefill_tail_and_logits(&prompt[..raw_prefill_end])?;
+                    let final_raw = raw_prefill_end - prefix_dropped == eff_len;
+                    let raw_logits = self.prefill_tail(&prompt[..raw_prefill_end], final_raw.then_some(eff_len))?;
                     let surviving =
                         self.apply_dense_kv_drop_and_repos(raw_prefill_end, prefix_drops, false)?;
+                    if self.wsp_probe_dir.is_some() {
+                        self.pos = surviving;
+                        let logits = if final_raw {
+                            raw_logits
+                        } else {
+                            self.prefill_tail_and_logits(&effective_tokens[surviving..])?
+                        };
+                        return Ok((logits, 0));
+                    }
                     let compacted =
                         apply_drop_ranges_to_slice(&prompt[..raw_prefill_end], prefix_drops);
                     debug_assert_eq!(surviving, compacted.len());
@@ -1499,6 +1599,9 @@ impl DenseRopeEngine {
             // Standard cold miss (`ops.is_empty()`, `ops.repos == true`, or single/prefix-only drop).
             self.reset_state()?;
             let logits = self.prefill_tail_and_logits(&effective_tokens)?;
+            if self.wsp_probe_dir.is_some() {
+                return Ok((logits, 0));
+            }
             self.live_tokens = effective_tokens;
             self.live_raw_tokens = prompt.to_vec();
             self.live_applied_ops = ops.clone();
@@ -1680,6 +1783,11 @@ impl DenseRopeEngine {
 }
 
 impl InferenceEngine for DenseRopeEngine {
+    fn set_wsp_probe(&mut self, out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+        self.wsp_probe_dir = out_dir;
+        Ok(())
+    }
+
     fn arch(&self) -> ModelArch {
         ModelArch::Qwen3
     }
@@ -2087,6 +2195,87 @@ mod tests {
         f.write_all(&(header_json.len() as u64).to_le_bytes()).unwrap();
         f.write_all(header_json.as_bytes()).unwrap();
         f.write_all(&data_bytes).unwrap();
+    }
+
+    #[test]
+    fn gpu_wsp_dense_rope_tied_head_and_final_prompt_probe() {
+        use crate::wsp_probe::tests::{TempDir, check};
+        use m3tis_format::weight_patch::WeightPatch;
+
+        let dir = TempDir::new("dense");
+        let ckpt = dir.0.join("ckpt");
+        let file = dir.0.join("patch.safetensors");
+        let out = dir.0.join("out");
+        write_synthetic_qwen3_ckpt(&ckpt);
+        let ctx = CudaContext::new(0).unwrap();
+        let mut opts = LoadOptions { max_ctx: 128, max_chunk_rows: 8, ..LoadOptions::default() };
+        let prompt: Vec<_> = (1..20).collect();
+        let mut base = DenseRopeEngine::load(&ctx, &ckpt, &opts).unwrap();
+        let clean = base.prefill_and_logits(&prompt).unwrap();
+        let embeddings = base.embed_host_bf16.clone();
+        let clean_bytes = base.load_summary().dense_vram_mib;
+        drop(base);
+
+        let original = SafetensorsIndex::open_dir(&ckpt).unwrap();
+        WeightPatch::write_safetensors(&ckpt.join("z-edit.safetensors"), "[]", None, None,
+            &[("model.embed_tokens.weight", "F32", &[1], &1f32.to_le_bytes())]).unwrap();
+        let colocated = SafetensorsIndex::open_dir(&ckpt).unwrap();
+        assert_eq!(original.shards, colocated.shards);
+        assert_eq!(original.raw_read_digest(), colocated.raw_read_digest());
+        assert_eq!(original.shards_meta_digest().unwrap(), colocated.shards_meta_digest().unwrap());
+        opts.weight_patch_path = Some(file.clone());
+        let load = |ops: &str| {
+            WeightPatch::write_safetensors(&file, ops, Some("qwen3"), None, &[]).unwrap();
+            DenseRopeEngine::load(&ctx, &ckpt, &opts)
+        };
+        let mut noop = load("[]").unwrap();
+        assert_eq!(noop.prefill_and_logits(&prompt).unwrap(), clean);
+        assert!(load(r#"[{"op":"scale","tensor":"layers.0.bad"}]"#).err().unwrap().to_string().contains("layers.0.bad"));
+        let mut head = load(r#"[{"op":"scale","factor":-1,"tensor":"lm_head.weight","keep_bf16":true}]"#).unwrap();
+        assert_eq!(head.embed_host_bf16, embeddings);
+        assert!(matches!(head.lm_head, LinearWeight::Bf16 { .. }));
+        assert!(head.load_summary().dense_vram_mib > clean_bytes);
+        let logits = head.prefill_and_logits(&prompt).unwrap();
+        assert!(logits.iter().zip(&clean).any(|(x,y)| x*y < 0.));
+        let hash = WeightPatch::load(&file).unwrap().sha256;
+        head.set_wsp_probe(Some(out.clone())).unwrap();
+        let req = GenerateRequest {
+            prompt_tokens: &prompt, vision_spans: &[], max_tokens: 0, max_drafts: 0, conf_threshold: 0.0,
+            temperature: 0.0, top_p: 1.0, min_p: 0.0, seed: 42, fwd_opts: ForwardOpts::default(),
+        };
+        let res = head.generate_stream(&req, &mut |_| panic!("decoded in probe-only mode")).unwrap();
+        assert_eq!(res.prefix_cached_tokens, 0);
+        assert_eq!(res.decode_steps, 0);
+        assert!(head.live_tokens.is_empty());
+        let embedding: Vec<_> = embeddings[19 * 256..20 * 256].iter()
+            .map(|&b| f32::from_bits((b as u32) << 16)).collect();
+        let norm = read_bf16(&head.stream, head.d_norm.ptr(), 256).unwrap();
+        let idx = check(&out, "qwen3", Some(hash), prompt.len(), 2, &embedding, &norm, &logits);
+        assert_eq!(idx.tensors.len(), 5);
+        let before = fs::read(out.join("probe.safetensors")).unwrap();
+        head.decode_step_logits(12).unwrap();
+        assert_eq!(fs::read(out.join("probe.safetensors")).unwrap(), before);
+        head.set_wsp_probe(None).unwrap();
+
+        for end in [14, prompt.len()] {
+            let ops = AkvCacheOps::normalize(&[(1, 3), (12, end)], false, false).unwrap();
+            head.set_wsp_probe(None).unwrap();
+            head.reset_state().unwrap();
+            let (expected, _) = head.prefill_with_cache_ops(&prompt, &ops).unwrap();
+            head.set_wsp_probe(Some(out.clone())).unwrap();
+            let (actual, cached) = head.prefill_with_cache_ops(&prompt, &ops).unwrap();
+            assert_eq!(cached, 0);
+            assert_eq!(actual, expected);
+            let idx = SafetensorsIndex::open_file(&out.join("probe.safetensors")).unwrap();
+            assert_eq!(crate::wsp_probe::tests::read(&idx, "final_logits", &[64]), expected);
+            assert!(head.live_tokens.is_empty());
+        }
+
+        let mut tied = load(r#"[{"op":"scale","factor":0,"tensor":"embed_tokens.weight"}]"#).unwrap();
+        assert!(tied.embed_host_bf16.iter().all(|b| b & 0x7fff == 0));
+        // Restore only the input rows to distinguish a zero head from zero activations.
+        tied.embed_host_bf16 = embeddings;
+        assert!(tied.prefill_and_logits(&prompt).unwrap().iter().all(|&x| x == 0.));
     }
 
     #[test]

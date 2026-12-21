@@ -21,6 +21,8 @@ pub mod qwen35_moe;
 pub mod qwen4_exp;
 pub mod vision;
 pub mod weight_cache;
+pub mod weight_patch;
+mod wsp_probe;
 
 /// Synchronization state guarding a reusable pinned host staging buffer across async `htod_async` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

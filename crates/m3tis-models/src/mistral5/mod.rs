@@ -97,6 +97,7 @@ impl Mistral5Engine {
         pack_path: &Path,
         opts: &LoadOptions,
     ) -> Result<Self> {
+        opts.reject_weight_patch()?;
         Self::load_inner(
             ctx,
             ckpt_dir,

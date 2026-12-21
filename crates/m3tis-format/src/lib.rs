@@ -26,6 +26,7 @@ pub mod moe_guardrail;
 pub mod reap;
 pub mod safetensors;
 pub mod tokenizer;
+pub mod weight_patch;
 mod zero_kernels;
 
 pub const SECTOR_BYTES: usize = 4096;

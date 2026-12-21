@@ -1199,6 +1199,7 @@ impl Inkling2LoopEngine {
         pack_path: &Path,
         opts: &LoadOptions,
     ) -> Result<Self, Box<dyn Error>> {
+        opts.reject_weight_patch()?;
         let t0 = Instant::now();
         let cfg = Inkling2Config::from_ckpt_dir(ckpt_dir)?;
         let stream = ctx.stream()?;
