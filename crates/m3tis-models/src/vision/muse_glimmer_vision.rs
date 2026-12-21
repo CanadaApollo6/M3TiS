@@ -25,6 +25,7 @@ use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::muse_glimmer::MuseGlimmerKernels;
 use m3tis_cuda::vision::{VisionAct, VisionKernels};
 use m3tis_cuda::{CudaContext, DeviceBuf, Stream};
+use m3tis_format::exl3_ref::f32_slice_to_bf16;
 use m3tis_format::image::{
     muse_glimmer_smart_resize, preprocess_muse_glimmer_image, DecodedImage,
     MUSE_GLIMMER_IMAGE_MEAN, MUSE_GLIMMER_IMAGE_STD,
@@ -759,10 +760,8 @@ pub fn encode_muse_glimmer_images(
         );
         let (win_idx_h, rev_idx_h, cu_win, pos_wh_h) =
             build_muse_glimmer_window_plan(grid_h, grid_w, cfg.pos_emb_height, cfg.pos_emb_width);
-        let mut pv_bf16 = Vec::with_capacity(pre.pixel_values_patches.len());
-        for &v in &pre.pixel_values_patches {
-            pv_bf16.push(f32_to_bf16(v));
-        }
+        let mut pv_bf16 = vec![0u16; pre.pixel_values_patches.len()];
+        f32_slice_to_bf16(&pre.pixel_values_patches, &mut pv_bf16);
         prepared.push(PreparedMgImage {
             grid_h,
             grid_w,

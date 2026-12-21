@@ -123,6 +123,237 @@ def assemble_with_nop_align(asm_template: str, td: Path) -> tuple[bytes, str]:
     return raw, "\n".join(hex_lines) + "\n"
 
 
+def row_leaf(
+    name: str, src_size: int, dst_size: int, setup: str, body: str, *,
+    isa: str, access: str, clobbers: list[str], args: list[dict], intent: str, cases: list[dict],
+) -> dict:
+    """One source and one disjoint destination, with a shared element count."""
+    def buffer(reg: str, label: str, width: int, mode: str) -> dict:
+        regions = ["scratch", "arena", "framebuf", "stack"]
+        if mode == "read":
+            regions = ["buf", "rodata"] + regions
+        return {
+            "reg": reg, "name": label, "kind": "ptr", "access": mode, "regions": regions,
+            "span_bytes": {"op": "mul", "a": {"op": "param", "reg": "rsi"}, "b": {"op": "const", "value": width}},
+            "align": width, "nullable": False,
+        }
+
+    asm = f"""
+.intel_syntax noprefix
+.text
+.globl m3tis_zero_{name}
+m3tis_zero_{name}:
+    cmp rsi, 16
+    jb .Ldone
+    lea r9, [rsi - 16]
+{setup}
+    xor eax, eax
+# ALIGN16
+.Lsimd:
+{body}
+    add rax, 16
+    cmp rax, r9
+    jbe .Lsimd
+.Ldone:
+    ret
+"""
+    return {
+        "dir": name, "id": f"m3tis/{name}", "symbol": f"m3tis_zero_{name}",
+        "isa_profile": "zerolang-simd-v1", "schema": "zerolang-contract-v2", "simd": True,
+        "asm": asm,
+        "intent": (
+            f"# m3tis/{name}\n\n{intent}\n\n"
+            "The leaf processes complete groups of 16 elements. Rust handles the tail.\n"
+        ),
+        "convention": (
+            "# x86-64 SysV ABI\n\n"
+            f"- `rdi` points to the source of `n * {src_size}` bytes, aligned to {src_size} (read).\n"
+            "- `rsi` holds the number of elements `n` in `0..=1024`.\n"
+            f"- `rdx` points to a disjoint destination of `n * {dst_size}` bytes, aligned to {dst_size} ({access}).\n"
+            + "".join(f"- `{arg['reg']}` holds `{arg['name']}`.\n" for arg in args)
+            + f"- Requires {isa}.\n"
+        ),
+        "params": [
+            buffer("rdi", "src", src_size, "read"),
+            {"reg": "rsi", "name": "n", "kind": "int", "width": 64, "signed": False, "min": 0, "max": 1024},
+            buffer("rdx", "dst", dst_size, access),
+            *args,
+        ],
+        "returns": [],
+        "clobbers": ["rax", "r8", "r9", "flags"] + clobbers,
+        "memory": {
+            "side_effect_class": "mem_write",
+            "disjoint_pairs": [["rdx", "rdi"]],
+            "writes_only_declared_params": True,
+        },
+        "termination": {"kind": "bounded_loop", "max_iterations": {"op": "param", "reg": "rsi"}},
+        "cases": [{"name": "empty", "n": 0}, *cases],
+    }
+
+
+def row_specs() -> list[dict]:
+    # A byte times either signed part is exact in f32. Sum the products in
+    # integer lanes so no rounding occurs when the sum needs more than 24 bits.
+    madd_setup = """
+    shufps xmm0, xmm0, 0
+    shufps xmm1, xmm1, 0
+    mov r8d, 0x80808001
+    shl r8, 32
+    mov eax, 0x80808000
+    or r8, rax
+    movq xmm6, r8
+    mov r8d, 0x80808003
+    shl r8, 32
+    mov eax, 0x80808002
+    or r8, rax
+    movq xmm7, r8
+    movlhps xmm6, xmm7
+    movd eax, xmm1
+    test eax, eax
+    jnz .Lwide
+    xor eax, eax
+# ALIGN16
+.Lsmall:
+""" + "".join(f"""
+    movd xmm2, dword ptr [rdi + rax + {i}]
+    pshufb xmm2, xmm6
+    cvtdq2ps xmm2, xmm2
+    mulps xmm2, xmm0
+    cvttps2dq xmm2, xmm2
+    movdqu xmm3, [rdx + rax*4 + {4*i}]
+    paddd xmm2, xmm3
+    movdqu [rdx + rax*4 + {4*i}], xmm2""" for i in range(0, 16, 4)) + """
+    add rax, 16
+    cmp rax, r9
+    jbe .Lsmall
+    ret
+.Lwide:"""
+    madd = "".join(f"""
+    movd xmm2, dword ptr [rdi + rax + {i}]
+    pshufb xmm2, xmm6
+    cvtdq2ps xmm2, xmm2
+    movdqa xmm3, xmm2
+    mulps xmm2, xmm0
+    mulps xmm3, xmm1
+    cvttps2dq xmm2, xmm2
+    cvttps2dq xmm3, xmm3
+    movdqu xmm4, [rdx + rax*4 + {4*i}]
+    paddd xmm2, xmm3
+    paddd xmm2, xmm4
+    movdqu [rdx + rax*4 + {4*i}], xmm2""" for i in range(0, 16, 4))
+
+    # The v1 profile rejects psrad. Clear discarded bits before conversion,
+    # then multiply by 2^-shift. Every unsaturated result is exactly representable.
+    pack = """
+    packssdw xmm0, xmm1
+    packssdw xmm2, xmm3
+    packuswb xmm0, xmm2
+    movdqu [rdx + rax], xmm0"""
+    shift_setup = f"""
+    test ecx, ecx
+    jnz .Lpositive
+    xor eax, eax
+# ALIGN16
+.Lpack:
+    movdqu xmm0, [rdi + rax*4]
+    movdqu xmm1, [rdi + rax*4 + 16]
+    movdqu xmm2, [rdi + rax*4 + 32]
+    movdqu xmm3, [rdi + rax*4 + 48]
+{pack}
+    add rax, 16
+    cmp rax, r9
+    jbe .Lpack
+    ret
+.Lpositive:
+    mov r8d, 0xffffffff
+    shl r8d, cl
+    movd xmm4, r8d
+    pshufd xmm4, xmm4, 0
+    mov r8d, 127
+    sub r8d, ecx
+    shl r8d, 23
+    movd xmm5, r8d
+    pshufd xmm5, xmm5, 0"""
+    shift = "".join(f"""
+    movdqu xmm{i}, [rdi + rax*4 + {16*i}]
+    pand xmm{i}, xmm4
+    cvtdq2ps xmm{i}, xmm{i}
+    mulps xmm{i}, xmm5
+    cvttps2dq xmm{i}, xmm{i}""" for i in range(4)) + pack
+
+    # Extract bit 16 of each dword, add 0x7fff, and zero this bias for NaNs.
+    bf16_setup = """
+    mov r8d, 1
+    movd xmm3, r8d
+    pshufd xmm3, xmm3, 0
+    mov r8d, 0x7fff
+    movd xmm4, r8d
+    pshufd xmm4, xmm4, 0
+    mov r8d, 0x0f0e0b0a
+    shl r8, 32
+    mov eax, 0x07060302
+    or r8, rax
+    movq xmm5, r8"""
+    bf16 = "".join(f"""
+    movdqu xmm0, [rdi + rax*4 + {i*4}]
+    movdqa xmm1, xmm0
+    movdqa xmm2, xmm0
+    psrldq xmm1, 2
+    cmpordps xmm2, xmm2
+    pand xmm1, xmm3
+    paddd xmm1, xmm4
+    pand xmm1, xmm2
+    paddd xmm0, xmm1
+    pshufb xmm0, xmm5
+    movq qword ptr [rdx + rax*2 + {i*2}], xmm0""" for i in range(0, 16, 4))
+    return [
+        row_leaf(
+            "u8_madd_i32", 1, 4, madd_setup, madd, isa="SSSE3", access="readwrite",
+            clobbers=ALL_XMMS[:5] + ["xmm6", "xmm7"],
+            args=[
+                {"reg": "xmm0", "name": "lo", "kind": "f32", "finite_only": True},
+                {"reg": "xmm1", "name": "hi", "kind": "f32", "finite_only": True},
+            ],
+            intent=(
+                "Add each unsigned byte times the integer weight `lo + hi` to an i32 accumulator modulo 2^32.\n"
+                "The caller supplies integral f32 parts with exact byte products in the signed i32 range.\n"
+                "When the full weight suffices, `hi` is zero. Otherwise `lo` is the signed remainder\n"
+                "modulo 65536 and `hi` is the remaining multiple of 65536."
+            ),
+            cases=[
+                {"name": "negative", "n": 16, "src": [255] * 16, "lo": -1.0, "hi": 0.0,
+                 "dst": [0] * 16, "expected_dst": [-255] * 16},
+                {"name": "split", "n": 16, "src": [255] * 16, "lo": 3.0, "hi": 131072.0,
+                 "dst": [1] * 16, "expected_dst": [1 + 255 * 131075] * 16},
+            ],
+        ),
+        row_leaf(
+            "i32_rshift_clamp_u8", 4, 1, shift_setup, shift, isa="SSE2", access="write",
+            clobbers=ALL_XMMS[:6],
+            args=[{"reg": "rcx", "name": "shift", "kind": "int", "width": 64, "signed": False, "min": 0, "max": 31}],
+            intent=(
+                "Clamp each arithmetically right-shifted i32 to [0, 255] for shifts 0 through 31.\n"
+                "For zero, pack directly. Otherwise clear the discarded bits, scale by `2^-shift` and saturate.\n"
+                "The positive shift keeps the scaled value in i32 range even if conversion rounds up to 2^31."
+            ),
+            cases=[
+                {"name": "zero_shift", "n": 16, "src": [-1, 0, 255, 2147483647] * 4, "shift": 0,
+                 "expected_dst": [0, 0, 255, 255] * 4},
+                {"name": "saturate", "n": 16, "src": [-1, 0, 255, 512] * 4, "shift": 1,
+                 "expected_dst": [0, 0, 127, 255] * 4},
+            ],
+        ),
+        row_leaf(
+            "f32_to_bf16_rne", 4, 2, bf16_setup, bf16, isa="SSSE3", access="write",
+            clobbers=ALL_XMMS[:6], args=[],
+            intent="Round f32 to bfloat16, ties to even. Retain the original upper 16 bits for NaNs.",
+            cases=[{"name": "ties_and_nans", "n": 16,
+                    "src_bits": ["3f808000", "3f818000", "7fffffff", "ffffffff"] * 4,
+                    "expected_dst_bits": ["3f80", "3f82", "7fff", "ffff"] * 4}],
+        ),
+    ]
+
+
 def bundles_spec() -> list[dict]:
     # -------------------------------------------------------------------------
     # 1. json_scan_str (SSE2, baseline x86-64)
@@ -1108,6 +1339,7 @@ m3tis_zero_rgb_u8_to_norm_chw_f32:
                 },
             ],
         },
+        *row_specs(),
     ]
 
 
@@ -1208,7 +1440,7 @@ def build_and_verify_all() -> None:
                 capture_output=True, text=True,
             )
             lint_j = json.loads(r_lint.stdout)
-            if r_lint.returncode != 0 or not lint_j.get("ok"):
+            if r_lint.returncode != 0 or not lint_j.get("ok") or lint_j.get("advisories"):
                 print(f"FAIL lint {spec['id']}:\n{r_lint.stdout}")
                 sys.exit(1)
 

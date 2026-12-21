@@ -1,0 +1,48 @@
+{
+  "cases": [
+    {
+      "name": "empty",
+      "n": 0
+    },
+    {
+      "name": "ties_and_nans",
+      "n": 16,
+      "src_bits": [
+        "3f808000",
+        "3f818000",
+        "7fffffff",
+        "ffffffff",
+        "3f808000",
+        "3f818000",
+        "7fffffff",
+        "ffffffff",
+        "3f808000",
+        "3f818000",
+        "7fffffff",
+        "ffffffff",
+        "3f808000",
+        "3f818000",
+        "7fffffff",
+        "ffffffff"
+      ],
+      "expected_dst_bits": [
+        "3f80",
+        "3f82",
+        "7fff",
+        "ffff",
+        "3f80",
+        "3f82",
+        "7fff",
+        "ffff",
+        "3f80",
+        "3f82",
+        "7fff",
+        "ffff",
+        "3f80",
+        "3f82",
+        "7fff",
+        "ffff"
+      ]
+    }
+  ]
+}

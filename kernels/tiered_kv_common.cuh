@@ -9,6 +9,18 @@
 
 namespace m3tis_tkv {
 
+__device__ __forceinline__ uint32_t lop3_ea(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+__device__ __forceinline__ uint32_t lop3_fe(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xFE;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) {
@@ -278,7 +290,8 @@ __device__ __forceinline__ void dequant_kvarn2_2b_gs64(
 #pragma unroll
     for (int j = 0; j < E; ++j) {
         const uint32_t q2 = (packed2 >> (j * 2)) & 3u;
-        out[j] = (sc > 0.0f) ? fmaf((float)(q2 * 16u) + 7.5f, sc, zr) : zr;
+        const float q2_16 = __uint_as_float(lop3_ea(q2 << 4, 0x00000030u, 0x4B000000u)) - 8388608.0f;
+        out[j] = (sc > 0.0f) ? fmaf(q2_16 + 7.5f, sc, zr) : zr;
     }
 }
 
@@ -320,7 +333,7 @@ __device__ __forceinline__ void dequant_kvarn2_6b_gs64(
     for (int j = 0; j < E; ++j) {
         const uint32_t q2 = (packed2 >> (j * 2)) & 3u;
         const uint32_t q4 = (packed4 >> (j * 4)) & 0xFu;
-        const float q6 = (float)((q2 << 4) | q4);
+        const float q6 = __uint_as_float(lop3_fe(q2 << 4, q4, 0x4B000000u)) - 8388608.0f;
         out[j] = fmaf(q6, sc, zr);
     }
 }
@@ -348,10 +361,19 @@ __device__ __forceinline__ void dequant_q4_gs32(
     const float sc = __low2float(sz);
     const float zr = __high2float(sz);
 
-#pragma unroll
-    for (int j = 0; j < E; ++j) {
-        const float q = (float)((packed >> (j * 4)) & 0xFu);
-        out[j] = fmaf(q, sc, zr);
+    // 0-ULP bit-exact LOP3 nibble decode (zero I2FP.F32.U32; 0 shifts for E<=4, 1 shift for E==8).
+    out[0] = fmaf(__uint_as_float(lop3_ea(packed, 0x0000000Fu, 0x4B000000u)) - 8388608.0f, sc, zr);
+    out[1] = fmaf(__uint_as_float(lop3_ea(packed, 0x000000F0u, 0x49000000u)) - 524288.0f,  sc, zr);
+    if constexpr (E >= 4) {
+        out[2] = fmaf(__uint_as_float(lop3_ea(packed, 0x00000F00u, 0x47000000u)) - 32768.0f, sc, zr);
+        out[3] = fmaf(__uint_as_float(lop3_ea(packed, 0x0000F000u, 0x45000000u)) - 2048.0f,  sc, zr);
+    }
+    if constexpr (E == 8) {
+        out[4] = fmaf(__uint_as_float(lop3_ea(packed, 0x000F0000u, 0x43000000u)) - 128.0f, sc, zr);
+        const uint32_t phi = packed >> 20;
+        out[5] = fmaf(__uint_as_float(lop3_ea(phi, 0x0000000Fu, 0x4B000000u)) - 8388608.0f, sc, zr);
+        out[6] = fmaf(__uint_as_float(lop3_ea(phi, 0x000000F0u, 0x49000000u)) - 524288.0f,  sc, zr);
+        out[7] = fmaf(__uint_as_float(lop3_ea(phi, 0x00000F00u, 0x47000000u)) - 32768.0f,   sc, zr);
     }
 }
 

@@ -2,7 +2,7 @@
 use crate::weight_patch::{read_bf16, read_f32};
 use m3tis_cuda::{CuDevicePtr, Stream};
 use m3tis_cuda::glm_ops::GlmOpsKernels;
-use m3tis_format::exl3_ref::f32_to_bf16;
+use m3tis_format::exl3_ref::f32_slice_to_bf16;
 use m3tis_format::weight_patch::{sha256_hex, write_bf16_safetensors, write_f32_safetensors};
 use std::{
     error::Error,
@@ -51,9 +51,8 @@ impl MoeRowProbe {
         if len == 0 { return Ok(()); }
         let start = (layer * self.take + self.pos) * self.hidden;
         // Both paths accumulate in FP32. Match the BF16 rounding at the input to hc_post.
-        for (dst, x) in self.moe_branch[start..][..len].iter_mut().zip(read_f32(stream, ptr, len)?) {
-            *dst = f32_to_bf16(x);
-        }
+        let vals = read_f32(stream, ptr, len)?;
+        f32_slice_to_bf16(&vals, &mut self.moe_branch[start..][..len]);
         Ok(())
     }
 

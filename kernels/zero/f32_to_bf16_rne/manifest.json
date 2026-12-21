@@ -1,0 +1,15 @@
+{
+  "schema": "zerolang-manifest-v1",
+  "id": "m3tis/f32_to_bf16_rne",
+  "version": "0.1.0",
+  "files": {
+    "contract.json": "sha256:090f66b99595fc5aab8da377c39f7bcd802d3a7b4eb98a2a36e3e2cc7bf89624",
+    "intent.md": "sha256:a5fc573c0b0a8d11aab3e25ba669eb176a9fb52130a180a256efd91b30d86a5e",
+    "tests/public.json": "sha256:682b624856d87aae77daa6a2c861ebc9798cf0d8be015d707e0ff4c104df72b5",
+    "x86_64/code.bin": "sha256:aef20e1bd8425815947ce5333d2048f1c7b071fba14addc823023c0d475bc50a",
+    "x86_64/code.hex": "sha256:81ecfbbeff5801771833bf13a9603687a5154f68b821fd1b8a4efe774f1f8bab",
+    "x86_64/convention.md": "sha256:6cc6dbfdad5ca81c8a1844d751f24937c292c5e66c2fd4a7bd5bd9d91694e8ee",
+    "x86_64/proof-card.md": "sha256:5547fa55cfd734c90b579b9fb4ddc57d0441c3b190dddeb2fcffa65955d05433"
+  },
+  "bundle_digest": "sha256:aa5be432bde5242a2b316e3eafa4cd681f8545e32c052c660d244158b580f9c2"
+}

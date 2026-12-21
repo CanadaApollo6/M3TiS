@@ -1,7 +1,7 @@
 //! Load-time patching. Intermediate F32 values never round through the storage format.
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Stream};
-use m3tis_format::exl3_ref::f32_to_bf16;
+use m3tis_format::exl3_ref::f32_slice_to_bf16;
 use m3tis_format::weight_patch::{PatchOp, RowBandPlan, WeightPatch};
 use std::error::Error;
 use std::path::Path;
@@ -34,7 +34,8 @@ fn expand(data: &[u16]) -> Vec<f32> {
 }
 
 fn narrow(data: &[f32]) -> Result<Vec<u16>> {
-    let bits: Vec<_> = data.iter().copied().map(f32_to_bf16).collect();
+    let mut bits = vec![0u16; data.len()];
+    f32_slice_to_bf16(data, &mut bits);
     if bits.iter().any(|&b| b & 0x7f80 == 0x7f80) {
         return Err("patch overflows BF16".into());
     }

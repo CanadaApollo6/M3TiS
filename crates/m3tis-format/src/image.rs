@@ -581,14 +581,10 @@ fn resize_rgb_pil(
             for k in 0..cnt {
                 let w = wts[k] as i32;
                 let srow = &tmp[(ymin + k) * row_len..(ymin + k + 1) * row_len];
-                for (a, &s) in acc.iter_mut().zip(srow.iter()) {
-                    *a += (s as i32) * w;
-                }
+                crate::zero_kernels::u8_madd_i32(srow, &mut acc, w);
             }
             let orow = &mut out[y * row_len..(y + 1) * row_len];
-            for (o, &a) in orow.iter_mut().zip(acc.iter()) {
-                *o = (a >> shift).clamp(0, 255) as u8;
-            }
+            crate::zero_kernels::i32_rshift_clamp_u8(&acc, orow, shift);
         }
     } else {
         let mut acc = vec![0i64; row_len];

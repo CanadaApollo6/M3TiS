@@ -409,14 +409,15 @@ impl LinearKernels {
             &mut k_i as *mut _ as *mut c_void,
             &mut f32_i as *mut _ as *mut c_void,
         ];
-        if rows >= 32 && x_stride % 8 == 0 {
+        let x_aligned16 = (x_ptr & 15) == 0 && x_stride % 8 == 0;
+        if rows >= 32 && x_aligned16 {
             let gx = ((n_slice + 127) / 128) as u32;
             let gy = ((rows + 63) / 64) as u32;
             unsafe {
                 self.linear_q3_tc64
                     .launch((gx, gy, 1), (256, 1, 1), 0, stream, &mut args)
             }
-        } else if (rows >= 16 || (rows >= 2 && n_slice >= 256)) && x_stride % 8 == 0 {
+        } else if (rows >= 16 || (rows >= 2 && n_slice >= 256)) && x_aligned16 {
             let gx = ((n_slice + 63) / 64) as u32;
             let gy = ((rows + 15) / 16) as u32;
             unsafe {
@@ -1624,6 +1625,189 @@ mod tests {
                 max_err < tol,
                 "lora_add_inplace failed rows={rows} k={k} n={n} rank={rank} xf16={x_is_f16} yf16={y_is_f16}: max_err={max_err}"
             );
+        }
+    }
+
+    #[test]
+    fn gpu_q4_q3_lop3_tails_and_misaligned_x_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let stream = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).expect("load linear_q4.cubin");
+
+        // Exercise odd group count (K=192 -> 3 groups: odd tail in tc16 + tc64), non-multiple N=133,
+        // and rows covering GEMV (1, 5, 11), tc16 (17), and tc64 (37, 67).
+        let n = 133usize;
+        let k = 192usize;
+        let max_rows = 67usize;
+        let x_bf16: Vec<u16> = (0..max_rows * k)
+            .map(|i| f32_to_bf16((((i * 37 + 19) % 251) as f32 - 125.0) * 0.009))
+            .collect();
+        let w_bf16: Vec<u16> = (0..n * k)
+            .map(|i| f32_to_bf16((((i * 53 + 7) % 239) as f32 - 119.0) * 0.007))
+            .collect();
+
+        // Allocate X with +1 BF16 element (2 bytes) padding so `d_x_mis.at(2)` is misaligned!
+        let d_x = ctx.alloc_device(x_bf16.len() * 2).unwrap();
+        let d_x_mis = ctx.alloc_device((x_bf16.len() + 1) * 2).unwrap();
+        let d_w = ctx.alloc_device(w_bf16.len() * 2).unwrap();
+        unsafe {
+            stream.htod_async(d_x.ptr(), x_bf16.as_ptr() as *const u8, x_bf16.len() * 2).unwrap();
+            stream.htod_async(d_x_mis.at(2), x_bf16.as_ptr() as *const u8, x_bf16.len() * 2).unwrap();
+            stream.htod_async(d_w.ptr(), w_bf16.as_ptr() as *const u8, w_bf16.len() * 2).unwrap();
+        }
+        let w_q4 = lin.pack_bf16_to_q4(&ctx, &stream, d_w.ptr(), n, k).unwrap();
+        let w_q3 = lin.pack_bf16_to_q3(&ctx, &stream, d_w.ptr(), n, k).unwrap();
+
+        // Read back packed Q4/Q3 weights + scales to form BOTH exact FP32-weight (for GEMV/misaligned)
+        // and exact BF16-weight (for BF16 Tensor Core) ground truth!
+        let mut h_q4 = vec![0u32; n * (k / 8)];
+        let mut h_s4 = vec![0u16; n * (k / 64) * 2];
+        let mut h_q3 = vec![0u32; n * (k / 64) * 6];
+        let mut h_s3 = vec![0u16; n * (k / 64) * 2];
+        unsafe {
+            stream.dtoh_async(h_q4.as_mut_ptr() as *mut u8, w_q4.qdata.ptr(), h_q4.len() * 4).unwrap();
+            stream.dtoh_async(h_s4.as_mut_ptr() as *mut u8, w_q4.scales.ptr(), h_s4.len() * 2).unwrap();
+            stream.dtoh_async(h_q3.as_mut_ptr() as *mut u8, w_q3.qdata.ptr(), h_q3.len() * 4).unwrap();
+            stream.dtoh_async(h_s3.as_mut_ptr() as *mut u8, w_q3.scales.ptr(), h_s3.len() * 2).unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        let n_groups = k / 64;
+        let mut w4_f32 = vec![0.0f32; n * k];
+        let mut w4_bf16 = vec![0.0f32; n * k];
+        let mut w3_f32 = vec![0.0f32; n * k];
+        let mut w3_bf16 = vec![0.0f32; n * k];
+        for row in 0..n {
+            for grp in 0..n_groups {
+                let sc4 = f16_bits_to_f32(h_s4[(row * n_groups + grp) * 2]);
+                let zr4 = f16_bits_to_f32(h_s4[(row * n_groups + grp) * 2 + 1]);
+                for j in 0..64 {
+                    let word = h_q4[row * (k / 8) + grp * 8 + (j / 8)];
+                    let q = (word >> ((j & 7) * 4)) & 0xF;
+                    let v = (q as f32).mul_add(sc4, zr4);
+                    w4_f32[row * k + grp * 64 + j] = v;
+                    w4_bf16[row * k + grp * 64 + j] = bf16_to_f32(f32_to_bf16(v));
+                }
+                let sc3 = f16_bits_to_f32(h_s3[(row * n_groups + grp) * 2]);
+                let zr3 = f16_bits_to_f32(h_s3[(row * n_groups + grp) * 2 + 1]);
+                for half in 0..2 {
+                    let base = row * (n_groups * 6) + grp * 6 + half * 3;
+                    let (u0, u1, u2) = (h_q3[base], h_q3[base + 1], h_q3[base + 2]);
+                    for lane in 0..32 {
+                        let q = if lane == 30 {
+                            (u0 >> 30) | ((u1 >> 28) & 4)
+                        } else if lane == 31 {
+                            (u1 >> 31) | ((u2 >> 29) & 6)
+                        } else {
+                            let w = match lane / 10 { 0 => u0, 1 => u1, _ => u2 };
+                            (w >> (3 * (lane % 10))) & 7
+                        };
+                        let v = (q as f32).mul_add(sc3, zr3);
+                        let idx = row * k + grp * 64 + half * 32 + lane;
+                        w3_f32[idx] = v;
+                        w3_bf16[idx] = bf16_to_f32(f32_to_bf16(v));
+                    }
+                }
+            }
+        }
+
+        let matmul_ref = |rows: usize, w: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; rows * n];
+            for r in 0..rows {
+                for c in 0..n {
+                    let mut acc = 0.0f64;
+                    for j in 0..k {
+                        acc += (bf16_to_f32(x_bf16[r * k + j]) as f64) * (w[c * k + j] as f64);
+                    }
+                    out[r * n + c] = acc as f32;
+                }
+            }
+            out
+        };
+
+        for &rows in &[1usize, 5, 11, 17, 37, 67] {
+            let ref4_f32 = matmul_ref(rows, &w4_f32);
+            let ref4_bf16 = matmul_ref(rows, &w4_bf16);
+            let ref3_f32 = matmul_ref(rows, &w3_f32);
+            let ref3_bf16 = matmul_ref(rows, &w3_bf16);
+            let d_y4 = ctx.alloc_device(rows * n * 4).unwrap();
+            let d_y3 = ctx.alloc_device(rows * n * 4).unwrap();
+            let d_y4_mis = ctx.alloc_device(rows * n * 4).unwrap();
+            let d_y3_mis = ctx.alloc_device(rows * n * 4).unwrap();
+            lin.linear_q4(&stream, d_x.ptr(), k, &w_q4, d_y4.ptr(), n, rows, true).unwrap();
+            lin.linear_q3(&stream, d_x.ptr(), k, &w_q3, d_y3.ptr(), n, rows, true).unwrap();
+            // Misaligned X pointer (`+2` bytes) must cleanly fall back to scalar GEMV with no CUDA fault!
+            lin.linear_q4(&stream, d_x_mis.at(2), k, &w_q4, d_y4_mis.ptr(), n, rows, true).unwrap();
+            lin.linear_q3(&stream, d_x_mis.at(2), k, &w_q3, d_y3_mis.ptr(), n, rows, true).unwrap();
+
+            let mut h_y4 = vec![0.0f32; rows * n];
+            let mut h_y3 = vec![0.0f32; rows * n];
+            let mut h_y4m = vec![0.0f32; rows * n];
+            let mut h_y3m = vec![0.0f32; rows * n];
+            unsafe {
+                stream.dtoh_async(h_y4.as_mut_ptr() as *mut u8, d_y4.ptr(), rows * n * 4).unwrap();
+                stream.dtoh_async(h_y3.as_mut_ptr() as *mut u8, d_y3.ptr(), rows * n * 4).unwrap();
+                stream.dtoh_async(h_y4m.as_mut_ptr() as *mut u8, d_y4_mis.ptr(), rows * n * 4).unwrap();
+                stream.dtoh_async(h_y3m.as_mut_ptr() as *mut u8, d_y3_mis.ptr(), rows * n * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+
+            // `N=133 < 256` & `K=192 % 256 != 0`: rows >= 16 dispatch BF16 TC (tc16/tc64), rows < 16 dispatch FP32 GEMV.
+            let ref4 = if rows >= 16 { &ref4_bf16 } else { &ref4_f32 };
+            let ref3 = if rows >= 16 { &ref3_bf16 } else { &ref3_f32 };
+            let err4 = h_y4.iter().zip(ref4).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let err3 = h_y3.iter().zip(ref3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let err4m = h_y4m.iter().zip(&ref4_f32).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let err3m = h_y3m.iter().zip(&ref3_f32).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err4 < 1e-4, "Q4 aligned rows={rows} err={err4}");
+            assert!(err3 < 1e-4, "Q3 aligned rows={rows} err={err3}");
+            assert!(err4m < 1e-4, "Q4 misaligned rows={rows} err={err4m}");
+            assert!(err3m < 1e-4, "Q3 misaligned rows={rows} err={err3m}");
+        }
+
+        // Directly exercise the in-kernel 16-group `uint4` alignment guard (`K=1088` = 17 groups, `rows=1`)
+        // for both `m3tis_linear_q4` and `m3tis_linear_q3`: misaligned `d_x_mis.at(2)` must match aligned output.
+        {
+            let (n_lg, k_lg) = (64usize, 1088usize);
+            let x_lg: Vec<u16> = (0..k_lg)
+                .map(|i| f32_to_bf16((((i * 29 + 7) % 233) as f32 - 116.0) * 0.008))
+                .collect();
+            let w_lg: Vec<u16> = (0..n_lg * k_lg)
+                .map(|i| f32_to_bf16((((i * 41 + 11) % 227) as f32 - 113.0) * 0.007))
+                .collect();
+            let d_xl = ctx.alloc_device(k_lg * 2).unwrap();
+            let d_xl_mis = ctx.alloc_device((k_lg + 1) * 2).unwrap();
+            let d_wl = ctx.alloc_device(w_lg.len() * 2).unwrap();
+            unsafe {
+                stream.htod_async(d_xl.ptr(), x_lg.as_ptr() as *const u8, k_lg * 2).unwrap();
+                stream.htod_async(d_xl_mis.at(2), x_lg.as_ptr() as *const u8, k_lg * 2).unwrap();
+                stream.htod_async(d_wl.ptr(), w_lg.as_ptr() as *const u8, w_lg.len() * 2).unwrap();
+            }
+            let w4_lg = lin.pack_bf16_to_q4(&ctx, &stream, d_wl.ptr(), n_lg, k_lg).unwrap();
+            let w3_lg = lin.pack_bf16_to_q3(&ctx, &stream, d_wl.ptr(), n_lg, k_lg).unwrap();
+            let d_y4a = ctx.alloc_device(n_lg * 4).unwrap();
+            let d_y4m = ctx.alloc_device(n_lg * 4).unwrap();
+            let d_y3a = ctx.alloc_device(n_lg * 4).unwrap();
+            let d_y3m = ctx.alloc_device(n_lg * 4).unwrap();
+            lin.linear_q4(&stream, d_xl.ptr(), k_lg, &w4_lg, d_y4a.ptr(), n_lg, 1, true).unwrap();
+            lin.linear_q4(&stream, d_xl_mis.at(2), k_lg, &w4_lg, d_y4m.ptr(), n_lg, 1, true).unwrap();
+            lin.linear_q3(&stream, d_xl.ptr(), k_lg, &w3_lg, d_y3a.ptr(), n_lg, 1, true).unwrap();
+            lin.linear_q3(&stream, d_xl_mis.at(2), k_lg, &w3_lg, d_y3m.ptr(), n_lg, 1, true).unwrap();
+            let mut h4a = vec![0.0f32; n_lg];
+            let mut h4m = vec![0.0f32; n_lg];
+            let mut h3a = vec![0.0f32; n_lg];
+            let mut h3m = vec![0.0f32; n_lg];
+            unsafe {
+                stream.dtoh_async(h4a.as_mut_ptr() as *mut u8, d_y4a.ptr(), n_lg * 4).unwrap();
+                stream.dtoh_async(h4m.as_mut_ptr() as *mut u8, d_y4m.ptr(), n_lg * 4).unwrap();
+                stream.dtoh_async(h3a.as_mut_ptr() as *mut u8, d_y3a.ptr(), n_lg * 4).unwrap();
+                stream.dtoh_async(h3m.as_mut_ptr() as *mut u8, d_y3m.ptr(), n_lg * 4).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let e4 = h4a.iter().zip(&h4m).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let e3 = h3a.iter().zip(&h3m).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(e4 < 1e-4, "Q4 K=1088 aligned vs misaligned diff={e4}");
+            assert!(e3 < 1e-4, "Q3 K=1088 aligned vs misaligned diff={e3}");
         }
     }
 }

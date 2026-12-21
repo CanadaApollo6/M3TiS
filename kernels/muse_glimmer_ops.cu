@@ -73,6 +73,40 @@ __device__ __forceinline__ int dp4a_s8(uint32_t a, uint32_t b, int c) {
     return __dp4a(static_cast<int>(a), static_cast<int>(b), c);
 }
 
+__device__ __forceinline__ uint32_t lop3_ea(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+// 0-ULP bit-exact PRMT + LOP3 4-nibble decode to BF16x2 (zero SHF, zero I2FP.F32.U32).
+__device__ __forceinline__ void decode_q4_pair_to_bf16x2(
+    uint32_t qlo, uint32_t qhi, uint32_t sel_b10, float sc, float zr, uint32_t& b0, uint32_t& b1
+) {
+    const uint32_t p = __byte_perm(qlo, qhi, sel_b10);
+    const float f0 = __uint_as_float(lop3_ea(p, 0x00000F00u, 0x47000000u)) - 32768.0f;
+    const float f1 = __uint_as_float(lop3_ea(p, 0x0000F000u, 0x45000000u)) - 2048.0f;
+    const float f2 = __uint_as_float(lop3_ea(p, 0x0000000Fu, 0x4B000000u)) - 8388608.0f;
+    const float f3 = __uint_as_float(lop3_ea(p, 0x000000F0u, 0x49000000u)) - 524288.0f;
+    const __nv_bfloat162 h0 = __floats2bfloat162_rn(fmaf(f0, sc, zr), fmaf(f1, sc, zr));
+    const __nv_bfloat162 h1 = __floats2bfloat162_rn(fmaf(f2, sc, zr), fmaf(f3, sc, zr));
+    b0 = *reinterpret_cast<const uint32_t*>(&h0);
+    b1 = *reinterpret_cast<const uint32_t*>(&h1);
+}
+
+// 0-ULP bit-exact LOP3 8-nibble BF16-rounded decode (1 shift for all 8 weights, zero I2FP).
+__device__ __forceinline__ void decode_q4_x8_bf16r(uint32_t q, float sc, float zr, float w[8]) {
+    w[0] = __bfloat162float(__float2bfloat16_rn(fmaf(__uint_as_float(lop3_ea(q, 0x0000000Fu, 0x4B000000u)) - 8388608.0f, sc, zr)));
+    w[1] = __bfloat162float(__float2bfloat16_rn(fmaf(__uint_as_float(lop3_ea(q, 0x000000F0u, 0x49000000u)) - 524288.0f,  sc, zr)));
+    w[2] = __bfloat162float(__float2bfloat16_rn(fmaf(__uint_as_float(lop3_ea(q, 0x00000F00u, 0x47000000u)) - 32768.0f,   sc, zr)));
+    w[3] = __bfloat162float(__float2bfloat16_rn(fmaf(__uint_as_float(lop3_ea(q, 0x0000F000u, 0x45000000u)) - 2048.0f,    sc, zr)));
+    w[4] = __bfloat162float(__float2bfloat16_rn(fmaf(__uint_as_float(lop3_ea(q, 0x000F0000u, 0x43000000u)) - 128.0f,     sc, zr)));
+    const uint32_t qhi = q >> 20;
+    w[5] = __bfloat162float(__float2bfloat16_rn(fmaf(__uint_as_float(lop3_ea(qhi, 0x0000000Fu, 0x4B000000u)) - 8388608.0f, sc, zr)));
+    w[6] = __bfloat162float(__float2bfloat16_rn(fmaf(__uint_as_float(lop3_ea(qhi, 0x000000F0u, 0x49000000u)) - 524288.0f,  sc, zr)));
+    w[7] = __bfloat162float(__float2bfloat16_rn(fmaf(__uint_as_float(lop3_ea(qhi, 0x00000F00u, 0x47000000u)) - 32768.0f,   sc, zr)));
+}
+
 __device__ __forceinline__ float apply_softcap(float v, float out_mult, float softcap) {
     if (out_mult != 1.0f) v *= out_mult;
     if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
@@ -943,11 +977,8 @@ __global__ void __launch_bounds__(128) m3tis_mg_fq4_w4a16_gemv(
         const float zr = __high2float(so) * sw;
         const uint32_t w8 = __ldg(qrow + g * 32 + lane);
         float wv[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            // Round dequantized weights to BF16 to match `packed_quant_config.json` & `w4a16_tc16`.
-            wv[j] = m3tis_mg::bf(m3tis_mg::tobf(fmaf((float)((w8 >> (j * 4)) & 0xFu), sw, zr)));
-        }
+        // Round dequantized weights to BF16 to match `packed_quant_config.json` & `w4a16_tc16`.
+        m3tis_mg::decode_q4_x8_bf16r(w8, sw, zr, wv);
         const int k_off = g * 256 + lane * 8;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -1023,7 +1054,7 @@ __global__ void __launch_bounds__(128) m3tis_mg_fq4_w4a16_tc16(
 
     const int lx_r = tid >> 3;       // 0..15
     const int lx_c = (tid & 7) << 3; // 0, 8, ..., 56 (bf16 elements)
-    const int shft = t * 8;
+    const uint32_t sel_b10 = 0x4400u | ((uint32_t)t << 4) | (uint32_t)(t + 4);
     const bool valid_x = (r0 + lx_r < rows);
     const bool has_hi = (r0 + 8 < rows);
 
@@ -1092,16 +1123,8 @@ __global__ void __launch_bounds__(128) m3tis_mg_fq4_w4a16_tc16(
                 const uint32_t a3 = has_hi ? *reinterpret_cast<const uint32_t*>(&sh_x[cur][g + 8][k0 + 8]) : 0u;
 
                 {
-                    const __nv_bfloat162 h0 = __floats2bfloat162_rn(
-                        fmaf((float)((q0lo >> shft) & 0xFu), sc0, zr0),
-                        fmaf((float)((q0lo >> (shft + 4)) & 0xFu), sc0, zr0)
-                    );
-                    const __nv_bfloat162 h1 = __floats2bfloat162_rn(
-                        fmaf((float)((q0hi >> shft) & 0xFu), sc0, zr0),
-                        fmaf((float)((q0hi >> (shft + 4)) & 0xFu), sc0, zr0)
-                    );
-                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&h0);
-                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&h1);
+                    uint32_t b0, b1;
+                    m3tis_mg::decode_q4_pair_to_bf16x2(q0lo, q0hi, sel_b10, sc0, zr0, b0, b1);
                     asm volatile(
                         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -1110,16 +1133,8 @@ __global__ void __launch_bounds__(128) m3tis_mg_fq4_w4a16_tc16(
                     );
                 }
                 {
-                    const __nv_bfloat162 h0 = __floats2bfloat162_rn(
-                        fmaf((float)((q1lo >> shft) & 0xFu), sc1, zr1),
-                        fmaf((float)((q1lo >> (shft + 4)) & 0xFu), sc1, zr1)
-                    );
-                    const __nv_bfloat162 h1 = __floats2bfloat162_rn(
-                        fmaf((float)((q1hi >> shft) & 0xFu), sc1, zr1),
-                        fmaf((float)((q1hi >> (shft + 4)) & 0xFu), sc1, zr1)
-                    );
-                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&h0);
-                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&h1);
+                    uint32_t b0, b1;
+                    m3tis_mg::decode_q4_pair_to_bf16x2(q1lo, q1hi, sel_b10, sc1, zr1, b0, b1);
                     asm volatile(
                         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -1574,22 +1589,22 @@ __global__ void __launch_bounds__(256) m3tis_mg_global_attn_part(
         const uint16_t* vq_base = static_cast<const uint16_t*>(v_cache);
         for (int64_t t = n0; t < n1; ++t) {
             const size_t head_idx = (size_t)t * (size_t)kvh + (size_t)kh;
-            const uint16_t kq = __ldg(kq_base + head_idx * 32 + lane);
-            const uint16_t vq = __ldg(vq_base + head_idx * 32 + lane);
+            const uint32_t kq = static_cast<uint32_t>(__ldg(kq_base + head_idx * 32 + lane));
+            const uint32_t vq = static_cast<uint32_t>(__ldg(vq_base + head_idx * 32 + lane));
             const half2 ks = __ldg(k_scales + head_idx * 4 + grp);
             const half2 vs = __ldg(v_scales + head_idx * 4 + grp);
             const float ksc = __low2float(ks), kzr = __high2float(ks) * ksc;
             const float vsc = __low2float(vs), vzr = __high2float(vs) * vsc;
 
-            const float k0 = fmaf((float)(kq & 0xFu), ksc, kzr);
-            const float k1 = fmaf((float)((kq >> 4) & 0xFu), ksc, kzr);
-            const float k2 = fmaf((float)((kq >> 8) & 0xFu), ksc, kzr);
-            const float k3 = fmaf((float)((kq >> 12) & 0xFu), ksc, kzr);
+            const float k0 = fmaf(__uint_as_float(m3tis_mg::lop3_ea(kq, 0x0000000Fu, 0x4B000000u)) - 8388608.0f, ksc, kzr);
+            const float k1 = fmaf(__uint_as_float(m3tis_mg::lop3_ea(kq, 0x000000F0u, 0x49000000u)) - 524288.0f,  ksc, kzr);
+            const float k2 = fmaf(__uint_as_float(m3tis_mg::lop3_ea(kq, 0x00000F00u, 0x47000000u)) - 32768.0f,   ksc, kzr);
+            const float k3 = fmaf(__uint_as_float(m3tis_mg::lop3_ea(kq, 0x0000F000u, 0x45000000u)) - 2048.0f,    ksc, kzr);
 
-            const float v0 = fmaf((float)(vq & 0xFu), vsc, vzr);
-            const float v1 = fmaf((float)((vq >> 4) & 0xFu), vsc, vzr);
-            const float v2 = fmaf((float)((vq >> 8) & 0xFu), vsc, vzr);
-            const float v3 = fmaf((float)((vq >> 12) & 0xFu), vsc, vzr);
+            const float v0 = fmaf(__uint_as_float(m3tis_mg::lop3_ea(vq, 0x0000000Fu, 0x4B000000u)) - 8388608.0f, vsc, vzr);
+            const float v1 = fmaf(__uint_as_float(m3tis_mg::lop3_ea(vq, 0x000000F0u, 0x49000000u)) - 524288.0f,  vsc, vzr);
+            const float v2 = fmaf(__uint_as_float(m3tis_mg::lop3_ea(vq, 0x00000F00u, 0x47000000u)) - 32768.0f,   vsc, vzr);
+            const float v3 = fmaf(__uint_as_float(m3tis_mg::lop3_ea(vq, 0x0000F000u, 0x45000000u)) - 2048.0f,    vsc, vzr);
 
 #pragma unroll
             for (int h = 0; h < 4; ++h) {

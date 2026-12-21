@@ -7,13 +7,16 @@
 //! SHA-256 verified by `build.rs`, and embedded directly into read-only `.text` via
 //! `core::arch::global_asm!`. Every wrapper below chunks inputs strictly within the
 //! contract-verified parameter bounds (`4096` bytes for JSON scanners, `1024` quads for
-//! `b64_decode_fast`, `1024` pixels for `rgba_to_rgb`).
+//! `b64_decode_fast`, `1024` pixels for `rgba_to_rgb`, and `1024` elements for the row leaves).
 
 #[cfg(m3tis_zero_x86_64)]
 core::arch::global_asm!(include_str!(concat!(env!("OUT_DIR"), "/m3tis_zero_leaves.S")));
 
 #[cfg(m3tis_zero_x86_64)]
 unsafe extern "C" {
+    fn m3tis_zero_u8_madd_i32(src: *const u8, n: usize, dst: *mut i32, lo: f32, hi: f32);
+    fn m3tis_zero_i32_rshift_clamp_u8(src: *const i32, n: usize, dst: *mut u8, shift: u64);
+    fn m3tis_zero_f32_to_bf16_rne(src: *const f32, n: usize, dst: *mut u16);
     fn m3tis_zero_json_scan_str(buf: *const u8, len: usize) -> usize;
     fn m3tis_zero_json_scan_escape(buf: *const u8, len: usize) -> usize;
     fn m3tis_zero_b64_decode_fast(
@@ -67,6 +70,8 @@ const RGBA_MAX_PIXELS: usize = 1024;
 const HWC_F32_MAX_PIXELS: usize = 256;
 #[cfg(m3tis_zero_x86_64)]
 const RGB_U8_MAX_PIXELS: usize = 1024;
+#[cfg(any(m3tis_zero_x86_64, test))]
+const ROW_MAX: usize = 1024;
 
 /// 256-byte RFC 4648 (standard + URL-safe) decode table: `0..=63` for valid base64 bytes,
 /// `0xFF` for whitespace, `=`, and invalid bytes.
@@ -399,6 +404,90 @@ pub(crate) fn rgb_u8_to_norm_chw_f32(
         }
     }
     reference::rgb_u8_to_norm_chw_f32(src_rgb, dst_r, dst_g, dst_b, rescale, mean, inv_std);
+}
+
+/// Run full 16-element groups within each verified span and return the scalar tail.
+#[cfg(m3tis_zero_x86_64)]
+#[inline]
+fn row_blocks<'s, 'd, S, D>(
+    mut src: &'s [S],
+    mut dst: &'d mut [D],
+    run: impl Fn(&[S], &mut [D]),
+) -> (&'s [S], &'d mut [D]) {
+    while src.len() >= 16 {
+        let n = src.len().min(ROW_MAX) / 16 * 16;
+        let (input, rest) = src.split_at(n);
+        let (output, remaining) = dst.split_at_mut(n);
+        run(input, output);
+        src = rest;
+        dst = remaining;
+    }
+    (src, dst)
+}
+
+#[inline]
+pub(crate) fn u8_madd_i32(src: &[u8], dst: &mut [i32], weight: i32) {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(m3tis_zero_x86_64)]
+    let (src, dst) = if weight.unsigned_abs() <= i32::MAX as u32 / 255
+        && std::is_x86_feature_detected!("ssse3")
+    {
+        // Strip powers of two to check whether every byte product fits the 24-bit
+        // f32 significand. Otherwise split into a signed remainder and a multiple
+        // of 2^16. Both products are then exact and fit i32 before paddd.
+        let odd = weight
+            .unsigned_abs()
+            .checked_shr(weight.trailing_zeros())
+            .unwrap_or(0);
+        let lo = if odd <= (1 << 24) / 255 {
+            weight
+        } else {
+            weight % 65536
+        };
+        let hi = weight - lo;
+        row_blocks(src, dst, |s, d| {
+            // SAFETY: SSSE3, finite parts, and disjoint slices of equal length <= 1024.
+            unsafe {
+                m3tis_zero_u8_madd_i32(s.as_ptr(), s.len(), d.as_mut_ptr(), lo as f32, hi as f32)
+            };
+        })
+    } else {
+        (src, dst)
+    };
+    for (a, &s) in dst.iter_mut().zip(src) {
+        *a = a.wrapping_add((s as i32).wrapping_mul(weight));
+    }
+}
+
+#[inline]
+pub(crate) fn i32_rshift_clamp_u8(src: &[i32], dst: &mut [u8], shift: u32) {
+    assert_eq!(src.len(), dst.len());
+    assert!(shift < 32);
+    #[cfg(m3tis_zero_x86_64)]
+    let (src, dst) = row_blocks(src, dst, |s, d| {
+        // SAFETY: SSE2, shift in 0..=31, and disjoint slices of equal length <= 1024.
+        unsafe { m3tis_zero_i32_rshift_clamp_u8(s.as_ptr(), s.len(), d.as_mut_ptr(), shift as u64) };
+    });
+    for (o, &a) in dst.iter_mut().zip(src) {
+        *o = (a >> shift).clamp(0, 255) as u8;
+    }
+}
+
+#[inline]
+pub(crate) fn f32_to_bf16_rne(src: &[f32], dst: &mut [u16]) {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(m3tis_zero_x86_64)]
+    let (src, dst) = if std::is_x86_feature_detected!("ssse3") {
+        row_blocks(src, dst, |s, d| {
+            // SAFETY: SSSE3 and disjoint slices of equal length <= 1024, aligned to 4 and 2.
+            unsafe { m3tis_zero_f32_to_bf16_rne(s.as_ptr(), s.len(), d.as_mut_ptr()) };
+        })
+    } else {
+        (src, dst)
+    };
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = crate::exl3_ref::f32_to_bf16(s);
+    }
 }
 
 /// Pure-Rust reference implementations (portable fallback + differential test oracle).
@@ -920,6 +1009,8 @@ mod tests {
         }
 
         let cases = [
+            (686, 22, 343, 11, 0.0f32), // exact 2x2 box across a 1024-element row boundary
+            (311, 7, 343, 11, 0.0f32),  // bilinear across the same boundary
             (37, 29, 19, 13, 2e-4f32), // box shrink
             (37, 29, 53, 41, 0.0f32),  // bilinear enlarge (bit-exact!)
             (37, 29, 19, 41, 0.0f32),  // mixed shrink+enlarge (bit-exact!)
@@ -964,6 +1055,9 @@ mod tests {
         };
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/zero");
         for name in [
+            "u8_madd_i32",
+            "i32_rshift_clamp_u8",
+            "f32_to_bf16_rne",
             "json_scan_str",
             "json_scan_escape",
             "b64_decode_fast",
@@ -1064,6 +1158,154 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn madd_wrapping_unaligned() {
+        let data: Vec<_> = (0..5000).map(|i| (i * 73 + 17) as u8).collect();
+        for w in [
+            i32::MIN,
+            i32::MAX,
+            0,
+            1,
+            -1,
+            65535,
+            65536,
+            -65537,
+            65793,
+            -65795,
+            131586,
+            131590,
+            -134055,
+            8421504,
+            -8421504,
+            -8421505,
+        ] {
+            for n in (0..=ROW_MAX + 37).chain([4099]) {
+                let src = &data[n % 16..][..n];
+                let mut out: Vec<_> = (0..n + 2)
+                    .map(|i| (i as i32).wrapping_mul(0x77a73521))
+                    .collect();
+                let mut want = out.clone();
+                for (&v, dst) in src.iter().zip(&mut want[1..]) {
+                    *dst = (*dst as i64 + (v as i64 * w as i64)) as i32;
+                }
+                u8_madd_i32(src, &mut out[1..=n], w);
+                assert_eq!(out, want, "weight {w}, length {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn shifts_all_clamp_boundaries() {
+        for shift in 0..=31 {
+            let mut data = vec![i32::MIN, i32::MAX, i32::MAX - 1, -1, 0, 1, 254, 255, 256];
+            for i in 0..=256i64 {
+                for j in -1..=1 {
+                    data.push(((i << shift) + j) as i32);
+                }
+            }
+            data.extend((0..4300i32).map(|i| i.wrapping_mul(0x77a73521)));
+            for n in (0..=ROW_MAX + 37).chain([4099]) {
+                let src = &data[n % 4..][..n];
+                let mut out = vec![37; n + 2];
+                let mut want = out.clone();
+                for (&v, dst) in src.iter().zip(&mut want[1..]) {
+                    *dst = (v >> shift).clamp(0, 255) as u8;
+                }
+                i32_rshift_clamp_u8(src, &mut out[1..=n], shift);
+                assert_eq!(out, want, "shift {shift}, length {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_slice_matches_scalar_across_chunks_and_alignments() {
+        use crate::exl3_ref::{f32_slice_to_bf16, f32_to_bf16};
+        let data: Vec<_> = (0..5000u32)
+            .map(|i| f32::from_bits(i.wrapping_mul(0x77a73521)))
+            .collect();
+        for n in (0..=ROW_MAX + 37).chain([4099]) {
+            for offset in 0..4 {
+                let src = &data[offset..][..n];
+                let mut out = vec![0xdead; n + 2];
+                f32_slice_to_bf16(src, &mut out[1..=n]);
+                assert_eq!((out[0], out[n + 1]), (0xdead, 0xdead));
+                for (&v, &b) in src.iter().zip(&out[1..]) {
+                    assert_eq!(b, f32_to_bf16(v), "input {:08x}, n={n}", v.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_slice_ties_extremes_and_nan_payloads() {
+        use crate::exl3_ref::{f32_slice_to_bf16, f32_to_bf16};
+        for low in [0, 1, 0x7fff, 0x8000, 0x8001, 0xffff] {
+            let src: Vec<_> = (0..=0xffff)
+                .map(|high| f32::from_bits((high << 16) | low))
+                .collect();
+            let mut dst = vec![0; src.len()];
+            f32_slice_to_bf16(&src, &mut dst);
+            for (&x, b) in src.iter().zip(dst) {
+                assert_eq!(b, f32_to_bf16(x), "input {:08x}", x.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn bf16_slice_rejects_short_destination() {
+        crate::exl3_ref::f32_slice_to_bf16(&[1.0; 32], &mut [0; 31]);
+    }
+
+    #[test]
+    fn pil_vertical_matches_transposed_i64_horizontal() {
+        use crate::image::{resize_rgb_bicubic, resize_rgb_lanczos};
+        fn transpose(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
+            let mut t = vec![0; rgb.len()];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 3) as usize;
+                    let j = ((x * h + y) * 3) as usize;
+                    t[j..j + 3].copy_from_slice(&rgb[i..i + 3]);
+                }
+            }
+            t
+        }
+        for resize in [resize_rgb_bicubic, resize_rgb_lanczos] {
+            for (sw, sh, dw, dh) in [
+                (3, 7, 1, 2),
+                (11, 1, 33, 4),
+                (347, 19, 347, 13),
+                (377, 29, 343, 13),
+                (31, 13, 701, 19),
+            ] {
+                let rgb: Vec<_> = (0..sw * sh * 3)
+                    .map(|i: u32| (i.wrapping_mul(0x77a73521) >> 24) as u8)
+                    .collect();
+                let tmp = resize(&rgb, sw, sh, dw, sh);
+                let cols = resize(&transpose(&tmp, dw, sh), sh, dw, dh, dw);
+                assert_eq!(resize(&rgb, sw, sh, dw, dh), transpose(&cols, dh, dw));
+            }
+        }
+    }
+
+    #[cfg(m3tis_zero_x86_64)]
+    #[test]
+    fn row_blocks_respect_contract_and_separate_tail() {
+        for n in (0..=ROW_MAX + 37).chain([2048, 4099]) {
+            let input = vec![1u8; n];
+            let mut output = vec![0u8; n];
+            let (src, dst) = row_blocks(&input, &mut output, |s, d| {
+                assert!((16..=1024).contains(&s.len()) && s.len() % 16 == 0);
+                assert_eq!(s.len(), d.len());
+                d.copy_from_slice(s);
+            });
+            assert_eq!((src.len(), dst.len()), (n % 16, n % 16));
+            assert!(dst.iter().all(|&v| v == 0));
+            assert_eq!(&output[..n / 16 * 16], &input[..n / 16 * 16]);
         }
     }
 }

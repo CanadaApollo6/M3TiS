@@ -1,0 +1,15 @@
+{
+  "schema": "zerolang-manifest-v1",
+  "id": "m3tis/u8_madd_i32",
+  "version": "0.1.0",
+  "files": {
+    "contract.json": "sha256:2fc70924f90e0d5ccda36d2b4d9b84d270bdca7ddaa7af96002d7defdb8eac81",
+    "intent.md": "sha256:0b2fd4088adceb8bfa5280cb628dc2ab61440f143a576b8f71d22a0e7c3371b4",
+    "tests/public.json": "sha256:d89b6f3d27c89ad2f66341b49608a123a438b9f1ffb8db76ab83b8b58a45b4e9",
+    "x86_64/code.bin": "sha256:3851a45ad209658d2f7fabc4d333f3a5a770457e4db9996899a04305258c199d",
+    "x86_64/code.hex": "sha256:11e8f89f2aaf996d5edb593f95aa9220dd34c620b8ca20ffbffca0c70d6065a7",
+    "x86_64/convention.md": "sha256:ef672dd1e137775dad45c79d5f38bc5b19d9e3ab2e69f9cdf5b41a7d23e5a52a",
+    "x86_64/proof-card.md": "sha256:9a5f0d5b19bd2c5f0d35c1b1603a1c634afa87684cb7e72aedf7681ec7ddc197"
+  },
+  "bundle_digest": "sha256:76268f35b6a546c1abdf8c82c23ff403f0dd1f3761eb8e00b584bd3191b2723c"
+}

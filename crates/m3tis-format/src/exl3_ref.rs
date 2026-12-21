@@ -52,6 +52,15 @@ pub fn f32_to_bf16(x: f32) -> u16 {
     (bf16_round(x).to_bits() >> 16) as u16
 }
 
+/// Convert a slice to bfloat16 using the same rounding and NaN payload rules as [`f32_to_bf16`].
+///
+/// # Panics
+/// Panics if the source and destination lengths differ.
+#[inline]
+pub fn f32_slice_to_bf16(src: &[f32], dst: &mut [u16]) {
+    crate::zero_kernels::f32_to_bf16_rne(src, dst);
+}
+
 /// Supported EXL3 procedural codebooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exl3Codebook {

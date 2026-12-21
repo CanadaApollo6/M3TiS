@@ -1,0 +1,15 @@
+{
+  "schema": "zerolang-manifest-v1",
+  "id": "m3tis/i32_rshift_clamp_u8",
+  "version": "0.1.0",
+  "files": {
+    "contract.json": "sha256:69129a33923482e95c93fec3f8e57774953dea8aff1e749ccfb2d8faf5fd468c",
+    "intent.md": "sha256:a6509a6c921a86bb08ddce4c94fd6b3f8ba2d157ea62c1a516a3e8085d6fec0c",
+    "tests/public.json": "sha256:ced6eec0bed8c5c0ad1520e9e9431f82d1063f5938073a7b175d55d74c38912e",
+    "x86_64/code.bin": "sha256:2ba39775ad5a03cdcab6d777f25f170150dabb71e8f822e91bb44d044af48aba",
+    "x86_64/code.hex": "sha256:3086b84f007615943fc736c575464cdfd7f6da5fb3d66c125e76cd99de7e2669",
+    "x86_64/convention.md": "sha256:13708d0ea6962778a509fd48896acb36f0051deb349966d5174267a844fd0ce9",
+    "x86_64/proof-card.md": "sha256:15c2d6c5b23c5e89f1985001620e6a40bccbb9e74d8adde522cbd5c61b8437c8"
+  },
+  "bundle_digest": "sha256:26b7500f30360a2ddd4068d1236fdd829c21be4dd7dd59a81ee03c1734a17653"
+}

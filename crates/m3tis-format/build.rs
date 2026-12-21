@@ -29,6 +29,9 @@ const BUNDLES: &[BundleSpec] = &[
     BundleSpec { dir: "rgba_to_rgb", symbol: "m3tis_zero_rgba_to_rgb" },
     BundleSpec { dir: "hwc_f32_to_norm_chw", symbol: "m3tis_zero_hwc_f32_to_norm_chw" },
     BundleSpec { dir: "rgb_u8_to_norm_chw_f32", symbol: "m3tis_zero_rgb_u8_to_norm_chw_f32" },
+    BundleSpec { dir: "u8_madd_i32", symbol: "m3tis_zero_u8_madd_i32" },
+    BundleSpec { dir: "i32_rshift_clamp_u8", symbol: "m3tis_zero_i32_rshift_clamp_u8" },
+    BundleSpec { dir: "f32_to_bf16_rne", symbol: "m3tis_zero_f32_to_bf16_rne" },
 ];
 
 fn main() {
