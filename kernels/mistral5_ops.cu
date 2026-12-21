@@ -490,6 +490,68 @@ KERNEL m3tis_m5_mxfp4_w2_reduce(const bf *mid, const byte *w2, const int *slots,
         out[size_t(token) * n + row] = bf(sum);
 }
 
+// Masked W1 + Clamped-ReLU^2 for multi-wave exclusive decode: skips routes where
+// `slot` is outside `[0, capacity)` so previously computed waves in `mid` stay intact.
+// grid = (max_half_n / 4, routes, 2), block = 128.
+KERNEL m3tis_m5_mxfp4_w1_act_masked(const bf *x, const byte *w1_lo, const byte *w1_hi,
+                                    const int *slots, const int *route_half_ns, bf *mid,
+                                    int max_half_n, int k, int topk, int capacity, int hot_slots,
+                                    size_t hot_stride, size_t cold_stride, float clamp_scale) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int route = blockIdx.y;
+    int half = blockIdx.z;
+    int e_half_n = route_half_ns[route];
+    if (e_half_n <= 0 || e_half_n > max_half_n || row >= e_half_n)
+        return;
+    int slot = slots[route];
+    if (unsigned(slot) >= unsigned(capacity))
+        return;
+    const byte *slab = (half == 0 ? w1_lo : w1_hi) +
+                       m5_slot_offset(slot, hot_slots, hot_stride, cold_stride);
+    const bf *xin = x + size_t(route / topk) * k;
+    float dot = m5_mx_dot(xin, slab, e_half_n, k, row);
+    bf y = clamped_relu2_bf16_val(dot, clamp_scale);
+    if ((threadIdx.x & 31) == 0)
+        mid[size_t(route) * (2 * max_half_n) + half * e_half_n + row] = y;
+}
+
+// Per-route FP32 W2 dot product for multi-wave exclusive decode: preserves the exact
+// `m5_mx_dot` value per active route without intermediate BF16 rounding.
+// grid = (n / 4, routes, 1), block = 128.
+KERNEL m3tis_m5_mxfp4_w2_route_dots(const bf *mid, const byte *w2, const int *slots,
+                                    const int *route_half_ns, float *route_dots, int n, int max_k,
+                                    int capacity, int hot_slots, size_t hot_stride,
+                                    size_t cold_stride) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int route = blockIdx.y;
+    if (row >= n)
+        return;
+    int slot = slots[route];
+    int e_k = 2 * route_half_ns[route];
+    if (unsigned(slot) >= unsigned(capacity) || e_k <= 0 || e_k > max_k)
+        return;
+    const byte *slab = w2 + m5_slot_offset(slot, hot_slots, hot_stride, cold_stride);
+    float dot = m5_mx_dot(mid + size_t(route) * max_k, slab, n, e_k, row);
+    if ((threadIdx.x & 31) == 0)
+        route_dots[size_t(route) * n + row] = dot;
+}
+
+// Exact FP32 route-order reduction matching `m3tis_m5_mxfp4_w2_reduce` bit-for-bit (`0 ULP`).
+// grid = ((n + 255) / 256, T, 1), block = 256.
+KERNEL m3tis_m5_mxfp4_reduce_route_dots(const float *route_dots, const float *weights, bf *out,
+                                        int n, int topk) {
+    int row = blockIdx.x * 256 + threadIdx.x;
+    int token = blockIdx.y;
+    if (row >= n)
+        return;
+    float sum = 0.0f;
+    for (int j = 0; j < topk; ++j) {
+        int route = token * topk + j;
+        sum += weights[route] * route_dots[size_t(route) * n + row];
+    }
+    out[size_t(token) * n + row] = bf(sum);
+}
+
 // Grouped WMMA Tensor-Core prefill W1 (handles w1_lo via blockIdx.z==0, w1_hi via blockIdx.z==1).
 // Supports per-group variable pruned `group_half_ns[group]` and split hot/cold VRAM slabs.
 // grid = (max_half_n / 16, active_groups, 2), block = 32.

@@ -1582,6 +1582,7 @@ pub struct TieredExpertPool {
     demand_jobs: Vec<Ticket>,
     demand_ops: Vec<ReadOp>,
     demand_ring_poisoned: bool,
+    copy_stream_poisoned: bool,
     // Milestone 5B: Double-buffered Expert-Major Streaming Prefill Ring (zero cache eviction!)
     pf_stage_ram: [PinnedHostBuf; 3],
     pf_stage_ram_buf_idx: [i32; 3],
@@ -1985,6 +1986,7 @@ impl TieredExpertPool {
             demand_jobs: Vec::with_capacity(vram_slots),
             demand_ops: Vec::with_capacity(vram_slots * 3),
             demand_ring_poisoned: false,
+            copy_stream_poisoned: false,
             pf_stage_ram,
             pf_stage_ram_buf_idx,
             pf_stage_vram,
@@ -2295,6 +2297,12 @@ impl TieredExpertPool {
     }
 
     fn ensure_live_keys(&self, keys: &[usize]) -> io::Result<()> {
+        if self.copy_stream_poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "expert cache copy_stream poisoned after unrecoverable DMA drain failure",
+            ));
+        }
         for &key in keys {
             match self.catalog.entries.get(key) {
                 Some(e) if !e.is_pruned() => {}
@@ -3296,7 +3304,10 @@ impl TieredExpertPool {
         if let Err(error) = upload {
             // The sequential driver fallback may have submitted a prefix.
             // Keep the destination reserved if the stream cannot be drained.
-            self.copy_stream.synchronize()?;
+            if let Err(sync_err) = self.copy_stream.synchronize() {
+                self.copy_stream_poisoned = true;
+                return Err(sync_err.into());
+            }
             self.vram_cache.abort(target)?;
             return Err(error.into());
         }
@@ -3736,6 +3747,9 @@ impl TieredExpertPool {
 
     /// Ensure any in-flight decode speculative prefetch or background promotion finishes before streaming prefill.
     pub fn pf_begin(&mut self, compute_stream: &Stream) -> Result<(), Box<dyn std::error::Error>> {
+        if self.copy_stream_poisoned {
+            return Err("expert cache copy_stream poisoned after unrecoverable DMA drain failure".into());
+        }
         if self.bg_copy_pending {
             self.copy_done.synchronize()?;
             self.bg_copy_pending = false;
@@ -4222,6 +4236,9 @@ impl TieredExpertPool {
         fill_cold: bool,
         fill_ram: bool,
     ) -> Result<(usize, usize, f64), Box<dyn std::error::Error>> {
+        if self.copy_stream_poisoned {
+            return Err("expert cache copy_stream poisoned after unrecoverable DMA drain failure".into());
+        }
         let t0 = std::time::Instant::now();
         let total = self.catalog.total_experts();
         let mut hot_keys: Vec<((bool, u32, u32, u32), usize)> = Vec::new();
@@ -4602,7 +4619,7 @@ impl TieredExpertPool {
         active_keys: &[usize],
         scales: &mut scales::Exl3ScaleBank,
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
-        self.prepare_exclusive_demand_counted(compute_stream, active_keys, scales, true)
+        self.prepare_exclusive_demand_inner(compute_stream, active_keys, Some(scales), true, true)
     }
 
     /// Same as [`Self::prepare_exclusive_demand`], with `count_hits = false` for callers that
@@ -4614,9 +4631,34 @@ impl TieredExpertPool {
         scales: &mut scales::Exl3ScaleBank,
         count_hits: bool,
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        self.prepare_exclusive_demand_inner(compute_stream, active_keys, Some(scales), count_hits, true)
+    }
+
+    /// Format-agnostic variant of [`Self::prepare_exclusive_demand`] for self-contained expert slabs
+    /// (such as native MXFP4 `M3TISPK4`). When `active_keys` exceeds VRAM capacity (`!can_demand`),
+    /// protects only the resident VRAM hits so the caller can skip promotion and stream all misses.
+    pub fn prepare_exclusive_demand_raw(
+        &mut self,
+        compute_stream: &Stream,
+        active_keys: &[usize],
+    ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        let protect_all = self.can_demand(active_keys);
+        self.prepare_exclusive_demand_inner(compute_stream, active_keys, None, true, protect_all)
+    }
+
+    fn prepare_exclusive_demand_inner(
+        &mut self,
+        compute_stream: &Stream,
+        active_keys: &[usize],
+        mut scales: Option<&mut scales::Exl3ScaleBank>,
+        count_hits: bool,
+        protect_all: bool,
+    ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
         self.ensure_live_keys(active_keys)?;
         self.vram_cache.release();
-        self.vram_cache.protect(active_keys)?;
+        if protect_all {
+            self.vram_cache.protect(active_keys)?;
+        }
         let mut vram_hits = Vec::with_capacity(active_keys.len());
         let mut ram_misses = Vec::with_capacity(active_keys.len());
         let mut need_fence = self.bg_copy_pending;
@@ -4626,13 +4668,18 @@ impl TieredExpertPool {
                 self.zipf_hits[key] += 1;
             }
             if let Some(vslot) = self.vram_cache.peek(key) {
-                if scales.sync_slot_async(&self.copy_stream, key, vslot)? {
-                    need_fence = true;
+                if let Some(sb) = scales.as_deref_mut() {
+                    if sb.sync_slot_async(&self.copy_stream, key, vslot)? {
+                        need_fence = true;
+                    }
                 }
                 vram_hits.push(key);
             } else {
                 ram_misses.push(key);
             }
+        }
+        if !protect_all && !vram_hits.is_empty() {
+            self.vram_cache.protect(&vram_hits)?;
         }
         self.stats.vram_hits += vram_hits.len() as u64;
         if need_fence {
@@ -4657,6 +4704,32 @@ impl TieredExpertPool {
         min_hits: u64,
         scales: &mut scales::Exl3ScaleBank,
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        self.finish_exclusive_promote_inner(compute_stream, ram_misses, max_promote, min_hits, Some(scales))
+    }
+
+    /// Format-agnostic variant of [`Self::finish_exclusive_promote`] for self-contained expert slabs
+    /// (such as native MXFP4 `M3TISPK4`).
+    pub fn finish_exclusive_promote_raw(
+        &mut self,
+        compute_stream: &Stream,
+        ram_misses: &[usize],
+        max_promote: usize,
+        min_hits: u64,
+    ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        self.finish_exclusive_promote_inner(compute_stream, ram_misses, max_promote, min_hits, None)
+    }
+
+    fn finish_exclusive_promote_inner(
+        &mut self,
+        compute_stream: &Stream,
+        ram_misses: &[usize],
+        max_promote: usize,
+        min_hits: u64,
+        mut scales: Option<&mut scales::Exl3ScaleBank>,
+    ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        if self.copy_stream_poisoned {
+            return Err("expert cache copy_stream poisoned after unrecoverable DMA drain failure".into());
+        }
         if ram_misses.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -4727,11 +4800,15 @@ impl TieredExpertPool {
                     }
                     self.k2_dirty = false;
                 }
-                scales.sync_slot_async(&self.copy_stream, k_in, vticket.slot)?;
+                if let Some(sb) = scales.as_deref_mut() {
+                    sb.sync_slot_async(&self.copy_stream, k_in, vticket.slot)?;
+                }
                 Ok(())
             })();
             if let Err(e) = step_res {
-                let _ = self.copy_stream.synchronize();
+                if self.copy_stream.synchronize().is_err() {
+                    self.copy_stream_poisoned = true;
+                }
                 if let Some(rt) = pending_rticket {
                     let _ = self.ram_cache.abort(rt);
                 }
@@ -4762,16 +4839,27 @@ impl TieredExpertPool {
 
         if !promoted.is_empty() {
             // Keep GPU `dev_map` live for residency-biased routing (`>= 0` VRAM, `-2` RAM, `-1` cold)!
-            self.fill_host_map_tiered();
-            unsafe {
-                self.copy_stream.htod_async(
-                    self.dev_map.ptr(),
-                    self.host_map.as_ptr(),
-                    self.vram_cache.map_slice().len() * std::mem::size_of::<i32>(),
-                )?;
+            // Drain `copy_stream` on any upload/fence failure so already-published VRAM slots never
+            // expose in-flight DMA bytes to subsequent calls; poison the pool if draining fails.
+            let finish_res: Result<(), m3tis_cuda::CudaError> = (|| {
+                self.fill_host_map_tiered();
+                unsafe {
+                    self.copy_stream.htod_async(
+                        self.dev_map.ptr(),
+                        self.host_map.as_ptr(),
+                        self.vram_cache.map_slice().len() * std::mem::size_of::<i32>(),
+                    )?;
+                }
+                self.copy_done.record(&self.copy_stream)?;
+                compute_stream.wait(&self.copy_done)?;
+                Ok(())
+            })();
+            if let Err(e) = finish_res {
+                if self.copy_stream.synchronize().is_err() {
+                    self.copy_stream_poisoned = true;
+                }
+                return Err(e.into());
             }
-            self.copy_done.record(&self.copy_stream)?;
-            compute_stream.wait(&self.copy_done)?;
             self.dev_map_dirty = false;
         }
 

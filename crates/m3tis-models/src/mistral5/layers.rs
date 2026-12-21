@@ -75,6 +75,8 @@ pub(super) struct Scratch {
     pub(super) expert_inverse: DeviceBuf,  // [max_rows * topk] i32
     pub(super) expert_mid: DeviceBuf,      // [max_rows * topk, expert_hidden] bf16
     pub(super) expert_out: DeviceBuf,      // [max_rows * topk, expert_latent] bf16
+    pub(super) decode_route_dots: DeviceBuf, // [MTP_MAX_VERIFY * topk, expert_latent] f32
+    pub(super) decode_wave_slots: DeviceBuf, // [max_decode_waves * MTP_MAX_VERIFY * topk] i32
 
     // Output / sampling
     pub(super) verify_logits: DeviceBuf,   // [MTP_MAX_VERIFY, vocab_size] f32
@@ -165,6 +167,13 @@ impl Scratch {
             expert_inverse: a(routes * 4)?,
             expert_mid: a(routes * cfg.expert_hidden_dim * 2)?,
             expert_out: a(routes * cfg.expert_latent_dim * 2)?,
+            decode_route_dots: a(MTP_MAX_VERIFY * cfg.num_experts_per_tok * cfg.expert_latent_dim * 4)?,
+            decode_wave_slots: a(
+                (1 + (MTP_MAX_VERIFY * cfg.num_experts_per_tok).div_ceil(PF_WAVE_SLOTS))
+                    * MTP_MAX_VERIFY
+                    * cfg.num_experts_per_tok
+                    * 4,
+            )?,
 
             verify_logits: a(MTP_MAX_VERIFY * cfg.vocab_size * 4)?,
             filtered_logits: a(MTP_MAX_VERIFY * cfg.vocab_size * 4)?,
@@ -177,6 +186,7 @@ pub(super) struct RouteIo {
     pub(super) ids: PinnedHostBuf,
     pub(super) weights: PinnedHostBuf,
     pub(super) slots: PinnedHostBuf,
+    pub(super) wave_slots: PinnedHostBuf,
     pub(super) half_ns: PinnedHostBuf,
     pub(super) ready: Event,
     pub(super) recent: Vec<Vec<usize>>,
@@ -190,10 +200,13 @@ impl RouteIo {
         pack_layers: usize,
     ) -> Result<Self> {
         let routes = (max_rows * topk).max(MTP_MAX_VERIFY * topk);
+        let decode_routes = MTP_MAX_VERIFY * topk;
+        let max_decode_waves = 1 + decode_routes.div_ceil(PF_WAVE_SLOTS);
         Ok(Self {
             ids: ctx.alloc_pinned(routes * 4)?,
             weights: ctx.alloc_pinned(routes * 4)?,
             slots: ctx.alloc_pinned(routes * 4)?,
+            wave_slots: ctx.alloc_pinned(max_decode_waves * decode_routes * 4)?,
             half_ns: ctx.alloc_pinned(routes * 4)?,
             ready: ctx.event()?,
             recent: vec![Vec::new(); pack_layers],
@@ -1860,10 +1873,276 @@ impl Mistral5Engine {
                 keys.push(base + u);
             }
         }
-        if decode && self.fwd_opts.spec_prefetch_p > 0 && pack_layer < self.route_io.recent.len() {
+        if decode
+            && !self.all_experts_in_vram_plus_ram
+            && self.fwd_opts.spec_prefetch_p > 0
+            && pack_layer < self.route_io.recent.len()
+        {
             let rec = &mut self.route_io.recent[pack_layer];
             rec.clear();
             rec.extend_from_slice(&keys);
+        }
+
+        if decode
+            && self.reap_profile.is_none()
+            && self.all_experts_in_vram_plus_ram
+            && rows <= MTP_MAX_VERIFY
+        {
+            let tags_owned = tags.to_vec();
+            let can_promote = self.pool.can_demand(&keys);
+            let (_vram_hits, ram_misses) =
+                self.pool.prepare_exclusive_demand_raw(&self.stream, &keys)?;
+            let res = (|| -> Result<bool> {
+                let stream_keys = if ram_misses.is_empty() {
+                    Vec::new()
+                } else if !can_promote {
+                    #[cfg(test)]
+                    {
+                        self.exclusive_overflow_dispatches += 1;
+                    }
+                    ram_misses
+                } else {
+                    match self
+                        .pool
+                        .finish_exclusive_promote_raw(&self.stream, &ram_misses, 2, 2)
+                    {
+                        Ok((_promoted, stream)) => stream,
+                        Err(e) => {
+                            self.all_experts_in_vram_plus_ram = false;
+                            return Err(e);
+                        }
+                    }
+                };
+                let half_ns = &mut self.route_io.half_ns.as_i32_mut()[..routes];
+                let mut step_max_half_n = 16usize;
+                for (dst_h, &id) in half_ns.iter_mut().zip(tags_owned.iter()) {
+                    let hn = self.expert_half_ns[base + id as usize];
+                    *dst_h = hn;
+                    step_max_half_n = step_max_half_n.max(hn as usize);
+                }
+                unsafe {
+                    self.stream.htod_async(
+                        self.scratch.expert_half_ns.ptr(),
+                        self.route_io.half_ns.as_ptr(),
+                        routes * 4,
+                    )?;
+                }
+                let w1_hot = self.pool.hot_stride(0);
+                let w1_cold = self.pool.cold_stride(0);
+                let w2_hot = self.pool.hot_stride(2);
+                let w2_cold = self.pool.cold_stride(2);
+                debug_assert_eq!(w1_hot, self.pool.hot_stride(1));
+                debug_assert_eq!(w1_cold, self.pool.cold_stride(1));
+                let cap = self.pool.vram_slots();
+                let hot_slots = self.pool.vram_hot_slots();
+
+                if stream_keys.is_empty() {
+                    let slots = &mut self.route_io.slots.as_i32_mut()[..routes];
+                    for (dst_s, &id) in slots.iter_mut().zip(tags_owned.iter()) {
+                        let key = base + id as usize;
+                        *dst_s = self
+                            .pool
+                            .vram_cache
+                            .peek(key)
+                            .ok_or("missing exclusive Mistral 5 VRAM expert slot")?
+                            as i32;
+                    }
+                    unsafe {
+                        self.stream.htod_async(
+                            self.scratch.expert_slots.ptr(),
+                            self.route_io.slots.as_ptr(),
+                            routes * 4,
+                        )?;
+                    }
+                    self.ops.mxfp4_w1_act(
+                        &self.stream,
+                        self.scratch.latent_in.ptr(),
+                        self.pool.vram_slab(0).ptr(),
+                        self.pool.vram_slab(1).ptr(),
+                        self.scratch.expert_slots.ptr(),
+                        self.scratch.expert_half_ns.ptr(),
+                        self.scratch.expert_mid.ptr(),
+                        rows,
+                        step_max_half_n,
+                        lat,
+                        topk,
+                        cap,
+                        hot_slots,
+                        w1_hot,
+                        w1_cold,
+                        self.cfg.clamp_scale,
+                    )?;
+                    self.ops.mxfp4_w2_reduce(
+                        &self.stream,
+                        self.scratch.expert_mid.ptr(),
+                        self.pool.vram_slab(2).ptr(),
+                        self.scratch.expert_slots.ptr(),
+                        self.scratch.expert_half_ns.ptr(),
+                        self.scratch.router_weights.ptr(),
+                        self.scratch.latent_out.ptr(),
+                        rows,
+                        lat,
+                        2 * step_max_half_n,
+                        topk,
+                        cap,
+                        hot_slots,
+                        w2_hot,
+                        w2_cold,
+                    )?;
+                    self.pool.mark_compute_done(&self.stream)?;
+                    return Ok(true);
+                }
+
+                // Zero-sync, 0-ULP bit-exact staged exclusive decode: compute per-route FP32 dots
+                // across Wave 0 (VRAM) + Wave 1..W (async Tier-2 RAM stage), then reduce in exact
+                // original `0..topk` route order via `mxfp4_reduce_route_dots`.
+                #[cfg(test)]
+                {
+                    self.exclusive_staged_dispatches += 1;
+                }
+                let mut covered_routes = 0usize;
+                let mut any_vram = false;
+                {
+                    let w0 = &mut self.route_io.wave_slots.as_i32_mut()[..routes];
+                    for (dst_s, &id) in w0.iter_mut().zip(tags_owned.iter()) {
+                        let key = base + id as usize;
+                        if let Some(vslot) = self.pool.vram_cache.peek(key) {
+                            *dst_s = vslot as i32;
+                            covered_routes += 1;
+                            any_vram = true;
+                        } else {
+                            *dst_s = -1;
+                        }
+                    }
+                }
+                if any_vram {
+                    unsafe {
+                        self.stream.htod_async(
+                            self.scratch.decode_wave_slots.ptr(),
+                            self.route_io.wave_slots.as_ptr(),
+                            routes * 4,
+                        )?;
+                    }
+                    self.ops.mxfp4_w1_act_masked(
+                        &self.stream,
+                        self.scratch.latent_in.ptr(),
+                        self.pool.vram_slab(0).ptr(),
+                        self.pool.vram_slab(1).ptr(),
+                        self.scratch.decode_wave_slots.ptr(),
+                        self.scratch.expert_half_ns.ptr(),
+                        self.scratch.expert_mid.ptr(),
+                        rows,
+                        step_max_half_n,
+                        lat,
+                        topk,
+                        cap,
+                        hot_slots,
+                        w1_hot,
+                        w1_cold,
+                        self.cfg.clamp_scale,
+                    )?;
+                    self.ops.mxfp4_w2_route_dots(
+                        &self.stream,
+                        self.scratch.expert_mid.ptr(),
+                        self.pool.vram_slab(2).ptr(),
+                        self.scratch.decode_wave_slots.ptr(),
+                        self.scratch.expert_half_ns.ptr(),
+                        self.scratch.decode_route_dots.ptr(),
+                        routes,
+                        lat,
+                        2 * step_max_half_n,
+                        cap,
+                        hot_slots,
+                        w2_hot,
+                        w2_cold,
+                    )?;
+                }
+
+                for (wi, chunk) in stream_keys.chunks(PF_WAVE_SLOTS).enumerate() {
+                    let buf = wi % PF_RING_BUFS;
+                    for &ck in chunk {
+                        self.pool.ram_cache.touch_hit(ck);
+                    }
+                    self.pool
+                        .pf_stage_htod_wave_raw(&self.stream, buf, chunk, true)?;
+                    let wave_byte_off = (wi + 1) * routes * 4;
+                    {
+                        let wslice = &mut self.route_io.wave_slots.as_i32_mut()
+                            [(wi + 1) * routes..(wi + 2) * routes];
+                        for (dst_s, &id) in wslice.iter_mut().zip(tags_owned.iter()) {
+                            let key = base + id as usize;
+                            if let Some(pos) = chunk.iter().position(|&ck| ck == key) {
+                                *dst_s = (buf * PF_WAVE_SLOTS + pos) as i32;
+                                covered_routes += 1;
+                            } else {
+                                *dst_s = -1;
+                            }
+                        }
+                    }
+                    unsafe {
+                        self.stream.htod_async(
+                            self.scratch.decode_wave_slots.at(wave_byte_off),
+                            self.route_io.wave_slots.as_ptr().add(wave_byte_off),
+                            routes * 4,
+                        )?;
+                    }
+                    self.ops.mxfp4_w1_act_masked(
+                        &self.stream,
+                        self.scratch.latent_in.ptr(),
+                        self.pool.pf_stage_vram(0).ptr(),
+                        self.pool.pf_stage_vram(1).ptr(),
+                        self.scratch.decode_wave_slots.at(wave_byte_off),
+                        self.scratch.expert_half_ns.ptr(),
+                        self.scratch.expert_mid.ptr(),
+                        rows,
+                        step_max_half_n,
+                        lat,
+                        topk,
+                        PF_STAGE_SLOTS,
+                        PF_STAGE_SLOTS,
+                        w1_hot,
+                        0,
+                        self.cfg.clamp_scale,
+                    )?;
+                    self.ops.mxfp4_w2_route_dots(
+                        &self.stream,
+                        self.scratch.expert_mid.ptr(),
+                        self.pool.pf_stage_vram(2).ptr(),
+                        self.scratch.decode_wave_slots.at(wave_byte_off),
+                        self.scratch.expert_half_ns.ptr(),
+                        self.scratch.decode_route_dots.ptr(),
+                        routes,
+                        lat,
+                        2 * step_max_half_n,
+                        PF_STAGE_SLOTS,
+                        PF_STAGE_SLOTS,
+                        w2_hot,
+                        0,
+                    )?;
+                    self.pool.pf_mark_wave_compute_done(&self.stream, buf)?;
+                }
+
+                if covered_routes != routes {
+                    self.all_experts_in_vram_plus_ram = false;
+                    return Err(format!(
+                        "exclusive Mistral 5 decode covered {covered_routes}/{routes} routes"
+                    )
+                    .into());
+                }
+                self.ops.mxfp4_reduce_route_dots(
+                    &self.stream,
+                    self.scratch.decode_route_dots.ptr(),
+                    self.scratch.router_weights.ptr(),
+                    self.scratch.latent_out.ptr(),
+                    rows,
+                    lat,
+                    topk,
+                )?;
+                self.pool.mark_compute_done(&self.stream)?;
+                Ok(false)
+            })();
+            self.pool.vram_cache.release();
+            return res;
         }
 
         if decode && self.reap_profile.is_none() && self.pool.can_demand(&keys) {
@@ -1969,6 +2248,9 @@ impl Mistral5Engine {
             drained?;
         } else {
             res?;
+        }
+        if self.all_experts_in_vram_plus_ram {
+            self.pool.mark_compute_done(&self.stream)?;
         }
         Ok(false)
     }

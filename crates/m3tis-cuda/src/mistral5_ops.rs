@@ -21,6 +21,9 @@ pub struct Mistral5Ops {
     router_topk: CudaFunction,
     mxfp4_w1_act: CudaFunction,
     mxfp4_w2_reduce: CudaFunction,
+    mxfp4_w1_act_masked: CudaFunction,
+    mxfp4_w2_route_dots: CudaFunction,
+    mxfp4_reduce_route_dots: CudaFunction,
     mxfp4_pf_w1_act: CudaFunction,
     mxfp4_pf_w2: CudaFunction,
     mxfp4_pf_w2_reap: CudaFunction,
@@ -61,6 +64,9 @@ impl Mistral5Ops {
             router_topk: module.function("m3tis_m5_router_topk")?,
             mxfp4_w1_act: module.function("m3tis_m5_mxfp4_w1_act")?,
             mxfp4_w2_reduce: module.function("m3tis_m5_mxfp4_w2_reduce")?,
+            mxfp4_w1_act_masked: module.function("m3tis_m5_mxfp4_w1_act_masked")?,
+            mxfp4_w2_route_dots: module.function("m3tis_m5_mxfp4_w2_route_dots")?,
+            mxfp4_reduce_route_dots: module.function("m3tis_m5_mxfp4_reduce_route_dots")?,
             mxfp4_pf_w1_act: module.function("m3tis_m5_mxfp4_pf_w1_act")?,
             mxfp4_pf_w2: module.function("m3tis_m5_mxfp4_pf_w2")?,
             mxfp4_pf_w2_reap: module.function("m3tis_m5_mxfp4_pf_w2_reap")?,
@@ -515,6 +521,145 @@ impl Mistral5Ops {
             self.mxfp4_w2_reduce.launch(
                 ((n / 4) as u32, t_count as u32, 1),
                 (128, 1, 1),
+                0,
+                s,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp4_w1_act_masked(
+        &self,
+        s: &Stream,
+        mut x: CuDevicePtr,
+        mut w1_lo: CuDevicePtr,
+        mut w1_hi: CuDevicePtr,
+        mut slots: CuDevicePtr,
+        mut route_half_ns: CuDevicePtr,
+        mut mid: CuDevicePtr,
+        t_count: usize,
+        max_half_n: usize,
+        k: usize,
+        topk: usize,
+        capacity: usize,
+        hot_slots: usize,
+        mut hot_stride: usize,
+        mut cold_stride: usize,
+        mut clamp_scale: f32,
+    ) -> Result<()> {
+        let routes = t_count * topk;
+        if routes == 0 {
+            return Ok(());
+        }
+        assert!(max_half_n % 4 == 0 && k % 32 == 0);
+        let mut hn_i = max_half_n as i32;
+        let mut k_i = k as i32;
+        let mut tk_i = topk as i32;
+        let mut cap_i = capacity as i32;
+        let mut hot_i = hot_slots as i32;
+        let mut args: [*mut c_void; 14] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut w1_lo as *mut _ as *mut c_void,
+            &mut w1_hi as *mut _ as *mut c_void,
+            &mut slots as *mut _ as *mut c_void,
+            &mut route_half_ns as *mut _ as *mut c_void,
+            &mut mid as *mut _ as *mut c_void,
+            &mut hn_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+            &mut tk_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut hot_i as *mut _ as *mut c_void,
+            &mut hot_stride as *mut _ as *mut c_void,
+            &mut cold_stride as *mut _ as *mut c_void,
+            &mut clamp_scale as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.mxfp4_w1_act_masked.launch(
+                ((max_half_n / 4) as u32, routes as u32, 2),
+                (128, 1, 1),
+                0,
+                s,
+                &mut args,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp4_w2_route_dots(
+        &self,
+        s: &Stream,
+        mut mid: CuDevicePtr,
+        mut w2: CuDevicePtr,
+        mut slots: CuDevicePtr,
+        mut route_half_ns: CuDevicePtr,
+        mut route_dots: CuDevicePtr,
+        routes: usize,
+        n: usize,
+        max_k: usize,
+        capacity: usize,
+        hot_slots: usize,
+        mut hot_stride: usize,
+        mut cold_stride: usize,
+    ) -> Result<()> {
+        if routes == 0 {
+            return Ok(());
+        }
+        assert!(n % 4 == 0 && max_k % 32 == 0);
+        let mut n_i = n as i32;
+        let mut k_i = max_k as i32;
+        let mut cap_i = capacity as i32;
+        let mut hot_i = hot_slots as i32;
+        let mut args: [*mut c_void; 11] = [
+            &mut mid as *mut _ as *mut c_void,
+            &mut w2 as *mut _ as *mut c_void,
+            &mut slots as *mut _ as *mut c_void,
+            &mut route_half_ns as *mut _ as *mut c_void,
+            &mut route_dots as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+            &mut cap_i as *mut _ as *mut c_void,
+            &mut hot_i as *mut _ as *mut c_void,
+            &mut hot_stride as *mut _ as *mut c_void,
+            &mut cold_stride as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.mxfp4_w2_route_dots.launch(
+                ((n / 4) as u32, routes as u32, 1),
+                (128, 1, 1),
+                0,
+                s,
+                &mut args,
+            )
+        }
+    }
+
+    pub fn mxfp4_reduce_route_dots(
+        &self,
+        s: &Stream,
+        mut route_dots: CuDevicePtr,
+        mut weights: CuDevicePtr,
+        mut out: CuDevicePtr,
+        t_count: usize,
+        n: usize,
+        topk: usize,
+    ) -> Result<()> {
+        if t_count == 0 || n == 0 {
+            return Ok(());
+        }
+        let mut n_i = n as i32;
+        let mut tk_i = topk as i32;
+        let mut args: [*mut c_void; 5] = [
+            &mut route_dots as *mut _ as *mut c_void,
+            &mut weights as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut tk_i as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.mxfp4_reduce_route_dots.launch(
+                (n.div_ceil(256) as u32, t_count as u32, 1),
+                (256, 1, 1),
                 0,
                 s,
                 &mut args,

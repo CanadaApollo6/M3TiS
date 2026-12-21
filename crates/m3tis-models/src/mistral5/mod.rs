@@ -67,6 +67,11 @@ pub struct Mistral5Engine {
     pub(crate) weights: Mistral5Weights,
     pub(crate) state: Mistral5State,
     pub(crate) pool: TieredExpertPool,
+    pub(crate) all_experts_in_vram_plus_ram: bool,
+    #[cfg(test)]
+    pub(super) exclusive_staged_dispatches: usize,
+    #[cfg(test)]
+    pub(super) exclusive_overflow_dispatches: usize,
     pub(crate) expert_half_ns: Vec<i32>,
     scratch: Scratch,
     route_io: RouteIo,
@@ -205,11 +210,31 @@ impl Mistral5Engine {
             opts.ram_policy,
             opts.sqpoll,
         )?;
-        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if opts.prewarm_vram {
-            pool.prewarm_vram_raw(&stream, opts.prewarm_cold, opts.prewarm_ram)?
+        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
+        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
+        let (live_hot, live_cold) = pool.live_hot_cold_counts();
+        let live_experts = live_hot + live_cold;
+        let fits_all_vram = vram_hot_slots >= live_hot && vram_cold_slots >= live_cold;
+        let fits_vram_plus_ram = !fits_all_vram
+            && vram_hot_slots + ram_hot_slots >= live_hot
+            && vram_cold_slots + ram_cold_slots >= live_cold;
+        let do_prewarm_vram = opts.prewarm_vram || fits_all_vram || fits_vram_plus_ram;
+        let do_prewarm_cold = opts.prewarm_cold || fits_all_vram || fits_vram_plus_ram;
+        let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && !fits_all_vram;
+        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if do_prewarm_vram {
+            pool.prewarm_vram_raw(&stream, do_prewarm_cold, do_prewarm_ram)?
         } else {
             (0, 0, 0.0)
         };
+        let all_experts_in_vram_plus_ram = fits_vram_plus_ram
+            && do_prewarm_cold
+            && do_prewarm_ram
+            && (prewarm_loaded + prewarm_ram_loaded == live_experts);
+        if all_experts_in_vram_plus_ram {
+            eprintln!(
+                "[mistral5] exclusive VRAM+RAM residency armed: {prewarm_loaded} VRAM + {prewarm_ram_loaded} RAM = {live_experts} live experts in {prewarm_secs:.2}s (0 disk misses)"
+            );
+        }
 
         let vision = cfg.vision.as_ref().and_then(|vc| {
             let st = m3tis_format::safetensors::SafetensorsIndex::open_dir(ckpt_dir).ok()?;
@@ -228,8 +253,6 @@ impl Mistral5Engine {
             &pool,
         );
 
-        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
-        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
         let mtp_state_bytes = state.mtp.as_ref().map_or(0, |m| {
             m.dsa.kv_cache.len() + m.dsa.idx_k_cache.len() + m.last_h.len() + m.verify_h.len()
         });
@@ -270,6 +293,11 @@ impl Mistral5Engine {
             weights,
             state,
             pool,
+            all_experts_in_vram_plus_ram,
+            #[cfg(test)]
+            exclusive_staged_dispatches: 0,
+            #[cfg(test)]
+            exclusive_overflow_dispatches: 0,
             expert_half_ns,
             scratch,
             route_io,
@@ -1093,6 +1121,15 @@ mod tests {
     }
 
     fn write_synthetic_mistral5(dir: &Path, flash_mode: bool) -> (std::path::PathBuf, std::path::PathBuf) {
+        write_synthetic_mistral5_with_experts(dir, flash_mode, 8, 2)
+    }
+
+    fn write_synthetic_mistral5_with_experts(
+        dir: &Path,
+        flash_mode: bool,
+        num_exp: usize,
+        topk: usize,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
         let dim = 256usize;
         let hidden = 512usize;
         let vocab = 256usize;
@@ -1102,8 +1139,6 @@ mod tests {
         let dsa_h = 4usize;
         let dsa_hd = 128usize;
         let dsa_topk = 4usize;
-        let num_exp = 8usize;
-        let topk = 2usize;
         let exp_h = 256usize;
         let exp_lat = 256usize;
         let half_h = exp_h / 2;
@@ -2080,6 +2115,246 @@ mod tests {
                 "{tag}: preflight must reject layer with 1 < top_k=2 live experts"
             );
 
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn gpu_mistral5_exclusive_vram_plus_ram_zero_disk_and_exact_parity() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+
+        // Part A (S1 + S5): Zero-spare-RAM staged exclusive decode on 32 experts/layer (64 total,
+        // 16 VRAM + 48 RAM = 64 exact -> 0 spare RAM slots -> every RAM miss MUST take staged decode!).
+        // Exercises Astra's exact divergence reproducer prompt `[1,7,13,21,5,19,3,13]`.
+        {
+            let dir = temp_dir("excl_zero_spare");
+            let (ckpt, pack) = write_synthetic_mistral5_with_experts(&dir, false, 32, 2);
+            let wcache = dir.join("wcache");
+            let cat = PackCatalog::open(&pack).unwrap();
+            let stride: usize = cat.max_strides.iter().sum();
+            // `V4Mxfp4` deducts `PF_STAGE_SLOTS` (16) streaming bounce slots from `ram_gib`.
+            let ram_48_gib = ((48 + 16) * stride + 4096) as f64 / (1024.0 * 1024.0 * 1024.0);
+
+            let base_opts = LoadOptions {
+                vram_gib: Some(0.25),
+                ram_gib: 0.25,
+                max_ctx: 64,
+                max_chunk_rows: 16,
+                prefill_batch: 16,
+                weight_cache_dir: Some(wcache.clone()),
+                ..LoadOptions::default()
+            };
+            let prompt = vec![1, 7, 13, 21, 5, 19, 3, 13];
+            let req_serial = GenerateRequest {
+                prompt_tokens: &prompt,
+                max_tokens: 16,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 42,
+                fwd_opts: ForwardOpts::default(),
+                vision_spans: &[],
+            };
+            let req_mtp = GenerateRequest {
+                max_drafts: 3,
+                ..req_serial
+            };
+
+            let mut eng_ref = Mistral5Engine::load(&ctx, &ckpt, &pack, &base_opts).unwrap();
+            assert!(!eng_ref.all_experts_in_vram_plus_ram);
+            let out_ref = eng_ref.generate_stream(&req_serial, &mut |_| true).unwrap();
+
+            let excl_opts = LoadOptions {
+                vram_gib: Some(0.0001),
+                ram_gib: ram_48_gib,
+                max_ctx: 64,
+                max_chunk_rows: 16,
+                prefill_batch: 16,
+                weight_cache_dir: Some(wcache),
+                ..LoadOptions::default()
+            };
+            let mut eng_excl = Mistral5Engine::load(&ctx, &ckpt, &pack, &excl_opts).unwrap();
+            assert!(eng_excl.all_experts_in_vram_plus_ram);
+            assert_eq!(eng_excl.load_summary().vram_slots, 16);
+            assert_eq!(eng_excl.load_summary().ram_slots, 48);
+            let pre_disk = eng_excl.pool.stats.disk_misses;
+            let pre_ram = eng_excl.pool.stats.ram_hits;
+
+            let out_excl_serial = eng_excl.generate_stream(&req_serial, &mut |_| true).unwrap();
+            let out_excl_mtp = eng_excl.generate_stream(&req_mtp, &mut |_| true).unwrap();
+
+            assert!(
+                eng_excl.exclusive_staged_dispatches > 0,
+                "zero-spare exclusive decode must execute staged RAM decode dispatches"
+            );
+            assert_eq!(eng_excl.pool.stats.disk_misses, pre_disk, "0 disk misses required");
+            assert!(eng_excl.pool.stats.ram_hits > pre_ram, "expected Tier-2 RAM hits");
+            assert_eq!(
+                out_excl_serial.generated_tokens, out_ref.generated_tokens,
+                "zero-spare staged exclusive serial decode must match all-VRAM bit-for-bit"
+            );
+            assert_eq!(
+                out_excl_mtp.generated_tokens, out_ref.generated_tokens,
+                "zero-spare staged exclusive depth=3 MTP must match all-VRAM bit-for-bit"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Part B (REAP-25% + spare RAM promotions + 16-token cached prefix extended by 1 token):
+        {
+            let dir = temp_dir("excl_reap_prefix");
+            let (ckpt, pack) = write_synthetic_mistral5_with_experts(&dir, false, 16, 2);
+            let wcache = dir.join("wcache");
+
+            let mut mask = vec![true; 32];
+            for k in 12..16 {
+                mask[k] = false;
+            }
+            let pruned_pack = dir.join("experts_reap25.m3tis");
+            PackCatalog::write_pruned_copy(&pack, &pruned_pack, &mask, None).unwrap();
+
+            let base_opts = LoadOptions {
+                vram_gib: Some(0.25),
+                ram_gib: 0.25,
+                max_ctx: 64,
+                max_chunk_rows: 16,
+                prefill_batch: 16,
+                prefix_cache_slots: 4,
+                weight_cache_dir: Some(wcache.clone()),
+                ..LoadOptions::default()
+            };
+            let prompt16 = vec![1, 7, 13, 21, 5, 19, 3, 11, 2, 9, 15, 4, 17, 8, 12, 6];
+            let mut prompt17 = prompt16.clone();
+            prompt17.push(14);
+            let req16 = GenerateRequest {
+                prompt_tokens: &prompt16,
+                max_tokens: 12,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 42,
+                fwd_opts: ForwardOpts::default(),
+                vision_spans: &[],
+            };
+            let req17 = GenerateRequest {
+                prompt_tokens: &prompt17,
+                max_drafts: 3,
+                ..req16
+            };
+
+            let mut eng_ref = Mistral5Engine::load(&ctx, &ckpt, &pruned_pack, &base_opts).unwrap();
+            let out_ref16 = eng_ref.generate_stream(&req16, &mut |_| true).unwrap();
+            let out_ref17 = eng_ref.generate_stream(&req17, &mut |_| true).unwrap();
+
+            let excl_opts = LoadOptions {
+                vram_gib: Some(0.0001),
+                ram_gib: 0.25,
+                max_ctx: 64,
+                max_chunk_rows: 16,
+                prefill_batch: 16,
+                prefix_cache_slots: 4,
+                weight_cache_dir: Some(wcache),
+                ..LoadOptions::default()
+            };
+            let mut eng_excl = Mistral5Engine::load(&ctx, &ckpt, &pruned_pack, &excl_opts).unwrap();
+            assert!(eng_excl.all_experts_in_vram_plus_ram);
+            let pre_disk = eng_excl.pool.stats.disk_misses;
+            let pre_ram = eng_excl.pool.stats.ram_hits;
+
+            let out_e16 = eng_excl.generate_stream(&req16, &mut |_| true).unwrap();
+            let out_e17 = eng_excl.generate_stream(&req17, &mut |_| true).unwrap();
+
+            assert!(
+                out_e17.prefix_cached_tokens >= 16,
+                "expected 16-token prefix cache hit on 1-token suffix, got {}",
+                out_e17.prefix_cached_tokens
+            );
+            assert_eq!(eng_excl.pool.stats.disk_misses, pre_disk, "0 disk misses required");
+            assert!(eng_excl.pool.stats.ram_hits > pre_ram, "expected Tier-2 RAM hits");
+            assert!(eng_excl.all_experts_in_vram_plus_ram);
+            assert_eq!(out_e16.generated_tokens, out_ref16.generated_tokens);
+            assert_eq!(out_e17.generated_tokens, out_ref17.generated_tokens);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Part C (S1/S2 overflow regression): active expert union across depth-3 MTP verify rows
+        // exceeds `vram_slots` (`topk=16`, `16` VRAM + `48` RAM = `64` exact, prompt `[1,7,13,21,5,19,3,20]`).
+        // Must stay on the exact FP32 zero-sync staged path (no fallback to BF16 prefill kernels).
+        {
+            let dir = temp_dir("excl_vram_overflow");
+            let (ckpt, pack) = write_synthetic_mistral5_with_experts(&dir, false, 32, 16);
+            let wcache = dir.join("wcache");
+            let cat = PackCatalog::open(&pack).unwrap();
+            let stride: usize = cat.max_strides.iter().sum();
+            let ram_48_gib = ((48 + 16) * stride + 4096) as f64 / (1024.0 * 1024.0 * 1024.0);
+
+            let base_opts = LoadOptions {
+                vram_gib: Some(0.25),
+                ram_gib: 0.25,
+                max_ctx: 64,
+                max_chunk_rows: 16,
+                prefill_batch: 16,
+                weight_cache_dir: Some(wcache.clone()),
+                ..LoadOptions::default()
+            };
+            let prompt = vec![1, 7, 13, 21, 5, 19, 3, 20];
+            let req_serial = GenerateRequest {
+                prompt_tokens: &prompt,
+                max_tokens: 16,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 42,
+                fwd_opts: ForwardOpts::default(),
+                vision_spans: &[],
+            };
+            let req_mtp = GenerateRequest {
+                max_drafts: 3,
+                ..req_serial
+            };
+
+            let mut eng_ref = Mistral5Engine::load(&ctx, &ckpt, &pack, &base_opts).unwrap();
+            let out_ref = eng_ref.generate_stream(&req_serial, &mut |_| true).unwrap();
+
+            let excl_opts = LoadOptions {
+                vram_gib: Some(0.0001),
+                ram_gib: ram_48_gib,
+                max_ctx: 64,
+                max_chunk_rows: 16,
+                prefill_batch: 16,
+                weight_cache_dir: Some(wcache),
+                ..LoadOptions::default()
+            };
+            let mut eng_excl = Mistral5Engine::load(&ctx, &ckpt, &pack, &excl_opts).unwrap();
+            assert!(eng_excl.all_experts_in_vram_plus_ram);
+            assert_eq!(eng_excl.load_summary().vram_slots, 16);
+            assert_eq!(eng_excl.load_summary().ram_slots, 48);
+            let pre_disk = eng_excl.pool.stats.disk_misses;
+            let pre_ram = eng_excl.pool.stats.ram_hits;
+
+            let out_excl_serial = eng_excl.generate_stream(&req_serial, &mut |_| true).unwrap();
+            let out_excl_mtp = eng_excl.generate_stream(&req_mtp, &mut |_| true).unwrap();
+
+            assert!(
+                eng_excl.exclusive_overflow_dispatches > 0,
+                "active union > vram_slots must execute exact staged overflow path"
+            );
+            assert_eq!(eng_excl.pool.stats.disk_misses, pre_disk, "0 disk misses required");
+            assert!(eng_excl.pool.stats.ram_hits > pre_ram, "expected Tier-2 RAM hits");
+            assert_eq!(
+                out_excl_serial.generated_tokens, out_ref.generated_tokens,
+                "overflowing exclusive serial decode must match all-VRAM bit-for-bit"
+            );
+            assert_eq!(
+                out_excl_mtp.generated_tokens, out_ref.generated_tokens,
+                "overflowing exclusive depth=3 MTP must match all-VRAM bit-for-bit"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
