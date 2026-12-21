@@ -1,7 +1,9 @@
-//! Final-prompt residuals and raw logits. Nothing is allocated on ordinary forwards.
+//! Final-prompt residuals, raw logits and optional aligned MoE rows.
 use crate::weight_patch::{read_bf16, read_f32};
 use m3tis_cuda::{CuDevicePtr, Stream};
-use m3tis_format::weight_patch::{sha256_hex, write_f32_safetensors};
+use m3tis_cuda::glm_ops::GlmOpsKernels;
+use m3tis_format::exl3_ref::f32_to_bf16;
+use m3tis_format::weight_patch::{sha256_hex, write_bf16_safetensors, write_f32_safetensors};
 use std::{
     error::Error,
     fs,
@@ -9,6 +11,63 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+pub(crate) struct MoeRowProbe {
+    layers: usize,
+    take: usize,
+    inter: usize,
+    hidden: usize,
+    pos: usize,
+    shared_act: Vec<u16>,
+    moe_branch: Vec<u16>,
+    final_hidden: Vec<u16>,
+}
+
+impl MoeRowProbe {
+    pub fn new(layers: usize, take: usize, inter: usize, hidden: usize) -> Self {
+        Self {
+            layers, take, inter, hidden, pos: 0,
+            shared_act: vec![0; layers * take * inter],
+            moe_branch: vec![0; layers * take * hidden],
+            final_hidden: vec![0; take * hidden],
+        }
+    }
+
+    fn copy(stream: &Stream, ptr: CuDevicePtr, dst: &mut [u16]) -> Result<()> {
+        unsafe { stream.dtoh_async(dst.as_mut_ptr().cast(), ptr, std::mem::size_of_val(dst))? }
+        stream.synchronize()?;
+        Ok(())
+    }
+
+    pub fn shared(&mut self, stream: &Stream, ptr: CuDevicePtr, layer: usize, tile: usize, rows: usize) -> Result<()> {
+        let count = rows.min(self.take.saturating_sub(self.pos + tile));
+        if count == 0 { return Ok(()); }
+        let start = (layer * self.take + self.pos + tile) * self.inter;
+        Self::copy(stream, ptr, &mut self.shared_act[start..][..count * self.inter])
+    }
+
+    pub fn branch(&mut self, stream: &Stream, ptr: CuDevicePtr, layer: usize, rows: usize) -> Result<()> {
+        let len = rows.min(self.take - self.pos) * self.hidden;
+        if len == 0 { return Ok(()); }
+        let start = (layer * self.take + self.pos) * self.hidden;
+        // Both paths accumulate in FP32. Match the BF16 rounding at the input to hc_post.
+        for (dst, x) in self.moe_branch[start..][..len].iter_mut().zip(read_f32(stream, ptr, len)?) {
+            *dst = f32_to_bf16(x);
+        }
+        Ok(())
+    }
+
+    pub fn end_chunk(&mut self, glm: &GlmOpsKernels, stream: &Stream, x: CuDevicePtr,
+                     scratch: CuDevicePtr, rows: usize, streams: usize) -> Result<()> {
+        let count = rows.min(self.take - self.pos);
+        if count == 0 { return Ok(()); }
+        glm.stream_mean_bf16(stream, x, scratch, count, self.hidden, streams)?;
+        let start = self.pos * self.hidden;
+        Self::copy(stream, scratch, &mut self.final_hidden[start..][..count * self.hidden])?;
+        self.pos += count;
+        Ok(())
+    }
+}
 
 pub(crate) struct WspProbe {
     dir: PathBuf,
@@ -20,6 +79,7 @@ pub(crate) struct WspProbe {
     mixers: Vec<f32>,
     routers: Vec<f32>,
     experts: usize,
+    pub moe: Option<Box<MoeRowProbe>>,
 }
 
 impl WspProbe {
@@ -41,6 +101,7 @@ impl WspProbe {
             states: Vec::with_capacity((layers + 1) * hidden),
             mixers: Vec::with_capacity(layers * hidden),
             routers: Vec::new(),
+            moe: None,
         }
     }
 
@@ -115,11 +176,20 @@ impl WspProbe {
             top.join(",")
         );
         fs::create_dir_all(&self.dir)?;
-        write_f32_safetensors(
-            &self.dir.join("probe.safetensors"),
-            &[("m3tis_probe_format", "M3TISPRB-v1"), ("arch", self.arch)],
-            &tensors,
-        )?;
+        let metadata = [("m3tis_probe_format", "M3TISPRB-v1"), ("arch", self.arch)];
+        write_f32_safetensors(&self.dir.join("probe.safetensors"), &metadata, &tensors)?;
+        let moe_path = self.dir.join("probe_moe.safetensors");
+        if let Some(m) = self.moe {
+            write_bf16_safetensors(&moe_path, &metadata, &[
+                ("shared_act", &[m.layers, m.take, m.inter], &m.shared_act),
+                ("moe_branch", &[m.layers, m.take, h], &m.moe_branch),
+                ("final_hidden", &[m.take, h], &m.final_hidden),
+            ])?;
+        } else if let Err(e) = fs::remove_file(&moe_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
+        }
         fs::write(self.dir.join("probe_meta.json"), meta)?;
         Ok(())
     }

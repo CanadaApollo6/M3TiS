@@ -680,6 +680,27 @@ pub fn write_f32_safetensors(
     write_safetensors(path, metadata, &raw)
 }
 
+pub fn write_bf16_safetensors(
+    path: &Path,
+    meta: &[(&str, &str)],
+    tensors: &[(&str, &[usize], &[u16])],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::borrow::Cow;
+    let bytes: Vec<Cow<'_, [u8]>> = tensors.iter().map(|&(_, _, data)| {
+        if cfg!(target_endian = "little") {
+            // u16 has no padding. This byte view borrows the initialized slice for the write.
+            Cow::Borrowed(unsafe {
+                std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data))
+            })
+        } else {
+            Cow::Owned(data.iter().flat_map(|x| x.to_le_bytes()).collect())
+        }
+    }).collect();
+    let raw: Vec<_> = tensors.iter().zip(&bytes)
+        .map(|(&(name, shape, _), b)| (name, "BF16", shape, b.as_ref())).collect();
+    Ok(write_safetensors(path, meta, &raw)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,6 +724,16 @@ mod tests {
 
     fn f32s(xs: &[f32]) -> Vec<u8> {
         xs.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn bf16_probe_preserves_bits_and_checks_shape() {
+        let file = Temp::new("bf16");
+        write_bf16_safetensors(&file.0, &[], &[("x", &[1, 2], &[0x3f80, 0xbf01])]).unwrap();
+        let idx = SafetensorsIndex::open_file(&file.0).unwrap();
+        assert_eq!(idx.get("x").unwrap().dtype, "BF16");
+        assert_eq!(idx.read_vec("x").unwrap(), [0x80, 0x3f, 0x01, 0xbf]);
+        assert!(write_bf16_safetensors(&file.0, &[], &[("x", &[2], &[0])]).is_err());
     }
 
     #[test]

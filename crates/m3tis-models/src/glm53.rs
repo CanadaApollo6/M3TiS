@@ -15,7 +15,7 @@
 
 use crate::dflash2::{DFlash2Drafter, DraftTree, DF_BLOCK, tap_slot_for_layer};
 use crate::weight_patch::{patch_device_bf16, patch_device_f32, patch_q3_weight, patch_q4_weight, read_bf16};
-use crate::wsp_probe::WspProbe;
+use crate::wsp_probe::{MoeRowProbe, WspProbe};
 use crate::prefix_disk::{
     digest_pack_identity, fnv1a_u64, max_bytes_from_gib, read_blob, read_f32_vec, read_i64_le,
     read_u32_le, read_u8, write_blob, write_f32_slice, write_i64_le, write_u32_le, write_u8,
@@ -1659,6 +1659,7 @@ pub struct DecodeProf {
 pub struct Glm53Model {
     pub patch_sha256: Option<[u8; 32]>,
     wsp_probe_dir: Option<PathBuf>,
+    wsp_probe_moe_rows: usize,
     pub cfg: Glm53Config,
     pub ctx: Arc<CudaContext>,
     pub compute_stream: Stream,
@@ -3381,6 +3382,14 @@ impl Glm53Model {
         Ok(())
     }
 
+    pub fn set_wsp_probe_moe_rows(&mut self, rows: usize) -> Result<(), Box<dyn Error>> {
+        if rows > 0 && self.wsp_probe_dir.is_none() {
+            return Err("--wsp-probe-moe-rows requires --wsp-probe".into());
+        }
+        self.wsp_probe_moe_rows = rows;
+        Ok(())
+    }
+
     fn start_probe(&self, last_prefill: bool) -> Option<WspProbe> {
         let dir = self.wsp_probe_dir.as_ref().filter(|_| last_prefill)?;
         Some(WspProbe::new(dir, "glm5_next", self.patch_sha256,
@@ -4275,6 +4284,7 @@ impl Glm53Model {
         let model = Self {
             patch_sha256,
             wsp_probe_dir: None,
+            wsp_probe_moe_rows: 0,
             cfg,
             ctx: Arc::clone(ctx),
             compute_stream,
@@ -4361,6 +4371,9 @@ impl Glm53Model {
             )
             .into());
         }
+        let take = self.wsp_probe_moe_rows.min(tokens.len());
+        let mut moe = (take > 0 && self.wsp_probe_dir.is_some() && (force_prefill || tokens.len() > 1))
+            .then(|| Box::new(MoeRowProbe::new(self.cfg.moe_layers(), take, self.cfg.shared_inter, self.cfg.hidden)));
         let has_dr = self.drafter.is_some();
         if (tokens.len() > 1
             || self.reap_profile.is_some()
@@ -4375,7 +4388,7 @@ impl Glm53Model {
             while at < tokens.len() {
                 let end = (at + pf_max).min(tokens.len());
                 let is_last = end == tokens.len();
-                self.forward_prefill_streaming(state, &tokens[at..end], has_dr, is_last)?;
+                self.forward_prefill_streaming(state, &tokens[at..end], has_dr, is_last, &mut moe)?;
                 chunk_idx += 1;
                 if total_chunks >= 2 {
                     eprintln!(
@@ -4408,7 +4421,7 @@ impl Glm53Model {
             } else {
                 opts
             };
-            self.forward_chunk(state, &tokens[at..end], eff_opts, mode, has_dr, is_last)?;
+            self.forward_chunk_inner(state, &tokens[at..end], eff_opts, mode, has_dr, is_last, None, None, &mut moe)?;
             if let Some(dr) = self.drafter.as_mut() {
                 dr.ingest(
                     &self.compute_stream,
@@ -6325,6 +6338,22 @@ impl Glm53Model {
         tree: Option<(usize, usize)>,
         row_cum_probs: Option<&[f32]>,
     ) -> Result<usize, Box<dyn Error>> {
+        self.forward_chunk_inner(st, tokens, opts, mode, capture_taps, compute_logits, tree, row_cum_probs, &mut None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_inner(
+        &mut self,
+        st: &mut Glm53State,
+        tokens: &[i32],
+        opts: ForwardOpts,
+        mode: ChunkMode,
+        capture_taps: bool,
+        compute_logits: bool,
+        tree: Option<(usize, usize)>,
+        row_cum_probs: Option<&[f32]>,
+        moe: &mut Option<Box<MoeRowProbe>>,
+    ) -> Result<usize, Box<dyn Error>> {
         // Any new forward pass supersedes an uncommitted prior verify record.
         st.pending_verify = None;
         let (tree_trunk_len, tree_b_start) = tree.unwrap_or((0, 0));
@@ -7030,6 +7059,9 @@ impl Glm53Model {
                                 self.cfg.shared_inter,
                                 self.cfg.swiglu_limit,
                             )?;
+                            if let Some(p) = moe {
+                                p.shared(&self.compute_stream, st.mlp_act.ptr(), moe_idx, 0, rows)?;
+                            }
                             m.shared_down.apply(
                                 &self.lin,
                                 &self.compute_stream,
@@ -8125,6 +8157,9 @@ impl Glm53Model {
                             }
                             self.pool.mark_compute_done(&self.compute_stream)?;
                             }
+                            if let Some(p) = moe {
+                                p.branch(&self.compute_stream, st.branch.ptr(), moe_idx, rows)?;
+                            }
                         }
                     }
                 }
@@ -8163,6 +8198,9 @@ impl Glm53Model {
             st.warp_heal_steps -= 1;
         }
 
+        if let Some(p) = moe {
+            p.end_chunk(&self.glm, &self.compute_stream, st.x.ptr(), st.normed.ptr(), rows, s)?;
+        }
         if !is_verify {
             st.pos += rows;
             st.live_tokens.extend_from_slice(&tokens[..rows]);
@@ -8256,7 +8294,8 @@ impl Glm53Model {
                 self.post_warp_zero_sync(st, rows, is_verify, opts)?;
             }
         }
-        if let Some(p) = probe {
+        if let Some(mut p) = probe {
+            p.moe = moe.take();
             p.finish(&self.compute_stream, st.final_normed.ptr(),
                 &st.h_logits.as_f32_mut()[..self.cfg.vocab], st.pos)?;
         }
@@ -8284,10 +8323,11 @@ impl Glm53Model {
         tokens: &[i32],
         capture_taps: bool,
         compute_logits: bool,
+        moe: &mut Option<Box<MoeRowProbe>>,
     ) -> Result<(), Box<dyn Error>> {
         st.pending_verify = None;
         let mut pf = st.pf.take().ok_or("PfState not allocated")?;
-        let res = self.forward_prefill_streaming_inner(st, &mut pf, tokens, capture_taps, compute_logits);
+        let res = self.forward_prefill_streaming_inner(st, &mut pf, tokens, capture_taps, compute_logits, moe);
         self.pool.pf_finish_ahead();
         st.pf = Some(pf);
         res
@@ -8410,6 +8450,7 @@ impl Glm53Model {
         tokens: &[i32],
         capture_taps: bool,
         compute_logits: bool,
+        moe: &mut Option<Box<MoeRowProbe>>,
     ) -> Result<(), Box<dyn Error>> {
         let rows = tokens.len();
         assert!(rows > 0 && rows <= pf.max_rows);
@@ -9182,6 +9223,9 @@ impl Glm53Model {
                                 self.cfg.shared_inter,
                                 self.cfg.swiglu_limit,
                             )?;
+                            if let Some(p) = moe {
+                                p.shared(&self.compute_stream, st.mlp_act.ptr(), moe_idx, r0, m)?;
+                            }
                             m_moe.shared_down.apply(
                                 &self.lin,
                                 &self.compute_stream,
@@ -9540,6 +9584,9 @@ impl Glm53Model {
                         }
 
                         // B5. Apply mHC post update over pf.x + accumulated pf.branch
+                        if let Some(p) = moe {
+                            p.branch(&self.compute_stream, pf.branch.ptr(), moe_idx, rows)?;
+                        }
                         let tp5 = if do_prof { Some(Instant::now()) } else { None };
                         self.glm.hc_post(
                             &self.compute_stream,
@@ -9585,6 +9632,9 @@ impl Glm53Model {
             }
         }
 
+        if let Some(p) = moe {
+            p.end_chunk(&self.glm, &self.compute_stream, pf.x.ptr(), pf.normed.ptr(), rows, s)?;
+        }
         st.pos += rows;
         st.live_tokens.extend_from_slice(tokens);
         self.pool.pf_end()?;
@@ -9672,7 +9722,8 @@ impl Glm53Model {
             }
         }
         self.compute_stream.synchronize()?;
-        if let Some(p) = probe {
+        if let Some(mut p) = probe {
+            p.moe = moe.take();
             p.finish(&self.compute_stream, st.final_normed.ptr(),
                 &st.h_logits.as_f32_mut()[..self.cfg.vocab], st.pos)?;
         }
@@ -9915,7 +9966,7 @@ mod tests {
             dv: 64,
             dense_inter: 256,
             moe_inter: 256,
-            shared_inter: 256,
+            shared_inter: 128, // The packed gate/up pair shares the dense_inter-wide scratch.
             num_experts: 16,
             top_k: 4,
             routed_scale: 2.5,
@@ -10101,6 +10152,7 @@ mod tests {
         let model = Glm53Model {
             patch_sha256: None,
             wsp_probe_dir: None,
+            wsp_probe_moe_rows: 0,
             cfg,
             ctx: Arc::clone(ctx),
             compute_stream,
@@ -10203,6 +10255,64 @@ mod tests {
         let expected = format!("{base}:wpat={}", "ab".repeat(32));
         assert_eq!(glm_prefix_fingerprint(base.into(), Some([0xab; 32])), fnv1a_u64(expected.as_bytes()));
         assert_ne!(glm_prefix_fingerprint(base.into(), Some([0; 32])), fnv1a_u64(base.as_bytes()));
+    }
+
+    #[test]
+    fn gpu_wsp_glm53_moe_rows_eager_and_streaming() {
+        use crate::wsp_probe::tests::TempDir;
+        let ctx = CudaContext::new(0).unwrap();
+        let (mut model, _pack) = build_synthetic_model(&ctx);
+        let cfg = model.cfg;
+        let dir = TempDir::new("glm-moe");
+        let file = dir.0.join("probe_moe.safetensors");
+        let tokens: Vec<_> = (1..52).collect();
+        model.set_wsp_probe(Some(dir.0.clone())).unwrap();
+        let mut reference = Vec::new();
+        for (batch, limit) in [(0, 0), (0, usize::MAX), (32, 51), (64, 51), (0, 37), (32, 37)] {
+            model.set_wsp_probe_moe_rows(limit).unwrap();
+            let mut st = Glm53State::alloc(&ctx, &model.compute_stream, &cfg, 128, 16, batch, false, false).unwrap();
+            model.forward_prefill(&mut st, &tokens).unwrap();
+            if limit == 0 {
+                assert!(!file.exists());
+                continue;
+            }
+            let idx = SafetensorsIndex::open_file(&file).unwrap();
+            assert_eq!(SafetensorsIndex::open_dir(&dir.0).err().unwrap().kind(), std::io::ErrorKind::NotFound);
+            let take = limit.min(tokens.len());
+            for (i, (name, shape)) in [
+                ("shared_act", vec![cfg.moe_layers(), take, cfg.shared_inter]),
+                ("moe_branch", vec![cfg.moe_layers(), take, cfg.hidden]),
+                ("final_hidden", vec![take, cfg.hidden]),
+            ].into_iter().enumerate() {
+                let loc = idx.get(name).unwrap();
+                assert_eq!(loc.dtype, "BF16");
+                assert_eq!(loc.shape, shape);
+                let data = idx.read_vec(name).unwrap();
+                let width = shape.last().unwrap() * 2;
+                assert!(data.chunks_exact(2).all(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7f80 != 0x7f80));
+                assert!(data.chunks_exact(width).all(|row| row.iter().any(|&x| x != 0)));
+                if batch == 0 && take == tokens.len() {
+                    reference.push(data);
+                    continue;
+                }
+                for (layer, rows) in data.chunks_exact(take * width).enumerate() {
+                    let start = layer * tokens.len() * width;
+                    assert!(rows == &reference[i][start..][..rows.len()], "{name} layer {layer}, batch {batch}, take {take}");
+                }
+            }
+            if take == tokens.len() {
+                let stream = &model.compute_stream;
+                let (buf, rows) = st.pf.as_ref().map_or((&st.branch, st.max_rows), |pf| (&pf.branch, pf.max_rows));
+                let tail = (take - 1) % rows + 1;
+                let values = crate::weight_patch::read_f32(stream, buf.ptr(), tail * cfg.hidden).unwrap();
+                let bits: Vec<_> = values.into_iter().flat_map(|x| f32_to_bf16(x).to_le_bytes()).collect();
+                assert!(reference[1].ends_with(&bits));
+                let tile = (tail - 1) % st.max_rows + 1;
+                assert!(reference[0].ends_with(&download_bytes(stream, &st.mlp_act)[..tile * cfg.shared_inter * 2]));
+                assert!(reference[2].ends_with(&download_bytes(stream, &st.final_hidden)[..cfg.hidden * 2]));
+            }
+            std::fs::remove_file(&file).unwrap();
+        }
     }
 
     #[test]

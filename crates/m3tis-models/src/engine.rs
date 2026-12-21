@@ -496,6 +496,13 @@ pub struct SharedPrefixBatchResult {
 /// Each implementation owns both its model weights and its mutable sequence/KV state so
 /// callers (`m3tis serve`, CLI commands) never pass paired `(model, state)` handles around.
 pub trait InferenceEngine {
+    fn set_wsp_probe_moe_rows(&mut self, rows: usize) -> Result<(), Box<dyn Error>> {
+        if rows > 0 {
+            return Err(format!("--wsp-probe-moe-rows is unsupported for {}", self.arch().as_str()).into());
+        }
+        Ok(())
+    }
+
     fn set_wsp_probe(&mut self, out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
         if out_dir.is_some() {
             return Err(format!("--wsp-probe is unsupported for {}", self.arch().as_str()).into());
@@ -742,6 +749,10 @@ impl Glm53Engine {
 }
 
 impl InferenceEngine for Glm53Engine {
+    fn set_wsp_probe_moe_rows(&mut self, rows: usize) -> Result<(), Box<dyn Error>> {
+        self.model.set_wsp_probe_moe_rows(rows)
+    }
+
     fn set_wsp_probe(&mut self, out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
         self.model.set_wsp_probe(out_dir)
     }

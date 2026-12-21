@@ -145,6 +145,7 @@ fn print_usage() {
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--weight-patch <patch.safetensors>] [--wsp-probe <dir>] (use --max-tokens 0 for prefill only)");
+    eprintln!("      [--wsp-probe-moe-rows <N>] capture the first N prompt rows with --wsp-probe (GLM-5.3 only, default 0)");
     eprintln!("      [--ram-gib 10] [--vram-gib <f>] [--prewarm | --no-prewarm] [--prewarm-ram | --no-prewarm-ram]");
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-budget 0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--batch 1..=8] [--temp 0.0] [--suffixes \"a|b\"] [--warm-runs 1] [--save-zipf <path>]");
@@ -493,6 +494,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--weight-cache-max-gib",
     "--weight-patch",
     "--wsp-probe",
+    "--wsp-probe-moe-rows",
     "--zero-stall",
     "--zero-stall-mass",
     "--zipf",
@@ -1345,6 +1347,10 @@ fn cmd_patch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Milestone 3A/3B end-to-end GLM-5.3-Flash 320B-A18B forward & decode verification on RTX 3090.
 fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let moe_rows: usize = parse_flag_checked(args, "--wsp-probe-moe-rows", 0)?;
+    if moe_rows > 0 && !has_flag(args, "--wsp-probe") {
+        return Err("--wsp-probe-moe-rows requires --wsp-probe".into());
+    }
     let (kv_offload_mib, kv_offload_dir) = parse_kv_offload(args)?;
     let resolved = registry::resolve_model_target_no_build(args)?;
     let (ckpt_dir, pack_path) = (resolved.ckpt_dir, resolved.pack_path);
@@ -1376,6 +1382,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         None
     };
     let arch = detect_model_arch(&ckpt_dir)?;
+    if moe_rows > 0 && arch != ModelArch::Glm5Next {
+        return Err(format!("--wsp-probe-moe-rows is unsupported for {}", arch.as_str()).into());
+    }
     if kv_offload_mib > 0 && !arch.is_qwen4() {
         return Err("--kv-offload-mib is supported by Qwen4 models".into());
     }
@@ -1777,6 +1786,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     {
         let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
         engine.set_wsp_probe(probe)?;
+        engine.set_wsp_probe_moe_rows(moe_rows)?;
         let ls = engine.load_summary().clone();
         let (free1, _) = ctx.mem_info()?;
         let eff_max_drafts = if load_opts.solospec_dir.is_some() {
@@ -2573,11 +2583,18 @@ fn cmd_pi(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn reject_probe_flags(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    for flag in ["--wsp-probe", "--wsp-probe-moe-rows"] {
+        if has_flag(args, flag) {
+            return Err(format!("{flag} is available on forward-check only").into());
+        }
+    }
+    Ok(())
+}
+
 /// OpenAI-compatible HTTP/1.1 + SSE server (`m3tis serve` / `m3tis run`).
 fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if has_flag(args, "--wsp-probe") {
-        return Err("--wsp-probe is available on forward-check only".into());
-    }
+    reject_probe_flags(args)?;
     let (kv_offload_mib, kv_offload_dir) = parse_kv_offload(args)?;
     let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
     let drafter = DrafterChoice::from_args(args, m3tis_models::qwen4_exp::mtp_enabled())?;
@@ -3111,9 +3128,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // Validate URL scheme and forwarded MoE routing flags eagerly before starting the ACP transport.
     let (norm_url, _, _) = m3tis_acp::daemon::parse_http_base_url(&server_url)?;
     let _ = parse_moe_routing_opts(&extra_serve_args)?;
-    if has_flag(&extra_serve_args, "--wsp-probe") {
-        return Err("--wsp-probe is available on forward-check only".into());
-    }
+    reject_probe_flags(&extra_serve_args)?;
     optional_path(&extra_serve_args, "--weight-patch")?;
 
     // Real serving-path prerequisite check run before stopping a healthy running daemon (S7).
@@ -3310,12 +3325,18 @@ mod tests {
         assert_eq!(optional_path(&args, "--wsp-probe").unwrap(), Some("out".into()));
         assert_eq!(optional_path(&[], "--weight-patch").unwrap(), None);
         for flag in ["--weight-patch", "--wsp-probe"] {
-            for value in ["", "--max-tokens", "--weight-patch", "--wsp-probe"] {
+            for value in ["", "--max-tokens", "--weight-patch", "--wsp-probe", "--wsp-probe-moe-rows"] {
                 assert!(optional_path(&s(&[flag, value]), flag).is_err());
             }
             assert!(optional_path(&s(&[flag]), flag).is_err());
         }
         assert!(cmd_patch(&s(&["unknown", "x"])).is_err());
+        let rows = s(&["--wsp-probe-moe-rows", "2"]);
+        assert!(cmd_forward_check(&rows).unwrap_err().to_string().contains("requires --wsp-probe"));
+        for auto_pull in [false, true] {
+            assert!(cmd_serve(&rows, auto_pull).unwrap_err().to_string().contains("forward-check only"));
+        }
+        assert!(cmd_acp(&s(&["--", "--wsp-probe-moe-rows", "0"])).unwrap_err().to_string().contains("forward-check only"));
     }
 
     #[test]
