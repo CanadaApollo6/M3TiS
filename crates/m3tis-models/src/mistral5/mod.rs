@@ -72,6 +72,10 @@ pub struct Mistral5Engine {
     pub(super) exclusive_staged_dispatches: usize,
     #[cfg(test)]
     pub(super) exclusive_overflow_dispatches: usize,
+    #[cfg(test)]
+    pub(super) layer_major_batches: usize,
+    #[cfg(test)]
+    pub(super) mtp_moe_dispatches: usize,
     pub(crate) expert_half_ns: Vec<i32>,
     scratch: Scratch,
     route_io: RouteIo,
@@ -81,6 +85,7 @@ pub struct Mistral5Engine {
     host_emb: Vec<u16>,
     fwd_opts: ForwardOpts,
     chunk_rows: usize,
+    prefill_batch: usize,
     summary: LoadSummary,
     pub(super) reap_profile: Option<ReapProfile>,
     pub(super) reap_bufs: Option<(DeviceBuf, DeviceBuf)>,
@@ -195,6 +200,7 @@ impl Mistral5Engine {
             .max_chunk_rows
             .clamp(MTP_MAX_VERIFY, PREFILL_CHUNK_MAX)
             .min(max_ctx);
+        let prefill_batch = opts.prefill_batch.min(max_ctx).max(chunk_rows);
         let scratch = Scratch::new(ctx, &cfg, max_ctx, chunk_rows)?;
         let route_io = RouteIo::new(ctx, chunk_rows, cfg.num_experts_per_tok, catalog.layers)?;
         let (free_after_state, _) = ctx.mem_info()?;
@@ -298,6 +304,10 @@ impl Mistral5Engine {
             exclusive_staged_dispatches: 0,
             #[cfg(test)]
             exclusive_overflow_dispatches: 0,
+            #[cfg(test)]
+            layer_major_batches: 0,
+            #[cfg(test)]
+            mtp_moe_dispatches: 0,
             expert_half_ns,
             scratch,
             route_io,
@@ -307,6 +317,7 @@ impl Mistral5Engine {
             host_emb: Vec::with_capacity(chunk_rows * cfg.dim),
             fwd_opts: ForwardOpts::default(),
             chunk_rows,
+            prefill_batch,
             summary,
             reap_profile: None,
             reap_bufs: None,
@@ -2355,6 +2366,230 @@ mod tests {
                 out_excl_mtp.generated_tokens, out_ref.generated_tokens,
                 "overflowing exclusive depth=3 MTP must match all-VRAM bit-for-bit"
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn gpu_mistral5_layer_major_prefill_matches_chunked_nano_flash_and_reap() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+
+        let dump_state_bytes = |eng: &Mistral5Engine| -> (usize, Option<usize>, Vec<u8>) {
+            let mut out = Vec::new();
+            let mut push_prefix = |buf: &m3tis_cuda::DeviceBuf, len: usize| {
+                if len == 0 {
+                    return;
+                }
+                let mut tmp = vec![0u8; len];
+                unsafe {
+                    eng.stream
+                        .dtoh_async(tmp.as_mut_ptr(), buf.ptr(), len)
+                        .unwrap();
+                }
+                eng.stream.synchronize().unwrap();
+                out.extend_from_slice(&tmp);
+            };
+            let max_ctx = eng.state.max_ctx;
+            let trunk_pos = eng.state.pos;
+            for g in &eng.state.gdp_layers {
+                push_prefix(&g.conv_state, g.conv_state.len());
+                push_prefix(&g.ssm_state, g.ssm_state.len());
+            }
+            for d in &eng.state.dsa_layers {
+                let kv_row = d.kv_cache.len() / max_ctx;
+                let idx_row = d.idx_k_cache.len() / max_ctx;
+                push_prefix(&d.kv_cache, trunk_pos * kv_row);
+                push_prefix(&d.idx_k_cache, trunk_pos * idx_row);
+            }
+            let mtp_pos = eng.state.mtp.as_ref().map(|m| m.pos);
+            if let Some(m) = &eng.state.mtp {
+                let kv_row = m.dsa.kv_cache.len() / max_ctx;
+                let idx_row = m.dsa.idx_k_cache.len() / max_ctx;
+                push_prefix(&m.dsa.kv_cache, m.pos * kv_row);
+                push_prefix(&m.dsa.idx_k_cache, m.pos * idx_row);
+                push_prefix(&m.last_h, m.last_h.len());
+            }
+            push_prefix(&eng.state.last_h, eng.state.last_h.len());
+            push_prefix(&eng.state.last_logits, eng.state.last_logits.len());
+            (trunk_pos, mtp_pos, out)
+        };
+
+        for flash_mode in [false, true] {
+            let tag = if flash_mode { "lm_flash" } else { "lm_nano" };
+            let dir = temp_dir(tag);
+            let (ckpt, pack) = write_synthetic_mistral5_with_experts(&dir, flash_mode, 32, 2);
+            let wcache = dir.join("wcache");
+
+            // 44-token prompt (> dsa_topk=4, spans >5 tiles of max_chunk_rows=8 and exercises
+            // wave route-cap splitting + single-expert overflow_mid reallocation).
+            let prompt: Vec<i32> = (0..44).map(|i| ((i * 37 + 13) % 240 + 1) as i32).collect();
+            let req_prefill = GenerateRequest {
+                prompt_tokens: &prompt,
+                max_tokens: 0,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 19,
+                fwd_opts: ForwardOpts::default(),
+                vision_spans: &[],
+            };
+            let req_serial = GenerateRequest {
+                max_tokens: 12,
+                ..req_prefill
+            };
+            let req_mtp = GenerateRequest {
+                max_drafts: 3,
+                ..req_serial
+            };
+
+            let chunked_opts = LoadOptions {
+                vram_gib: Some(0.0001),
+                ram_gib: 0.0001,
+                max_ctx: 128,
+                max_chunk_rows: 8,
+                prefill_batch: 8,
+                weight_cache_dir: Some(wcache.clone()),
+                ..LoadOptions::default()
+            };
+            let mut eng_chunk = Mistral5Engine::load(&ctx, &ckpt, &pack, &chunked_opts).unwrap();
+            let pre_bytes_chunk = eng_chunk.pool.stats.disk_bytes;
+            let _ = eng_chunk.generate_stream(&req_prefill, &mut |_| true).unwrap();
+            let read_chunk = eng_chunk.pool.stats.disk_bytes - pre_bytes_chunk;
+            let state_chunk = dump_state_bytes(&eng_chunk);
+            let out_chunk = eng_chunk.generate_stream(&req_serial, &mut |_| true).unwrap();
+
+            // S1 + S2 + S3: test both aligned (`32`) and unaligned (`20` -> rounded down to `16`)
+            // layer-major batch sizes; assert 0-byte trunk+MTP state parity and 0 MTP expert reads.
+            for want_batch in [32usize, 20usize] {
+                let lm_opts = LoadOptions {
+                    vram_gib: Some(0.0001),
+                    ram_gib: 0.0001,
+                    max_ctx: 128,
+                    max_chunk_rows: 8,
+                    prefill_batch: want_batch,
+                    weight_cache_dir: Some(wcache.clone()),
+                    ..LoadOptions::default()
+                };
+                let mut eng_lm = Mistral5Engine::load(&ctx, &ckpt, &pack, &lm_opts).unwrap();
+                let pre_bytes_lm = eng_lm.pool.stats.disk_bytes;
+                let _ = eng_lm.generate_stream(&req_prefill, &mut |_| true).unwrap();
+                let read_lm = eng_lm.pool.stats.disk_bytes - pre_bytes_lm;
+                let state_lm = dump_state_bytes(&eng_lm);
+
+                // S3 + S8: final MTP FFN/MoE is skipped during non-calibrating prefill catch-up
+                // (counts every MTP MoE invocation, including 1-row demand dispatches).
+                assert_eq!(
+                    eng_lm.mtp_moe_dispatches, 0,
+                    "{tag} B={want_batch}: non-calibrating prefill must not invoke final MTP MoE"
+                );
+                assert!(
+                    eng_lm.layer_major_batches >= 1,
+                    "{tag} B={want_batch}: expected layer-major prefill, got {}",
+                    eng_lm.layer_major_batches
+                );
+                assert!(
+                    read_lm < read_chunk,
+                    "{tag} B={want_batch}: layer-major prefill must read fewer disk bytes ({read_lm} vs {read_chunk})"
+                );
+                assert_eq!(
+                    state_lm, state_chunk,
+                    "{tag} B={want_batch}: trunk GDP/DSA + MTP KV/indexer/logits state must match chunked prefill byte-for-byte"
+                );
+
+                let out_lm_serial = eng_lm.generate_stream(&req_serial, &mut |_| true).unwrap();
+                let out_lm_mtp = eng_lm.generate_stream(&req_mtp, &mut |_| true).unwrap();
+                assert_eq!(
+                    out_lm_serial.generated_tokens, out_chunk.generated_tokens,
+                    "{tag} B={want_batch}: layer-major serial decode must match chunked prefill bit-for-bit"
+                );
+                assert_eq!(
+                    out_lm_mtp.generated_tokens, out_chunk.generated_tokens,
+                    "{tag} B={want_batch}: layer-major depth=3 MTP must match chunked prefill bit-for-bit"
+                );
+            }
+
+            // S5: prompt shorter than `prefill_batch` with an unaligned tail (`15` tokens, `chunk=8`,
+            // `prefill_batch=32`) must execute in ONE layer-major batch rather than falling back to chunked.
+            {
+                let short_prompt: Vec<i32> = prompt[..15].to_vec();
+                let req_short = GenerateRequest {
+                    prompt_tokens: &short_prompt,
+                    ..req_prefill
+                };
+                let mut eng_short_chunk = Mistral5Engine::load(&ctx, &ckpt, &pack, &chunked_opts).unwrap();
+                let pre_c = eng_short_chunk.pool.stats.disk_bytes;
+                let _ = eng_short_chunk.generate_stream(&req_short, &mut |_| true).unwrap();
+                let read_c = eng_short_chunk.pool.stats.disk_bytes - pre_c;
+                let st_c = dump_state_bytes(&eng_short_chunk);
+
+                let lm_short_opts = LoadOptions {
+                    vram_gib: Some(0.0001),
+                    ram_gib: 0.0001,
+                    max_ctx: 128,
+                    max_chunk_rows: 8,
+                    prefill_batch: 32,
+                    weight_cache_dir: Some(wcache.clone()),
+                    ..LoadOptions::default()
+                };
+                let mut eng_short_lm = Mistral5Engine::load(&ctx, &ckpt, &pack, &lm_short_opts).unwrap();
+                let pre_l = eng_short_lm.pool.stats.disk_bytes;
+                let _ = eng_short_lm.generate_stream(&req_short, &mut |_| true).unwrap();
+                let read_l = eng_short_lm.pool.stats.disk_bytes - pre_l;
+                let st_l = dump_state_bytes(&eng_short_lm);
+
+                assert_eq!(
+                    eng_short_lm.layer_major_batches, 1,
+                    "{tag}: 15-token prompt with chunk=8, B=32 must run in 1 layer-major batch"
+                );
+                assert_eq!(eng_short_lm.mtp_moe_dispatches, 0);
+                assert!(
+                    read_l < read_c,
+                    "{tag}: single-batch unaligned prompt must read fewer bytes ({read_l} vs {read_c})"
+                );
+                assert_eq!(st_l, st_c, "{tag}: single-batch unaligned live state must match byte-for-byte");
+            }
+
+            // REAP calibration parity between chunk-major and layer-major prefill
+            let lm_opts = LoadOptions {
+                vram_gib: Some(0.0001),
+                ram_gib: 0.0001,
+                max_ctx: 128,
+                max_chunk_rows: 8,
+                prefill_batch: 32,
+                weight_cache_dir: Some(wcache.clone()),
+                ..LoadOptions::default()
+            };
+            let mut eng_lm = Mistral5Engine::load(&ctx, &ckpt, &pack, &lm_opts).unwrap();
+
+            eng_chunk.set_reap_calibration(true).unwrap();
+            let _ = eng_chunk.generate_stream(&req_prefill, &mut |_| true).unwrap();
+            let prof_chunk = eng_chunk.take_reap_profile().unwrap();
+
+            eng_lm.set_reap_calibration(true).unwrap();
+            let _ = eng_lm.generate_stream(&req_prefill, &mut |_| true).unwrap();
+            let prof_lm = eng_lm.take_reap_profile().unwrap();
+
+            assert_eq!(prof_lm.total_tokens, prof_chunk.total_tokens);
+            assert_eq!(prof_lm.stats.len(), prof_chunk.stats.len());
+            for (k, (a, b)) in prof_lm.stats.iter().zip(prof_chunk.stats.iter()).enumerate() {
+                assert_eq!(a.count, b.count, "{tag}: expert {k} count mismatch");
+                let sa = a.score(m3tis_format::reap::ReapMetric::Reap);
+                let sb = b.score(m3tis_format::reap::ReapMetric::Reap);
+                let d_score = (sa - sb).abs();
+                assert!(
+                    d_score <= 1e-4,
+                    "{tag}: expert {k} reap_score drift {d_score} ({sa} vs {sb})"
+                );
+                let d_max = (a.max_activation - b.max_activation).abs();
+                assert!(
+                    d_max <= 1e-4,
+                    "{tag}: expert {k} max_activation drift {d_max} ({} vs {})",
+                    a.max_activation,
+                    b.max_activation
+                );
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

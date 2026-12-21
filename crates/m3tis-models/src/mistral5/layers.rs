@@ -214,6 +214,63 @@ impl RouteIo {
     }
 }
 
+/// Ephemeral GPU staging buffers allocated only for the duration of a layer-major prefill
+/// (`tokens.len() > chunk_rows && prefill_batch > chunk_rows`) and dropped before decode starts.
+struct LayerMajorBufs {
+    batch_cap: usize,
+    latent_in: DeviceBuf,
+    latent_out: DeviceBuf,
+    expert_out: DeviceBuf,
+    expert_tokens: DeviceBuf,
+    expert_weights: DeviceBuf,
+    expert_inverse: DeviceBuf,
+    overflow_mid: Option<DeviceBuf>,
+}
+
+impl LayerMajorBufs {
+    /// Reserve at least 256 MiB of free VRAM beyond the temporary batch + worst-case single-expert
+    /// overflow `mid` buffer, shrinking `batch_cap` if needed (returns `None` when `<= chunk_rows`).
+    fn alloc_for_vram(
+        ctx: &Arc<CudaContext>,
+        tokens_len: usize,
+        prefill_batch: usize,
+        chunk_rows: usize,
+        lat: usize,
+        topk: usize,
+        exp_h: usize,
+    ) -> Result<Option<Self>> {
+        if tokens_len <= chunk_rows || prefill_batch <= chunk_rows {
+            return Ok(None);
+        }
+        let (free_vram, _) = ctx.mem_info()?;
+        let reserve = 256usize << 20;
+        let per_tok = 2 * lat * 2 + topk * (lat * 2 + 12) + exp_h * 2;
+        let max_by_vram = free_vram.saturating_sub(reserve) / per_tok.max(1);
+        let cap_limit = prefill_batch.min(max_by_vram);
+        // If the entire prompt fits in one batch, run it unsplit; otherwise round non-final
+        // batches down to whole `chunk_rows` tiles to preserve exact trunk tile boundaries.
+        let batch_cap = if tokens_len <= cap_limit {
+            tokens_len
+        } else {
+            (cap_limit / chunk_rows) * chunk_rows
+        };
+        if batch_cap <= chunk_rows {
+            return Ok(None);
+        }
+        let routes = batch_cap * topk;
+        Ok(Some(Self {
+            batch_cap,
+            latent_in: ctx.alloc_device(batch_cap * lat * 2)?,
+            latent_out: ctx.alloc_device(batch_cap * lat * 2)?,
+            expert_out: ctx.alloc_device(routes * lat * 2)?,
+            expert_tokens: ctx.alloc_device(routes * 4)?,
+            expert_weights: ctx.alloc_device(routes * 4)?,
+            expert_inverse: ctx.alloc_device(routes * 4)?,
+            overflow_mid: None,
+        }))
+    }
+}
+
 fn upload_slice<T>(stream: &Stream, dst: &DeviceBuf, vals: &[T]) -> Result<()> {
     let bytes = std::mem::size_of_val(vals);
     if bytes == 0 {
@@ -301,6 +358,140 @@ impl Mistral5Engine {
 
         let chunk = self.chunk_rows;
         let has_mtp = self.weights.mtp.is_some() && self.state.mtp.is_some();
+        let trace_layers = std::env::var("M3TIS_MISTRAL5_TRACE_LAYERS").as_deref() == Ok("1");
+        if !trace_layers && tokens.len() > chunk && self.prefill_batch > chunk {
+            if let Some(mut lm_bufs) = LayerMajorBufs::alloc_for_vram(
+                &self.ctx,
+                tokens.len(),
+                self.prefill_batch,
+                chunk,
+                self.cfg.expert_latent_dim,
+                self.cfg.num_experts_per_tok,
+                self.cfg.expert_hidden_dim,
+            )? {
+                let d = self.cfg.dim;
+                let ns = self.cfg.num_residuals;
+                let mut streams_host = vec![0u16; lm_bufs.batch_cap * ns * d];
+                let mut h_final_host = has_mtp.then(|| vec![0u16; lm_bufs.batch_cap * d]);
+                let mut cursor = 0usize;
+                while cursor < tokens.len() {
+                    let b = lm_bufs.batch_cap.min(tokens.len() - cursor);
+                    let slice = &tokens[cursor..cursor + b];
+                    let start_pos = self.state.pos;
+                    let is_last_batch = cursor + b == tokens.len();
+
+                    if b <= chunk {
+                        self.run_prefill_chunk_with_mtp(
+                            slice,
+                            start_pos,
+                            vision_spans,
+                            is_last_batch,
+                            has_mtp,
+                        )?;
+                    } else {
+                        #[cfg(test)]
+                        {
+                            self.layer_major_batches += 1;
+                        }
+                        self.pool.pf_begin(&self.stream)?;
+                        let h_slice = h_final_host.as_deref_mut().map(|v| &mut v[..b * d]);
+                        let run = self.run_trunk_layer_major_batch(
+                            slice,
+                            start_pos,
+                            vision_spans,
+                            is_last_batch,
+                            &mut streams_host[..b * ns * d],
+                            h_slice,
+                            &mut lm_bufs,
+                        );
+                        if run.is_err() {
+                            let _ = self.pool.pf_reap_nvme_wave();
+                        }
+                        let drained = self.pool.pf_end();
+                        run?;
+                        drained?;
+
+                        if let Some(h_host) = h_final_host.as_deref() {
+                            let h_batch = &h_host[..b * d];
+                            // Preserve exact per-tile `1 + (n - 1)` MTP catch-up boundaries so
+                            // MTP KV and indexer caches match chunked prefill byte-for-byte.
+                            let mut t0 = 0usize;
+                            while t0 < b {
+                                let n = chunk.min(b - t0);
+                                let tile_start = start_pos + t0;
+                                let tile_slice = &slice[t0..t0 + n];
+                                let mtp_pos = self.state.mtp.as_ref().unwrap().pos;
+                                if tile_start > 0 && mtp_pos == tile_start - 1 {
+                                    self.upload_embeddings(
+                                        &tile_slice[..1],
+                                        tile_start,
+                                        vision_spans,
+                                        self.scratch.mtp_emb.ptr(),
+                                    )?;
+                                    let prev_h = if t0 == 0 {
+                                        self.state.mtp.as_ref().unwrap().last_h.ptr()
+                                    } else {
+                                        unsafe {
+                                            self.stream.htod_async(
+                                                self.scratch.mtp_h_in.ptr(),
+                                                h_batch[(t0 - 1) * d..t0 * d].as_ptr() as *const u8,
+                                                d * 2,
+                                            )?;
+                                        }
+                                        self.stream.synchronize()?;
+                                        self.scratch.mtp_h_in.ptr()
+                                    };
+                                    self.run_mtp_rows_inner(
+                                        1,
+                                        tile_start - 1,
+                                        self.scratch.mtp_emb.ptr(),
+                                        prev_h,
+                                        false,
+                                        true,
+                                    )?;
+                                }
+                                if n > 1 && self.state.mtp.as_ref().unwrap().pos == tile_start {
+                                    self.upload_embeddings(
+                                        &tile_slice[1..n],
+                                        tile_start + 1,
+                                        vision_spans,
+                                        self.scratch.mtp_emb.ptr(),
+                                    )?;
+                                    unsafe {
+                                        self.stream.htod_async(
+                                            self.scratch.mtp_h_in.ptr(),
+                                            h_batch[t0 * d..(t0 + n - 1) * d].as_ptr() as *const u8,
+                                            (n - 1) * d * 2,
+                                        )?;
+                                    }
+                                    self.stream.synchronize()?;
+                                    self.run_mtp_rows_inner(
+                                        n - 1,
+                                        tile_start,
+                                        self.scratch.mtp_emb.ptr(),
+                                        self.scratch.mtp_h_in.ptr(),
+                                        false,
+                                        true,
+                                    )?;
+                                }
+                                t0 += n;
+                            }
+                            let dst_last_h = self.state.mtp.as_ref().unwrap().last_h.ptr();
+                            self.stream
+                                .dtod_async(dst_last_h, self.state.last_h.ptr(), d * 2)?;
+                        }
+                    }
+
+                    self.state.pos += b;
+                    self.state.prefix_tokens.extend_from_slice(slice);
+                    cursor += b;
+                }
+                self.state.has_logits = true;
+                self.stream.synchronize()?;
+                return Ok(());
+            }
+        }
+
         let mut cursor = 0usize;
         while cursor < tokens.len() {
             let n = chunk.min(tokens.len() - cursor);
@@ -308,73 +499,13 @@ impl Mistral5Engine {
             let start_pos = self.state.pos;
             let is_last_chunk = cursor + n == tokens.len();
 
-            // Run trunk chunk
-            self.pool.pf_begin(&self.stream)?;
-            let run = self.run_trunk_chunk(
+            self.run_prefill_chunk_with_mtp(
                 slice,
                 start_pos,
                 vision_spans,
-                false,
-                false,
                 is_last_chunk,
-            );
-            if run.is_err() {
-                let _ = self.pool.pf_reap_nvme_wave();
-            }
-            let drained = self.pool.pf_end();
-            run?;
-            drained?;
-
-            // Save final token's `h_final` into `state.last_h` BEFORE MTP touches any scratch buffer.
-            let d = self.cfg.dim;
-            self.stream.dtod_async(
-                self.state.last_h.ptr(),
-                self.scratch.x_attn.at((n - 1) * d * 2),
-                d * 2,
+                has_mtp,
             )?;
-
-            // MTP prefill catch-up: for each chunk of trunk outputs `h[start_pos..start_pos+n]`:
-            // - If `start_pos > 0` and `mtp.pos == start_pos - 1`, pair `(emb(tok[start_pos]), prev_last_h)` at mtp pos `start_pos - 1`.
-            // - For `i in 0..n-1`, pair `(emb(tok[start_pos + i + 1]), h[start_pos + i])` at mtp pos `start_pos + i`.
-            // - Update `mtp.last_h = state.last_h` (`h[start_pos + n - 1]`).
-            if has_mtp {
-                let h_chunk_bytes = n * d * 2;
-                self.stream.dtod_async(
-                    self.scratch.mtp_h_in.ptr(),
-                    self.scratch.x_attn.ptr(),
-                    h_chunk_bytes,
-                )?;
-
-                let mtp_pos = self.state.mtp.as_ref().unwrap().pos;
-                if start_pos > 0 && mtp_pos == start_pos - 1 {
-                    self.upload_embeddings(
-                        &slice[..1],
-                        start_pos,
-                        vision_spans,
-                        self.scratch.mtp_emb.ptr(),
-                    )?;
-                    let prev_h = self.state.mtp.as_ref().unwrap().last_h.ptr();
-                    self.run_mtp_rows(1, start_pos - 1, self.scratch.mtp_emb.ptr(), prev_h, false)?;
-                }
-                if n > 1 && self.state.mtp.as_ref().unwrap().pos == start_pos {
-                    self.upload_embeddings(
-                        &slice[1..n],
-                        start_pos + 1,
-                        vision_spans,
-                        self.scratch.mtp_emb.ptr(),
-                    )?;
-                    self.run_mtp_rows(
-                        n - 1,
-                        start_pos,
-                        self.scratch.mtp_emb.ptr(),
-                        self.scratch.mtp_h_in.ptr(),
-                        false,
-                    )?;
-                }
-                let dst_last_h = self.state.mtp.as_ref().unwrap().last_h.ptr();
-                self.stream
-                    .dtod_async(dst_last_h, self.state.last_h.ptr(), d * 2)?;
-            }
 
             self.state.pos += n;
             self.state.prefix_tokens.extend_from_slice(slice);
@@ -382,6 +513,87 @@ impl Mistral5Engine {
         }
         self.state.has_logits = true;
         self.stream.synchronize()?;
+        Ok(())
+    }
+
+    fn run_prefill_chunk_with_mtp(
+        &mut self,
+        slice: &[i32],
+        start_pos: usize,
+        vision_spans: &[VisionEmbedSpan<'_>],
+        is_last_chunk: bool,
+        has_mtp: bool,
+    ) -> Result<()> {
+        let n = slice.len();
+        self.pool.pf_begin(&self.stream)?;
+        let run = self.run_trunk_chunk(
+            slice,
+            start_pos,
+            vision_spans,
+            false,
+            false,
+            is_last_chunk,
+        );
+        if run.is_err() {
+            let _ = self.pool.pf_reap_nvme_wave();
+        }
+        let drained = self.pool.pf_end();
+        run?;
+        drained?;
+
+        let d = self.cfg.dim;
+        self.stream.dtod_async(
+            self.state.last_h.ptr(),
+            self.scratch.x_attn.at((n - 1) * d * 2),
+            d * 2,
+        )?;
+
+        if has_mtp {
+            let h_chunk_bytes = n * d * 2;
+            self.stream.dtod_async(
+                self.scratch.mtp_h_in.ptr(),
+                self.scratch.x_attn.ptr(),
+                h_chunk_bytes,
+            )?;
+
+            let mtp_pos = self.state.mtp.as_ref().unwrap().pos;
+            if start_pos > 0 && mtp_pos == start_pos - 1 {
+                self.upload_embeddings(
+                    &slice[..1],
+                    start_pos,
+                    vision_spans,
+                    self.scratch.mtp_emb.ptr(),
+                )?;
+                let prev_h = self.state.mtp.as_ref().unwrap().last_h.ptr();
+                self.run_mtp_rows_inner(
+                    1,
+                    start_pos - 1,
+                    self.scratch.mtp_emb.ptr(),
+                    prev_h,
+                    false,
+                    true,
+                )?;
+            }
+            if n > 1 && self.state.mtp.as_ref().unwrap().pos == start_pos {
+                self.upload_embeddings(
+                    &slice[1..n],
+                    start_pos + 1,
+                    vision_spans,
+                    self.scratch.mtp_emb.ptr(),
+                )?;
+                self.run_mtp_rows_inner(
+                    n - 1,
+                    start_pos,
+                    self.scratch.mtp_emb.ptr(),
+                    self.scratch.mtp_h_in.ptr(),
+                    false,
+                    true,
+                )?;
+            }
+            let dst_last_h = self.state.mtp.as_ref().unwrap().last_h.ptr();
+            self.stream
+                .dtod_async(dst_last_h, self.state.last_h.ptr(), d * 2)?;
+        }
         Ok(())
     }
 
@@ -440,6 +652,18 @@ impl Mistral5Engine {
         h_ptr: CuDevicePtr,
         compute_logits: bool,
     ) -> Result<()> {
+        self.run_mtp_rows_inner(rows, start_pos, emb_ptr, h_ptr, compute_logits, false)
+    }
+
+    fn run_mtp_rows_inner(
+        &mut self,
+        rows: usize,
+        start_pos: usize,
+        emb_ptr: CuDevicePtr,
+        h_ptr: CuDevicePtr,
+        compute_logits: bool,
+        skip_unused_final_ffn: bool,
+    ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
@@ -482,7 +706,12 @@ impl Mistral5Engine {
 
         // 2. Single-stream MTP decoder layer(s)
         let n_layers = self.weights.mtp.as_ref().unwrap().layers.len();
+        let mut skipped_final = false;
         for layer_idx in 0..n_layers {
+            let skip_final_ffn = skip_unused_final_ffn
+                && !compute_logits
+                && layer_idx + 1 == n_layers
+                && self.reap_profile.is_none();
             // Attention norm: normed_attn = rmsnorm(mtp_res, attn_norm)
             {
                 let mtp_w = self.weights.mtp.as_ref().unwrap();
@@ -499,7 +728,8 @@ impl Mistral5Engine {
                     eps,
                 )?;
                 // If shortcut_moe, compute `x_moe_pre = rmsnorm(mtp_res, shortcut_pre_norm)` BEFORE attn updates `mtp_res`!
-                if let Some(moe) = &lw.moe
+                if !skip_final_ffn
+                    && let Some(moe) = &lw.moe
                     && let Some(snorm) = &moe.shortcut_pre_norm
                 {
                     self.glm.rmsnorm_bf16(
@@ -542,6 +772,12 @@ impl Mistral5Engine {
                     rows,
                     dsa_cap,
                 )?;
+            }
+
+            // Final MTP FFN/MoE output is unused during prefill catch-up (`skip_unused_final_ffn`).
+            if skip_final_ffn {
+                skipped_final = true;
+                break;
             }
 
             // residual += attn_out, normed_ffn = rmsnorm(residual, ffn_norm)
@@ -649,8 +885,8 @@ impl Mistral5Engine {
             }
         }
 
-        // 3. Final MTP RMSNorm -> `scratch.x_attn`
-        {
+        // 3. Final MTP RMSNorm + logits (skipped only when prefill catch-up bypassed the final FFN)
+        if !skipped_final {
             let mtp_w = self.weights.mtp.as_ref().unwrap();
             self.glm.rmsnorm_bf16(
                 &self.stream,
@@ -663,18 +899,17 @@ impl Mistral5Engine {
                 d,
                 eps,
             )?;
-        }
-
-        if compute_logits {
-            self.weights.head.project(
-                &self.stream,
-                &self.linear,
-                self.scratch.x_attn.at((rows - 1) * d * 2),
-                self.scratch.verify_logits.ptr(),
-                1,
-                d,
-                self.cfg.vocab_size,
-            )?;
+            if compute_logits {
+                self.weights.head.project(
+                    &self.stream,
+                    &self.linear,
+                    self.scratch.x_attn.at((rows - 1) * d * 2),
+                    self.scratch.verify_logits.ptr(),
+                    1,
+                    d,
+                    self.cfg.vocab_size,
+                )?;
+            }
         }
 
         if let Some(m) = &mut self.state.mtp {
@@ -690,6 +925,10 @@ impl Mistral5Engine {
         rows: usize,
         use_decode_moe: bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.mtp_moe_dispatches += 1;
+        }
         let d = self.cfg.dim;
         let lat = self.cfg.expert_latent_dim;
         let num_experts = self.cfg.num_experts;
@@ -971,6 +1210,473 @@ impl Mistral5Engine {
                     self.cfg.vocab_size,
                 )?;
             }
+        }
+
+        Ok(())
+    }
+
+    /// Layer-major prefill for a batch of `b > chunk_rows` tokens: dense mixers & FFNs run in
+    /// `chunk_rows`-sized tiles over `streams_host`, while every MoE layer executes ONE single
+    /// wave pass across all `b` tokens so each missed RAM/NVMe/HDD expert is read once per batch.
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_layer_major_batch(
+        &mut self,
+        tokens: &[i32],
+        start_pos: usize,
+        vision_spans: &[VisionEmbedSpan<'_>],
+        compute_logits: bool,
+        streams_host: &mut [u16],
+        mut h_final_host: Option<&mut [u16]>,
+        bufs: &mut LayerMajorBufs,
+    ) -> Result<()> {
+        let b = tokens.len();
+        let tile = self.chunk_rows;
+        let d = self.cfg.dim;
+        let ns = self.cfg.num_residuals;
+        let eps = self.cfg.norm_eps;
+        let lat = self.cfg.expert_latent_dim;
+        let topk = self.cfg.num_experts_per_tok;
+        let num_experts = self.cfg.num_experts;
+
+        // 1. Initialize wide residual streams across tiles -> `streams_host`
+        let mut t0 = 0usize;
+        while t0 < b {
+            let n = tile.min(b - t0);
+            self.upload_embeddings(
+                &tokens[t0..t0 + n],
+                start_pos + t0,
+                vision_spans,
+                self.scratch.x_attn.ptr(),
+            )?;
+            self.ops.wide_init(
+                &self.stream,
+                self.scratch.x_attn.ptr(),
+                self.scratch.streams.ptr(),
+                n,
+                d,
+                ns,
+            )?;
+            unsafe {
+                self.stream.dtoh_async(
+                    streams_host[t0 * ns * d..(t0 + n) * ns * d].as_mut_ptr() as *mut u8,
+                    self.scratch.streams.ptr(),
+                    n * ns * d * 2,
+                )?;
+            }
+            self.stream.synchronize()?;
+            t0 += n;
+        }
+
+        // 2. Layer-major block loop
+        let n_blocks = self.weights.blocks.len();
+        let mut pos_vals = Vec::with_capacity(tile);
+        let mut batch_tags = vec![0i32; b * topk];
+        let mut batch_weights = vec![0.0f32; b * topk];
+        for block_idx in 0..n_blocks {
+            let spec = self.weights.blocks[block_idx].spec;
+            let is_dsa = matches!(spec.mixer, MixerKind::Dsa { .. });
+            let is_moe = matches!(self.weights.blocks[block_idx].ffn, BlockFfnWeights::Moe { .. });
+            let is_dense =
+                matches!(self.weights.blocks[block_idx].ffn, BlockFfnWeights::Dense { .. });
+
+            if !is_moe {
+                let mut t0 = 0usize;
+                while t0 < b {
+                    let n = tile.min(b - t0);
+                    let tile_start = start_pos + t0;
+                    let tile_end = tile_start + n;
+                    pos_vals.clear();
+                    pos_vals.extend((tile_start..tile_end).map(|p| p as i32));
+                    upload_slice(&self.stream, &self.scratch.positions, &pos_vals)?;
+                    let s_slice = &mut streams_host[t0 * ns * d..(t0 + n) * ns * d];
+                    unsafe {
+                        self.stream.htod_async(
+                            self.scratch.streams.ptr(),
+                            s_slice.as_ptr() as *const u8,
+                            n * ns * d * 2,
+                        )?;
+                    }
+                    let dsa_cap = if is_dsa && tile_end > self.cfg.dsa_topk {
+                        tile_end.min(self.state.max_ctx)
+                    } else {
+                        0
+                    };
+                    if is_dense {
+                        self.run_dense_block(block_idx, n, false, dsa_cap, false)?;
+                    } else {
+                        self.run_mixer_only_block(block_idx, n, false, dsa_cap, false)?;
+                    }
+                    unsafe {
+                        self.stream.dtoh_async(
+                            s_slice.as_mut_ptr() as *mut u8,
+                            self.scratch.streams.ptr(),
+                            n * ns * d * 2,
+                        )?;
+                    }
+                    self.stream.synchronize()?;
+                    t0 += n;
+                }
+                continue;
+            }
+
+            // MoE Phase 1: per-tile shortcut router + down_proj -> `bufs.latent_in`, mixer -> updated `streams_host`
+            let mut pack_layer = 0usize;
+            let mut t0 = 0usize;
+            while t0 < b {
+                let n = tile.min(b - t0);
+                let tile_start = start_pos + t0;
+                let tile_end = tile_start + n;
+                pos_vals.clear();
+                pos_vals.extend((tile_start..tile_end).map(|p| p as i32));
+                upload_slice(&self.stream, &self.scratch.positions, &pos_vals)?;
+                let s_slice = &mut streams_host[t0 * ns * d..(t0 + n) * ns * d];
+                unsafe {
+                    self.stream.htod_async(
+                        self.scratch.streams.ptr(),
+                        s_slice.as_ptr() as *const u8,
+                        n * ns * d * 2,
+                    )?;
+                }
+                let dsa_cap = if is_dsa && tile_end > self.cfg.dsa_topk {
+                    tile_end.min(self.state.max_ctx)
+                } else {
+                    0
+                };
+                {
+                    let cfg = &self.cfg;
+                    let ops = &self.ops;
+                    let linear = &self.linear;
+                    let stream = &self.stream;
+                    let scratch = &self.scratch;
+                    let block = &self.weights.blocks[block_idx];
+                    let state = &self.state;
+                    let BlockFfnWeights::Moe { moe, .. } = &block.ffn else {
+                        unreachable!()
+                    };
+                    pack_layer = moe.pack_layer;
+                    let s_read = moe
+                        .shortcut_reader_logit
+                        .as_ref()
+                        .ok_or("missing trunk shortcut_moe_reader")?;
+                    let s_norm = moe
+                        .shortcut_pre_norm
+                        .as_ref()
+                        .ok_or("missing trunk shortcut_moe_pre_norm")?;
+                    ops.wide_read2_norm(
+                        stream,
+                        scratch.streams.ptr(),
+                        block.attn_conn.read_logit.ptr(),
+                        block.attn_norm.ptr(),
+                        scratch.x_attn.ptr(),
+                        s_read.ptr(),
+                        s_norm.ptr(),
+                        scratch.x_moe_pre.ptr(),
+                        n,
+                        d,
+                        ns,
+                        eps,
+                    )?;
+                    linear.linear_bf16(
+                        stream,
+                        scratch.x_moe_pre.ptr(),
+                        d,
+                        moe.gate.ptr(),
+                        scratch.router_logits.ptr(),
+                        num_experts,
+                        n,
+                        num_experts,
+                        d,
+                        true,
+                    )?;
+                    ops.router_topk(
+                        stream,
+                        scratch.router_logits.ptr(),
+                        moe.router_biases.ptr(),
+                        scratch.router_ids.ptr(),
+                        scratch.router_weights.ptr(),
+                        n,
+                        num_experts,
+                        topk,
+                        cfg.routed_scale,
+                        cfg.router_bias_on_logits,
+                    )?;
+                    moe.down_proj.project(
+                        stream,
+                        linear,
+                        scratch.x_moe_pre.ptr(),
+                        d,
+                        bufs.latent_in.at(t0 * lat * 2),
+                        lat,
+                        n,
+                        false,
+                    )?;
+                    Self::run_mixer_inner(
+                        ops,
+                        linear,
+                        stream,
+                        scratch,
+                        block,
+                        state,
+                        cfg,
+                        n,
+                        dsa_cap,
+                        false,
+                    )?;
+                    ops.wide_write(
+                        stream,
+                        scratch.streams.ptr(),
+                        scratch.y.ptr(),
+                        0,
+                        block.attn_conn.write_logit.ptr(),
+                        block.attn_conn.retention_logit.ptr(),
+                        n,
+                        d,
+                        ns,
+                        cfg.wide_max_forget,
+                    )?;
+                }
+                let routes_t = n * topk;
+                unsafe {
+                    self.stream.dtoh_async(
+                        s_slice.as_mut_ptr() as *mut u8,
+                        self.scratch.streams.ptr(),
+                        n * ns * d * 2,
+                    )?;
+                    self.stream.dtoh_async(
+                        batch_tags[t0 * topk..t0 * topk + routes_t].as_mut_ptr() as *mut u8,
+                        self.scratch.router_ids.ptr(),
+                        routes_t * 4,
+                    )?;
+                    self.stream.dtoh_async(
+                        batch_weights[t0 * topk..t0 * topk + routes_t].as_mut_ptr() as *mut u8,
+                        self.scratch.router_weights.ptr(),
+                        routes_t * 4,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                t0 += n;
+            }
+
+            // MoE Phase 2: single layer-major expert wave pass over all `b` tokens
+            let base = pack_layer * num_experts;
+            if batch_tags.iter().any(|&id| {
+                !(0..num_experts as i32).contains(&id)
+                    || self.expert_half_ns[base + id as usize] <= 0
+            }) {
+                return Err("Mistral 5 router produced out-of-range or pruned expert ID".into());
+            }
+            let mut seen = vec![false; num_experts];
+            let mut keys = Vec::with_capacity((b * topk).min(num_experts));
+            for &id in &batch_tags {
+                let u = id as usize;
+                if !std::mem::replace(&mut seen[u], true) {
+                    keys.push(base + u);
+                }
+            }
+            self.run_prefill_waves_layer_major(
+                base,
+                b,
+                &batch_tags,
+                &batch_weights,
+                &keys,
+                bufs,
+            )?;
+            if self.all_experts_in_vram_plus_ram {
+                self.pool.mark_compute_done(&self.stream)?;
+            }
+
+            // MoE Phase 3: per-tile shared_mlp + routed_norm -> up_proj -> wide_write(y + shared)
+            let mut t0 = 0usize;
+            while t0 < b {
+                let n = tile.min(b - t0);
+                let s_slice = &mut streams_host[t0 * ns * d..(t0 + n) * ns * d];
+                unsafe {
+                    self.stream.htod_async(
+                        self.scratch.streams.ptr(),
+                        s_slice.as_ptr() as *const u8,
+                        n * ns * d * 2,
+                    )?;
+                }
+                {
+                    let BlockFfnWeights::Moe { norm, conn, moe } = &self.weights.blocks[block_idx].ffn
+                    else {
+                        unreachable!()
+                    };
+                    self.ops.wide_read_norm(
+                        &self.stream,
+                        self.scratch.streams.ptr(),
+                        conn.read_logit.ptr(),
+                        norm.ptr(),
+                        self.scratch.x_shared.ptr(),
+                        n,
+                        d,
+                        ns,
+                        eps,
+                    )?;
+                    let shared_h = moe.shared_w1.n();
+                    moe.shared_w1.project(
+                        &self.stream,
+                        &self.linear,
+                        self.scratch.x_shared.ptr(),
+                        d,
+                        self.scratch.dense_ffn_mid.ptr(),
+                        shared_h,
+                        n,
+                        false,
+                    )?;
+                    self.ops.clamped_relu2_bf16(
+                        &self.stream,
+                        self.scratch.dense_ffn_mid.ptr(),
+                        self.scratch.dense_ffn_mid.ptr(),
+                        n * shared_h,
+                        self.cfg.clamp_scale,
+                    )?;
+                    moe.shared_w2.project(
+                        &self.stream,
+                        &self.linear,
+                        self.scratch.dense_ffn_mid.ptr(),
+                        shared_h,
+                        self.scratch.shared.ptr(),
+                        d,
+                        n,
+                        false,
+                    )?;
+                    self.glm.rmsnorm_bf16(
+                        &self.stream,
+                        bufs.latent_out.at(t0 * lat * 2),
+                        lat,
+                        moe.routed_norm.ptr(),
+                        self.scratch.latent_out.ptr(),
+                        lat,
+                        n,
+                        lat,
+                        eps,
+                    )?;
+                    moe.up_proj.project(
+                        &self.stream,
+                        &self.linear,
+                        self.scratch.latent_out.ptr(),
+                        lat,
+                        self.scratch.y.ptr(),
+                        d,
+                        n,
+                        false,
+                    )?;
+                    self.ops.wide_write(
+                        &self.stream,
+                        self.scratch.streams.ptr(),
+                        self.scratch.y.ptr(),
+                        self.scratch.shared.ptr(),
+                        conn.write_logit.ptr(),
+                        conn.retention_logit.ptr(),
+                        n,
+                        d,
+                        ns,
+                        self.cfg.wide_max_forget,
+                    )?;
+                }
+                unsafe {
+                    self.stream.dtoh_async(
+                        s_slice.as_mut_ptr() as *mut u8,
+                        self.scratch.streams.ptr(),
+                        n * ns * d * 2,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                t0 += n;
+            }
+        }
+
+        if let Some(ref mut prof) = self.reap_profile {
+            prof.add_tokens(b as u64);
+        }
+
+        // 3. Final wide_residual_readout + norm (`state.last_h`, optional `h_final_host` & `last_logits`)
+        if let Some(h_dst) = h_final_host.as_deref_mut() {
+            let mut t0 = 0usize;
+            while t0 < b {
+                let n = tile.min(b - t0);
+                let s_slice = &streams_host[t0 * ns * d..(t0 + n) * ns * d];
+                unsafe {
+                    self.stream.htod_async(
+                        self.scratch.streams.ptr(),
+                        s_slice.as_ptr() as *const u8,
+                        n * ns * d * 2,
+                    )?;
+                }
+                self.ops.wide_read_norm(
+                    &self.stream,
+                    self.scratch.streams.ptr(),
+                    self.weights.readout_logit.ptr(),
+                    self.weights.final_norm.ptr(),
+                    self.scratch.x_attn.ptr(),
+                    n,
+                    d,
+                    ns,
+                    eps,
+                )?;
+                unsafe {
+                    self.stream.dtoh_async(
+                        h_dst[t0 * d..(t0 + n) * d].as_mut_ptr() as *mut u8,
+                        self.scratch.x_attn.ptr(),
+                        n * d * 2,
+                    )?;
+                }
+                if t0 + n == b {
+                    self.stream.dtod_async(
+                        self.state.last_h.ptr(),
+                        self.scratch.x_attn.at((n - 1) * d * 2),
+                        d * 2,
+                    )?;
+                    if compute_logits {
+                        self.weights.head.project(
+                            &self.stream,
+                            &self.linear,
+                            self.scratch.x_attn.at((n - 1) * d * 2),
+                            self.state.last_logits.ptr(),
+                            1,
+                            d,
+                            self.cfg.vocab_size,
+                        )?;
+                    }
+                }
+                self.stream.synchronize()?;
+                t0 += n;
+            }
+        } else {
+            let last_s = &streams_host[(b - 1) * ns * d..b * ns * d];
+            unsafe {
+                self.stream.htod_async(
+                    self.scratch.streams.ptr(),
+                    last_s.as_ptr() as *const u8,
+                    ns * d * 2,
+                )?;
+            }
+            self.ops.wide_read_norm(
+                &self.stream,
+                self.scratch.streams.ptr(),
+                self.weights.readout_logit.ptr(),
+                self.weights.final_norm.ptr(),
+                self.scratch.x_attn.ptr(),
+                1,
+                d,
+                ns,
+                eps,
+            )?;
+            self.stream
+                .dtod_async(self.state.last_h.ptr(), self.scratch.x_attn.ptr(), d * 2)?;
+            if compute_logits {
+                self.weights.head.project(
+                    &self.stream,
+                    &self.linear,
+                    self.scratch.x_attn.ptr(),
+                    self.state.last_logits.ptr(),
+                    1,
+                    d,
+                    self.cfg.vocab_size,
+                )?;
+            }
+            self.stream.synchronize()?;
         }
 
         Ok(())
@@ -2263,19 +2969,16 @@ impl Mistral5Engine {
         weights: &[f32],
         keys: &[usize],
     ) -> Result<()> {
-        let num_experts = self.cfg.num_experts;
-        let topk = self.cfg.num_experts_per_tok;
-        let lat = self.cfg.expert_latent_dim;
-
         let plan = PrefillPlan::build(
             &mut self.pool,
             &self.expert_half_ns,
             base,
-            num_experts,
-            topk,
+            self.cfg.num_experts,
+            self.cfg.num_experts_per_tok,
             tags,
             weights,
             keys,
+            usize::MAX,
         );
         upload_slice(&self.stream, &self.scratch.expert_slots, &plan.slots)?;
         upload_slice(&self.stream, &self.scratch.expert_half_ns, &plan.half_ns)?;
@@ -2284,6 +2987,103 @@ impl Mistral5Engine {
         upload_slice(&self.stream, &self.scratch.expert_tokens, &plan.tokens)?;
         upload_slice(&self.stream, &self.scratch.expert_weights, &plan.weights)?;
         upload_slice(&self.stream, &self.scratch.expert_inverse, &plan.inverse)?;
+
+        let latent_in = self.scratch.latent_in.ptr();
+        let latent_out = self.scratch.latent_out.ptr();
+        let expert_mid = self.scratch.expert_mid.ptr();
+        let expert_out = self.scratch.expert_out.ptr();
+        let expert_tokens = self.scratch.expert_tokens.ptr();
+        let expert_weights = self.scratch.expert_weights.ptr();
+        let expert_inverse = self.scratch.expert_inverse.ptr();
+        self.exec_prefill_plan(
+            &plan,
+            base,
+            rows,
+            tags,
+            latent_in,
+            latent_out,
+            expert_mid,
+            expert_out,
+            expert_tokens,
+            expert_weights,
+            expert_inverse,
+        )
+    }
+
+    fn run_prefill_waves_layer_major(
+        &mut self,
+        base: usize,
+        rows: usize,
+        tags: &[i32],
+        weights: &[f32],
+        keys: &[usize],
+        bufs: &mut LayerMajorBufs,
+    ) -> Result<()> {
+        let topk = self.cfg.num_experts_per_tok;
+        let mid_cap = self.chunk_rows * topk;
+        let plan = PrefillPlan::build(
+            &mut self.pool,
+            &self.expert_half_ns,
+            base,
+            self.cfg.num_experts,
+            topk,
+            tags,
+            weights,
+            keys,
+            mid_cap,
+        );
+        upload_slice(&self.stream, &self.scratch.expert_slots, &plan.slots)?;
+        upload_slice(&self.stream, &self.scratch.expert_half_ns, &plan.half_ns)?;
+        upload_slice(&self.stream, &self.scratch.expert_offsets, &plan.offsets)?;
+        upload_slice(&self.stream, &self.scratch.expert_counts, &plan.counts)?;
+        upload_slice(&self.stream, &bufs.expert_tokens, &plan.tokens)?;
+        upload_slice(&self.stream, &bufs.expert_weights, &plan.weights)?;
+        upload_slice(&self.stream, &bufs.expert_inverse, &plan.inverse)?;
+
+        let max_wave_routes = plan.waves.iter().map(|w| w.routes.len()).max().unwrap_or(0);
+        let expert_mid = if max_wave_routes > mid_cap {
+            let need = max_wave_routes.max(bufs.batch_cap) * self.cfg.expert_hidden_dim * 2;
+            if bufs.overflow_mid.as_ref().is_none_or(|b| b.len() < need) {
+                bufs.overflow_mid = None;
+                bufs.overflow_mid = Some(self.ctx.alloc_device(need)?);
+            }
+            bufs.overflow_mid.as_ref().unwrap().ptr()
+        } else {
+            self.scratch.expert_mid.ptr()
+        };
+
+        self.exec_prefill_plan(
+            &plan,
+            base,
+            rows,
+            tags,
+            bufs.latent_in.ptr(),
+            bufs.latent_out.ptr(),
+            expert_mid,
+            bufs.expert_out.ptr(),
+            bufs.expert_tokens.ptr(),
+            bufs.expert_weights.ptr(),
+            bufs.expert_inverse.ptr(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_prefill_plan(
+        &mut self,
+        plan: &PrefillPlan,
+        base: usize,
+        rows: usize,
+        tags: &[i32],
+        latent_in: CuDevicePtr,
+        latent_out: CuDevicePtr,
+        expert_mid: CuDevicePtr,
+        expert_out: CuDevicePtr,
+        expert_tokens: CuDevicePtr,
+        expert_weights: CuDevicePtr,
+        expert_inverse: CuDevicePtr,
+    ) -> Result<()> {
+        let topk = self.cfg.num_experts_per_tok;
+        let lat = self.cfg.expert_latent_dim;
 
         let n_routes = plan.tokens.len();
         let reap_active = self.reap_profile.is_some() && n_routes > 0;
@@ -2366,15 +3166,15 @@ impl Mistral5Engine {
 
             self.ops.mxfp4_pf_w1_act(
                 &self.stream,
-                self.scratch.latent_in.ptr(),
+                latent_in,
                 w1_lo.ptr(),
                 w1_hi.ptr(),
                 self.scratch.expert_slots.at(wave.slots.start * 4),
                 self.scratch.expert_half_ns.at(wave.slots.start * 4),
                 self.scratch.expert_offsets.at(wave.offsets * 4),
                 self.scratch.expert_counts.at(i * 4),
-                self.scratch.expert_tokens.at(r_start * 4),
-                self.scratch.expert_mid.ptr(),
+                expert_tokens + (r_start * 4) as u64,
+                expert_mid,
                 rows,
                 wave_routes,
                 wave.slots.len(),
@@ -2390,14 +3190,14 @@ impl Mistral5Engine {
                 let (d_sq, d_ord) = self.reap_bufs.as_ref().unwrap();
                 self.ops.mxfp4_pf_w2_reap(
                     &self.stream,
-                    self.scratch.expert_mid.ptr(),
+                    expert_mid,
                     w2.ptr(),
                     self.scratch.expert_slots.at(wave.slots.start * 4),
                     self.scratch.expert_half_ns.at(wave.slots.start * 4),
                     self.scratch.expert_offsets.at(wave.offsets * 4),
                     self.scratch.expert_counts.at(i * 4),
-                    self.scratch.expert_weights.at(r_start * 4),
-                    self.scratch.expert_out.at(r_start * lat * 2),
+                    expert_weights + (r_start * 4) as u64,
+                    expert_out + (r_start * lat * 2) as u64,
                     d_sq.at(r_start * 4),
                     d_ord.at(r_start * 4),
                     wave_routes,
@@ -2412,14 +3212,14 @@ impl Mistral5Engine {
             } else {
                 self.ops.mxfp4_pf_w2(
                     &self.stream,
-                    self.scratch.expert_mid.ptr(),
+                    expert_mid,
                     w2.ptr(),
                     self.scratch.expert_slots.at(wave.slots.start * 4),
                     self.scratch.expert_half_ns.at(wave.slots.start * 4),
                     self.scratch.expert_offsets.at(wave.offsets * 4),
                     self.scratch.expert_counts.at(i * 4),
-                    self.scratch.expert_weights.at(r_start * 4),
-                    self.scratch.expert_out.at(r_start * lat * 2),
+                    expert_weights + (r_start * 4) as u64,
+                    expert_out + (r_start * lat * 2) as u64,
                     wave_routes,
                     wave.slots.len(),
                     lat,
@@ -2469,9 +3269,9 @@ impl Mistral5Engine {
 
         self.ops.moe_scatter_reduce(
             &self.stream,
-            self.scratch.expert_out.ptr(),
-            self.scratch.expert_inverse.ptr(),
-            self.scratch.latent_out.ptr(),
+            expert_out,
+            expert_inverse,
+            latent_out,
             rows,
             lat,
             topk,
@@ -2517,6 +3317,7 @@ impl PrefillPlan {
         tags: &[i32],
         weights: &[f32],
         keys: &[usize],
+        max_wave_routes: usize,
     ) -> Self {
         let mut residents = Vec::new();
         let mut ram = Vec::new();
@@ -2553,20 +3354,42 @@ impl PrefillPlan {
         };
 
         if !residents.is_empty() {
-            plan.push_wave(
-                WaveTier::Vram,
-                &residents,
-                expert_half_ns,
-                base,
-                topk,
-                &sorted,
-                weights,
-            );
+            let mut r_idx = 0usize;
+            while r_idx < residents.len() {
+                let start = r_idx;
+                let mut r_sum = 0usize;
+                while r_idx < residents.len() {
+                    let c = sorted[residents[r_idx].0 - base].len();
+                    if r_idx > start && r_sum + c > max_wave_routes {
+                        break;
+                    }
+                    r_sum += c;
+                    r_idx += 1;
+                }
+                plan.push_wave(
+                    WaveTier::Vram,
+                    &residents[start..r_idx],
+                    expert_half_ns,
+                    base,
+                    topk,
+                    &sorted,
+                    weights,
+                );
+            }
         }
         let mut wave_idx = 0usize;
         for (is_ram, mut slice) in [(true, ram.as_slice()), (false, nvme.as_slice())] {
             while !slice.is_empty() {
-                let n = slice.len().min(PF_WAVE_SLOTS);
+                let mut n = 0usize;
+                let mut r_sum = 0usize;
+                while n < slice.len().min(PF_WAVE_SLOTS) {
+                    let c = sorted[slice[n] - base].len();
+                    if n > 0 && r_sum + c > max_wave_routes {
+                        break;
+                    }
+                    r_sum += c;
+                    n += 1;
+                }
                 let (head, rest) = slice.split_at(n);
                 slice = rest;
                 let buf = wave_idx % PF_RING_BUFS;
