@@ -6,7 +6,7 @@ use m3tis_cuda::{
 };
 use m3tis_format::{
     ExpertEntry, MAGIC_V4, PackCatalog, PackVersion, SECTOR_BYTES, align_4k,
-    reap::{ReapTrace, allocate_ragged_widths},
+    reap::{ReapTrace, allocate_ragged_widths_per_expert},
 };
 use m3tis_models::mistral5::{config::Mistral5Config, validate_mxfp4_geometry};
 use std::{
@@ -21,11 +21,13 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub(super) const USAGE: &str = "\
 usage: m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0..1.0>
-       [--widths 256,512,1024,1536,2048,3072,4096] [--min-width <first width>]
+       [--widths 256,512,...,<H>] [--min-width <first width>]
        [--max-refit-width 2048] [--alpha 0.5] [--gptq-damp 0.5] [--min-cal-toks 32]
        [--no-gptq] [--delete-only] [--no-rel-norm] [--skip-layers <a,b..c>] [--force]
-       Ratio removes a fraction of neurons across traced layers. Set --max-refit-width 0
-       to refit all reduced widths. Untraced and skipped layers are copied unchanged.";
+       Target mean width across traced layers is H*(1-ratio), where H is the uncompacted
+       expert width (so already-compacted neurons count toward ratio). --widths must end
+       at H. Set --max-refit-width 0 to refit all reduced widths. Untraced and skipped
+       layers are copied unchanged.";
 
 #[derive(Default)]
 struct Args {
@@ -89,7 +91,7 @@ impl Args {
     }
     fn widths(&self, h: usize) -> Result<(Vec<usize>, usize)> {
         let widths = self.widths.clone().unwrap_or_else(|| {
-            let mut w: Vec<_> = [256, 512, 1024, 1536, 2048, 3072]
+            let mut w: Vec<_> = [256, 512, 1024, 1536, 2048, 3072, 4096, 5120, 6144]
                 .into_iter()
                 .filter(|&v| v < h)
                 .collect();
@@ -113,6 +115,18 @@ impl Args {
         }
         Ok((widths, min))
     }
+}
+
+/// Candidate widths for a single expert whose live width is `e_h` (`<= h`, multiple of 32).
+/// Starts at `min.min(e_h)` and ends at `e_h` so pre-compacted experts never grow past `e_h`.
+fn expert_candidate_widths(widths: &[usize], min: usize, e_h: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = widths
+        .iter()
+        .copied()
+        .filter(|&w| w >= min && w < e_h)
+        .collect();
+    out.push(e_h);
+    out
 }
 
 struct Layer {
@@ -285,9 +299,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     }
     let cat = PackCatalog::open(src)?;
     if cat.version != PackVersion::V4Mxfp4 || cat.has_pruned() {
-        return Err(
-            "prune-neurons requires an original M3TISPK4 pack without expert tombstones".into(),
-        );
+        return Err("prune-neurons requires an M3TISPK4 pack without expert tombstones".into());
     }
     let experts = cat.experts_per_layer;
     let skip = a
@@ -317,7 +329,33 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     if lat % 32 != 0 || topk > experts {
         return Err("invalid Mistral 5 trace dimensions".into());
     }
-    let h = 2 * (cat.entries[first * experts].components[0].len / (lat / 2 + lat / 32));
+    let ckpt = src.parent().unwrap_or(Path::new("."));
+    let row_bytes = lat / 2 + lat / 32;
+    let mut clamp = 16.;
+    let h = if ckpt.join("params.json").try_exists()? {
+        let cfg = Mistral5Config::from_ckpt_dir(ckpt)?;
+        if (
+            cfg.expert_latent_dim,
+            cfg.num_experts_per_tok,
+            cfg.num_experts,
+        ) != (lat, topk, experts)
+            || cat.layers < cfg.num_moe_layers
+        {
+            return Err("pack and traces disagree with Mistral 5 params.json".into());
+        }
+        clamp = cfg.clamp_scale;
+        cfg.expert_hidden_dim
+    } else {
+        eprintln!(
+            "[m3tis reap prune-neurons] note: no params.json next to {}, using default clamp_scale={clamp}",
+            src.display()
+        );
+        cat.entries
+            .iter()
+            .map(|e| 2 * (e.components[0].len / row_bytes))
+            .max()
+            .unwrap_or(0)
+    };
     let validate = |c: &PackCatalog| -> Result<Vec<i32>> {
         if c.layers != cat.layers || c.has_pruned() {
             return Err("unexpected pack layers or tombstones".into());
@@ -325,34 +363,25 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         validate_mxfp4_geometry(c, lat, h, cat.layers, experts, topk)
     };
     let halves = validate(&cat)?;
-    if halves.iter().any(|&n| 2 * n as usize != h) {
-        return Err("expected uniform input expert widths".into());
-    }
-    let ckpt = src.parent().unwrap_or(Path::new("."));
-    let mut clamp = 16.;
-    if ckpt.join("params.json").try_exists()? {
-        let cfg = Mistral5Config::from_ckpt_dir(ckpt)?;
-        if (
-            cfg.expert_latent_dim,
-            cfg.expert_hidden_dim,
-            cfg.num_experts_per_tok,
-            cfg.num_experts,
-        ) != (lat, h, topk, experts)
-            || cat.layers < cfg.num_moe_layers
-        {
-            return Err("pack and traces disagree with Mistral 5 params.json".into());
-        }
-        clamp = cfg.clamp_scale;
-    } else {
+    let (widths, min) = a.widths(h)?;
+    let active_count = (active.len() * experts) as f64;
+    let input_mean: f64 = active
+        .iter()
+        .flat_map(|&l| &halves[l * experts..(l + 1) * experts])
+        .map(|&n| 2 * n as usize)
+        .sum::<usize>() as f64
+        / active_count;
+    let target = h as f64 * (1. - a.ratio);
+    if target >= input_mean {
         eprintln!(
-            "[m3tis reap prune-neurons] note: no params.json next to {}, using default clamp_scale={clamp}",
-            src.display()
+            "[m3tis reap prune-neurons] note: target mean {target:.2} (H={h}, ratio={:.3}) >= input pack mean {input_mean:.2}; keeping active experts at their current widths",
+            a.ratio
         );
     }
-    let (widths, min) = a.widths(h)?;
     let solver = ReapPpSolver::new(&CudaContext::new(0)?)?;
     let file = File::open(src)?;
     let mut curves = Vec::new();
+    let mut expert_grids = Vec::new();
     let mut scales = Vec::new();
     let mut expected_rows: Option<usize> = None;
     for &l in &active {
@@ -369,28 +398,35 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             expected_rows = Some(rows);
         }
         let mut errors = Vec::with_capacity(experts);
+        let mut grids = Vec::with_capacity(experts);
         let mut scale = 0.;
         for e in 0..experts {
+            let e_h = 2 * halves[l * experts + e] as usize;
+            let e_widths = expert_candidate_widths(&widths, min, e_h);
             if layer.routes[e].is_empty() {
-                errors.push(vec![0.; widths.len()]);
+                errors.push(vec![0.; e_widths.len()]);
+                grids.push(e_widths);
                 continue;
             }
             let expert = Expert::new(
                 components(&file, &cat.entries[l * experts + e])?,
                 layer.samples(e),
             );
-            let curve = solver.score_expert_curves(expert.input(lat, h, clamp), &widths)?;
+            let curve = solver.score_expert_curves(expert.input(lat, e_h, clamp), &e_widths)?;
             scale += curve.y_sq;
             errors.push(curve.err_del);
+            grids.push(e_widths);
         }
         println!("layer {l}: scored {experts} experts, y_sq={scale:.6e}");
         curves.push(errors);
+        expert_grids.push(grids);
         scales.push(if a.no_rel_norm { 1. } else { scale });
     }
-    let target = h as f64 * (1. - a.ratio);
-    let chosen = allocate_ragged_widths(&curves, &scales, &widths, min, target)?;
-    let mean = chosen.iter().flatten().sum::<usize>() as f64 / (active.len() * experts) as f64;
-    println!("REAP++: latent={lat}, H={h}, mean width={mean:.2} (target {target:.2})");
+    let chosen = allocate_ragged_widths_per_expert(&curves, &scales, &expert_grids, target)?;
+    let mean = chosen.iter().flatten().sum::<usize>() as f64 / active_count;
+    println!(
+        "REAP++: latent={lat}, H={h}, input mean={input_mean:.2}, output mean={mean:.2} (target {target:.2})"
+    );
     let tmp = OwnedTempPath::create_sibling(dst)?;
     let mut out = PackWriter::new(tmp.file.try_clone()?)?;
     let mut planned = Vec::with_capacity(cat.entries.len());
@@ -403,12 +439,13 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         for e in 0..experts {
             let entry = &cat.entries[l * experts + e];
             let blobs = components(&file, entry)?;
-            let k = row.map_or(h, |w| w[e]);
+            let e_h = 2 * halves[l * experts + e] as usize;
+            let k = row.map_or(e_h, |w| w[e]);
             planned.push((k / 2) as i32);
-            if let Some(layer) = layer.as_ref().filter(|_| k < h) {
+            if let Some(layer) = layer.as_ref().filter(|_| k < e_h) {
                 let expert = Expert::new(blobs, layer.samples(e));
                 let (keep, mut n, s, refit) =
-                    solver.prune_and_refit_expert(expert.input(lat, h, clamp), k, &a.opts)?;
+                    solver.prune_and_refit_expert(expert.input(lat, e_h, clamp), k, &a.opts)?;
                 refits += usize::from(refit);
                 n.extend(s);
                 let (lo, hi) = keep.split_at(k / 2);
@@ -483,6 +520,32 @@ mod tests {
         )?;
         assert!(a.no_rel_norm && !a.opts.do_gptq && !a.opts.do_chol);
         assert_eq!((a.opts.min_cal_toks, a.opts.max_refit_width), (7, 0));
+        assert_eq!(
+            a.widths(4096)?,
+            (vec![256, 512, 1024, 1536, 2048, 3072, 4096], 256)
+        );
+        assert_eq!(
+            a.widths(7168)?,
+            (
+                vec![256, 512, 1024, 1536, 2048, 3072, 4096, 5120, 6144, 7168],
+                256
+            )
+        );
+        let flash_w = a.widths(7168)?.0;
+        assert_eq!(
+            expert_candidate_widths(&flash_w, 256, 1632),
+            vec![256, 512, 1024, 1536, 1632]
+        );
+        assert_eq!(
+            expert_candidate_widths(&flash_w, 512, 1632),
+            vec![512, 1024, 1536, 1632]
+        );
+        assert_eq!(
+            expert_candidate_widths(&flash_w, 512, 2048),
+            vec![512, 1024, 1536, 2048]
+        );
+        assert_eq!(expert_candidate_widths(&flash_w, 2048, 1632), vec![1632]);
+        assert_eq!(expert_candidate_widths(&flash_w, 256, 7168), flash_w);
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         let pack = dir.join("experts.m3tis");
@@ -685,6 +748,129 @@ mod tests {
                 )?[..e]
                     .iter()
                     .all(|&half| half == 64)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prune_neurons_accepts_precompacted_nonuniform_pack() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let lat = 1024;
+        let (dir, src) = test_fixture::write_mistral5_fixture(tmp.path(), true, 8, 2, lat);
+        let dir_s = dir.to_str().unwrap();
+        let corpus = format!("{dir_s}/corpus");
+        let traces = format!("{dir_s}/traces");
+        let profile = format!("{dir_s}/profile.bin");
+        fs::write(
+            format!("{dir_s}/tokenizer.json"),
+            r#"{"model":{"type":"BPE","vocab":{"a":1,"b":2,"c":3,"d":4},"merges":[]}}"#,
+        )?;
+        fs::write(&corpus, "abcd".repeat(64))?;
+
+        // Build a pre-compacted non-uniform input pack mimicking Flash-422B --prune-dead:
+        // mix of %64==32 widths (96, 160), narrow below min_width (64), and full (256),
+        // across BOTH the traced layer (0) and the untraced MTP layer (1), with expert 0 compacted!
+        let orig = PackCatalog::open(&src)?;
+        let e_cnt = orig.experts_per_layer;
+        let pre_widths: Vec<usize> = vec![96, 160, 64, 256, 160, 256, 96, 256];
+        assert_eq!(pre_widths.len(), e_cnt);
+        let pre_path = dir.join("precompacted.m3tis");
+        {
+            let f = File::open(&src)?;
+            let mut pw = PackWriter::new(File::create(&pre_path)?)?;
+            for l in 0..orig.layers {
+                for (e, &w) in pre_widths.iter().enumerate() {
+                    let entry = &orig.entries[l * e_cnt + e];
+                    let blobs = components(&f, entry)?;
+                    if w == 256 {
+                        pw.push(entry, blobs)?;
+                    } else {
+                        let exp = Expert::new(blobs, (vec![], vec![]));
+                        let keep: Vec<usize> = (0..w).collect();
+                        let (lo, hi) = keep.split_at(w / 2);
+                        // Truncate W2 [lat, 256] row-by-row to [lat, w].
+                        let (w2_nib, w2_sc) = exp.w2.split_at(lat * 256 / 2);
+                        let mut new_w2 = Vec::with_capacity(lat * w / 2 + lat * w / 32);
+                        for r in 0..lat {
+                            new_w2.extend_from_slice(&w2_nib[r * 128..r * 128 + w / 2]);
+                        }
+                        for r in 0..lat {
+                            new_w2.extend_from_slice(&w2_sc[r * 8..r * 8 + w / 32]);
+                        }
+                        pw.push(
+                            entry,
+                            [exp.gather_w1(lat, lo), exp.gather_w1(lat, hi), new_w2],
+                        )?;
+                    }
+                }
+            }
+            pw.finish(&orig)?;
+        }
+
+        let pre_s = pre_path.to_str().unwrap();
+        let out_s = format!("{dir_s}/reap_from_precompacted.m3tis");
+        let invoke = |args: &[&str]| reap(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        invoke(&[
+            "calibrate",
+            dir_s,
+            pre_s,
+            "--corpus",
+            &corpus,
+            "--out",
+            &profile,
+            "--traces-dir",
+            &traces,
+            "--chunk",
+            "96",
+            "--ram-gib",
+            "0",
+            "--vram-gib",
+            "0.5",
+            "--no-weight-cache",
+        ])?;
+        // Prune with min-width 96 (above expert 2's width 64!) and target ratio 0.55 (target mean 115.2).
+        invoke(&[
+            "prune-neurons",
+            pre_s,
+            &traces,
+            &out_s,
+            "--ratio",
+            "0.55",
+            "--widths",
+            "96,128,192,256",
+            "--min-width",
+            "96",
+            "--min-cal-toks",
+            "1",
+        ])?;
+        let pruned = PackCatalog::open(Path::new(&out_s))?;
+        let out_halves = validate_mxfp4_geometry(&pruned, lat, 256, 2, e_cnt, 2)?;
+        // Layer 0: actually pruned down to target budget (<= 922 vs input 1344),
+        // every expert width <= input width, and expert 2 (64 < min 96) stays verbatim at 64.
+        let out_sum: usize = out_halves[..e_cnt].iter().map(|&h| (h * 2) as usize).sum();
+        assert!(
+            out_sum <= 922,
+            "expected pruned layer 0 sum <= 922 (input 1344), got {out_sum}"
+        );
+        for (e, &in_w) in pre_widths.iter().enumerate() {
+            let out_w = (out_halves[e] * 2) as usize;
+            assert!(out_w <= in_w, "expert {e} grew from {in_w} to {out_w}");
+            if in_w <= 96 {
+                assert_eq!(
+                    out_w, in_w,
+                    "expert {e} at/below min_width must stay verbatim"
+                );
+            }
+        }
+        // Layer 1 (untraced): exact byte-for-byte copy of precompacted widths!
+        let before = File::open(&pre_path)?;
+        let after = File::open(&out_s)?;
+        for (e, &in_w) in pre_widths.iter().enumerate() {
+            assert_eq!((out_halves[e_cnt + e] * 2) as usize, in_w);
+            assert_eq!(
+                components(&before, &PackCatalog::open(&pre_path)?.entries[e_cnt + e])?,
+                components(&after, &pruned.entries[e_cnt + e])?
             );
         }
         Ok(())

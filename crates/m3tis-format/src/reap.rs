@@ -828,13 +828,14 @@ mod tests {
     }
 }
 
-/// Greedy global allocation. Returns actual neuron counts, indexed by layer and expert.
+/// Greedy global allocation where each expert has its own sorted candidate width grid
+/// (e.g. when the input pack already has non-uniform dead-neuron-compacted expert widths).
+/// `expert_widths[l][e][0]` is that expert's floor and `expert_widths[l][e].last()` is its cap.
 /// The scale is the sum of squared full outputs for the layer (1 disables RelNorm).
-pub fn allocate_ragged_widths(
+pub fn allocate_ragged_widths_per_expert(
     err_curves: &[Vec<Vec<f64>>],
     layer_scales: &[f64],
-    widths: &[usize],
-    min_width: usize,
+    expert_widths: &[Vec<Vec<usize>>],
     target_mean_width: f64,
 ) -> Result<Vec<Vec<usize>>, String> {
     use std::cmp::{Ordering, Reverse};
@@ -849,49 +850,52 @@ pub fn allocate_ragged_widths(
         }
     }
 
-    if widths.iter().any(|w| *w == 0 || w % 32 != 0)
-        || widths.windows(2).any(|w| w[0] >= w[1])
-        || !target_mean_width.is_finite()
-        || target_mean_width < 0.0
-    {
-        return Err(
-            "expected increasing positive widths divisible by 32 and a finite nonnegative target"
-                .into(),
-        );
+    if !target_mean_width.is_finite() || target_mean_width < 0.0 {
+        return Err("expected a finite nonnegative target".into());
     }
-    let start = widths
-        .binary_search(&min_width)
-        .map_err(|_| "min_width missing from widths")?;
     let experts = err_curves.first().map_or(0, Vec::len);
     if experts == 0
         || err_curves.len() != layer_scales.len()
+        || err_curves.len() != expert_widths.len()
         || layer_scales.iter().any(|s| !s.is_finite() || *s < 0.0)
-        || err_curves.iter().any(|layer| {
-            layer.len() != experts
-                || layer.iter().any(|curve| {
-                    curve.len() != widths.len() || curve.iter().any(|v| !v.is_finite() || *v < 0.0)
-                })
-        })
     {
         return Err("invalid error curve dimensions, errors or layer scales".into());
+    }
+    let mut floor = 0usize;
+    for l in 0..err_curves.len() {
+        if err_curves[l].len() != experts || expert_widths[l].len() != experts {
+            return Err("invalid error curve dimensions, errors or layer scales".into());
+        }
+        for e in 0..experts {
+            let ws = &expert_widths[l][e];
+            let curve = &err_curves[l][e];
+            if ws.is_empty()
+                || ws.iter().any(|&w| w == 0 || w % 32 != 0)
+                || ws.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err("expected increasing positive widths divisible by 32".into());
+            }
+            if curve.len() != ws.len() || curve.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                return Err("invalid error curve dimensions, errors or layer scales".into());
+            }
+            floor = floor.checked_add(ws[0]).ok_or("width budget overflow")?;
+        }
     }
     let count = err_curves
         .len()
         .checked_mul(experts)
         .ok_or("expert count overflow")?;
-    let floor = count
-        .checked_mul(min_width)
-        .ok_or("width budget overflow")?;
     let mut budget =
         ((count as f64 * target_mean_width).round_ties_even() as usize).saturating_sub(floor);
-    let mut chosen = vec![vec![start; experts]; err_curves.len()];
+    let mut chosen = vec![vec![0usize; experts]; err_curves.len()];
     let mut heap = BinaryHeap::new();
     let candidate = |l: usize, e: usize, i: usize| -> Result<_, String> {
         let scale = layer_scales[l].max(1e-12);
+        let ws = &expert_widths[l][e];
         let curve = &err_curves[l][e];
         let mut best = None;
-        for j in i + 1..widths.len() {
-            let rate = (curve[i] / scale - curve[j] / scale) / (widths[j] - widths[i]) as f64;
+        for j in i + 1..ws.len() {
+            let rate = (curve[i] / scale - curve[j] / scale) / (ws[j] - ws[i]) as f64;
             if !rate.is_finite() {
                 return Err("non-finite normalized marginal gain".into());
             }
@@ -901,7 +905,7 @@ pub fn allocate_ragged_widths(
     };
     for l in 0..err_curves.len() {
         for e in 0..experts {
-            if let Some(step) = candidate(l, e, start)? {
+            if let Some(step) = candidate(l, e, 0)? {
                 heap.push(step);
             }
         }
@@ -911,10 +915,11 @@ pub fn allocate_ragged_widths(
             break;
         };
         let i = chosen[l][e];
-        if widths[j] - widths[i] > budget {
+        let ws = &expert_widths[l][e];
+        if ws[j] - ws[i] > budget {
             j = i + 1; // reference takes the immediate step if the lookahead cannot fit
         }
-        let cost = widths[j] - widths[i];
+        let cost = ws[j] - ws[i];
         if cost <= budget {
             budget -= cost;
             chosen[l][e] = j;
@@ -923,8 +928,10 @@ pub fn allocate_ragged_widths(
             }
         }
     }
-    for i in chosen.iter_mut().flatten() {
-        *i = widths[*i];
+    for (l, row) in chosen.iter_mut().enumerate() {
+        for (e, slot) in row.iter_mut().enumerate() {
+            *slot = expert_widths[l][e][*slot];
+        }
     }
     Ok(chosen)
 }
@@ -1040,22 +1047,48 @@ mod ragged_tests {
 
     #[test]
     fn global_relnorm_lookahead_budget_and_ties() {
-        let curves = [vec![vec![20., 19., 0.]], vec![vec![6., 0., 0.]]];
-        let alloc = |scales: &[f64], target| {
-            allocate_ragged_widths(&curves, scales, &[32, 64, 96], 32, target).unwrap()
+        let uniform = |curves: &[Vec<Vec<f64>>], scales: &[f64], widths: &[usize], target| {
+            let grids = vec![vec![widths.to_vec(); curves[0].len()]; curves.len()];
+            allocate_ragged_widths_per_expert(curves, scales, &grids, target)
         };
+        let curves = [vec![vec![20., 19., 0.]], vec![vec![6., 0., 0.]]];
+        let alloc = |scales: &[f64], target| uniform(&curves, scales, &[32, 64, 96], target).unwrap();
         assert_eq!(alloc(&[1., 1.], 64.), [vec![96], vec![32]]);
         assert_eq!(alloc(&[20., 6.], 64.), [vec![64], vec![64]]);
         assert_eq!(alloc(&[1., 1.], 48.), [vec![64], vec![32]]);
         let tied = vec![vec![vec![3., 2., 1.]; 2]; 2];
         for _ in 0..4 {
-            let result = allocate_ragged_widths(&tied, &[1., 1.], &[32, 64, 96], 32, 56.).unwrap();
+            let result = uniform(&tied, &[1., 1.], &[32, 64, 96], 56.).unwrap();
             assert_eq!(result, [vec![96, 64], vec![32, 32]]);
             assert_eq!(result.iter().flatten().sum::<usize>(), 224);
         }
-        for widths in [[32, 32, 64], [32, 65, 96], [32, 96, 64], [64, 96, 128]] {
-            assert!(allocate_ragged_widths(&curves, &[1., 1.], &widths, 32, 64.).is_err());
+        for widths in [[32, 32, 64], [32, 65, 96], [32, 96, 64], [0, 32, 64]] {
+            assert!(uniform(&curves, &[1., 1.], &widths, 64.).is_err());
         }
+    }
+
+    #[test]
+    fn per_expert_caps_redirect_budget_and_preserve_floors() {
+        // Expert 0 is already compacted to 96 (% 64 == 32), expert 1 is at 32 (< floor 64),
+        // expert 2 is full at 160 (% 64 == 32).
+        let widths = [vec![vec![64, 96], vec![32], vec![64, 128, 160]]];
+        let curves = [vec![vec![10., 0.], vec![0.], vec![12., 4., 0.]]];
+        // Floor = 64 + 32 + 64 = 160 (mean 53.33). Target mean 80 => total 240, budget 80.
+        // Expert 0 step 64->96 (cost 32, rate 10/32=0.3125) wins first -> budget 48;
+        // Expert 2 step 64->128 costs 64 > 48 so cannot fit; expert 0 is capped at 96!
+        let r1 = allocate_ragged_widths_per_expert(&curves, &[1.], &widths, 80.).unwrap();
+        assert_eq!(r1, [vec![96, 32, 64]]);
+        // Target mean 100 => total 300, budget 140: expert 0 caps at 96 (32),
+        // expert 2 takes 64->128 (64) and 128->160 (32) -> total 288 (hits cap!).
+        let r2 = allocate_ragged_widths_per_expert(&curves, &[1.], &widths, 100.).unwrap();
+        assert_eq!(r2, [vec![96, 32, 160]]);
+        // Target above total capacity caps cleanly at each expert's input width.
+        let r3 = allocate_ragged_widths_per_expert(&curves, &[1.], &widths, 256.).unwrap();
+        assert_eq!(r3, [vec![96, 32, 160]]);
+        // Reject invalid per-expert grids.
+        assert!(allocate_ragged_widths_per_expert(&curves, &[1.], &[vec![vec![], vec![32], vec![64, 128, 160]]], 80.).is_err());
+        assert!(allocate_ragged_widths_per_expert(&curves, &[1.], &[vec![vec![64, 90], vec![32], vec![64, 128, 160]]], 80.).is_err());
+        assert!(allocate_ragged_widths_per_expert(&curves, &[1.], &[vec![vec![96, 64], vec![32], vec![64, 128, 160]]], 80.).is_err());
     }
 
     #[test]

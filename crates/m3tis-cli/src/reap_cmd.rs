@@ -3,7 +3,7 @@
 //! Subcommands:
 //! - `m3tis reap calibrate <model|dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>`
 //! - `m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.25> [opts]`
-//! - `m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <fraction removed>`
+//! - `m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0..1.0>`
 //! - `m3tis reap info <reap.bin> [--ratio <0.25> ...]`
 
 mod neurons;
