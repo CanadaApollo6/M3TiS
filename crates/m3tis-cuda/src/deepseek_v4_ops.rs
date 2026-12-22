@@ -254,6 +254,7 @@ kernels! {
     mhc_mixes, sinkhorn, hc_head_norm, mhc_pre_norm, mhc_post, stream_mean_bf16, quant, prep, snapshot, win_kv_insert,
     compress_pool, compress_state, direct_norm, compress_store_kv, idx_score, select,
     sparse_attend, engram_gate_add, router_sqrtsoftplus, swiglu_clamped_bf16, map_expert_slots,
+    dspark_kv_prep, dspark_attend, stream_mean_tap, bf16_swiglu_split, aligner_unfold_bf16,
     mxfp4_moe_gate_up_swiglu, mxfp4_moe_down_reduce, mxfp4_moe_pf_gate_up_swiglu, mxfp4_moe_pf_down,
     mxfp8_moe_gate_up_swiglu, mxfp8_moe_down_reduce, mxfp8_moe_pf_gate_up_swiglu, mxfp8_moe_pf_down,
 }
@@ -587,6 +588,31 @@ impl DeepseekV4Ops {
             d
         )
     }
+    /// Store the mean of four streams in one target layer's slot in [rows, n_taps, d].
+    pub fn stream_mean_tap(
+        &self,
+        s: &Stream,
+        h: Bf16,
+        taps: Bf16,
+        rows: u32,
+        d: u32,
+        n_taps: u32,
+        slot: u32,
+    ) -> Result<()> {
+        feature_dim(d)?;
+        ensure(slot < n_taps, "invalid target layer slot")?;
+        call!(
+            self.stream_mean_tap,
+            s,
+            (rows, d.div_ceil(256), 1),
+            256,
+            h.read([rows, 4, d])?,
+            taps.write([rows, n_taps, d])?,
+            d,
+            n_taps,
+            slot
+        )
+    }
     pub fn act_quant_fp8_inplace(
         &self,
         s: &Stream,
@@ -724,6 +750,7 @@ impl DeepseekV4Ops {
 
     /// Pass history for a non-initial multi-token append. Both optional outputs are
     /// caller allocated. The snapshot survives ring wrap for Window::Chunk.
+    /// Omit both outputs to seed only the ring, including prompts longer than the window.
     pub fn win_kv_insert(
         &self,
         s: &Stream,
@@ -746,6 +773,20 @@ impl DeepseekV4Ops {
         let c = pos.read([rows])?;
         let d = cs.read([cap, 64])?;
         let dest = ring.write([window, 512])?;
+        // Consecutive positions in the last window map to distinct ring slots.
+        // Preserve validation of the full inputs even when skipping overwritten rows.
+        let (a, c, rows) = if linear.is_none() && history.is_none() && rows > window {
+            validate(s, &[a, b, c, d, dest])?;
+            let start = (rows - window) as usize;
+            (
+                kv.slice(start * 512, window as usize * 512)?
+                    .read([window, 512])?,
+                pos.slice(start, window as usize)?.read([window])?,
+                window,
+            )
+        } else {
+            (a, c, rows)
+        };
         let lin = linear
             .map(|v| v.write([rows, 512]))
             .transpose()?
@@ -781,6 +822,33 @@ impl DeepseekV4Ops {
         }
         insert.enqueue()
     }
+    /// In-place V4.1 RMSNorm, rotary tail and block-32 FP8 QAT for private draft KV.
+    pub fn dspark_kv_prep(
+        &self,
+        s: &Stream,
+        kv: Bf16,
+        norm: F32,
+        pos: I32,
+        cs: F32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        check_eps(eps)?;
+        let cap = cs.rows(64)?;
+        call!(
+            self.dspark_kv_prep,
+            s,
+            (rows, 1, 1),
+            512,
+            kv.write([rows, 512])?,
+            norm.read([512])?,
+            pos.read([rows])?,
+            cs.read([cap, 64])?,
+            cap,
+            eps
+        )
+    }
+
     /// Ratio 1 has a BF16 projection and no pooling or state.
     pub fn compress_direct(
         &self,
@@ -1092,6 +1160,41 @@ impl DeepseekV4Ops {
             linear_rows
         )
     }
+    /// Each draft query sees ring slots 0..valid_ring and all block_size draft rows.
+    /// Include the just-inserted main token in valid_ring.
+    /// `valid_ring` is baked in at graph capture; run eagerly or recapture until the ring is full.
+    pub fn dspark_attend(
+        &self,
+        s: &Stream,
+        q: Bf16,
+        ring: Bf16,
+        draft_kv: Bf16,
+        sink: F32,
+        out: Bf16,
+        window: u32,
+        valid_ring: u32,
+        block_size: u32,
+        heads: u32,
+    ) -> Result<()> {
+        ensure((1..=1024).contains(&heads), "invalid DSpark head count")?;
+        ensure(
+            valid_ring <= window
+                && u64::from(valid_ring) + u64::from(block_size) + 8 <= i32::MAX as u64,
+            "invalid DSpark attention length",
+        )?;
+        call!(
+            self.dspark_attend,
+            s,
+            (block_size, heads, 1),
+            256,
+            q.read([block_size, heads, 512])?,
+            ring.read([window, 512])?,
+            draft_kv.read([block_size, 512])?,
+            sink.read([heads])?,
+            out.write([block_size, heads, 512])?,
+            valid_ring
+        )
+    }
     pub fn engram_dequant_rows(
         &self,
         s: &Stream,
@@ -1241,6 +1344,54 @@ impl DeepseekV4Ops {
             out.write([routes, d])?,
             d,
             limit
+        )
+    }
+    /// ViT projection rows contain the gate half followed by the up half.
+    pub fn swiglu_split_bf16(
+        &self,
+        s: &Stream,
+        gate_up: Bf16,
+        out: Bf16,
+        rows: u32,
+        inter: u32,
+    ) -> Result<()> {
+        call!(
+            self.bf16_swiglu_split,
+            s,
+            (rows, inter.div_ceil(256).min(65535), 1),
+            256,
+            gate_up.read([rows, 2, inter])?,
+            out.write([rows, inter])?,
+            inter
+        )
+    }
+    /// Pad the image grid on the bottom and right, then unfold into [tile, channel, dy, dx].
+    pub fn aligner_unfold_bf16(
+        &self,
+        s: &Stream,
+        x: Bf16,
+        out: Bf16,
+        n_h: u32,
+        n_w: u32,
+        d: u32,
+        r: u32,
+    ) -> Result<()> {
+        let width = dim(elements(&[d, r, r])?)?;
+        let tiles_w = n_w.div_ceil(r);
+        let tiles = dim(elements(&[n_h.div_ceil(r), tiles_w])?)?;
+        call!(
+            self.aligner_unfold_bf16,
+            s,
+            (tiles, width.div_ceil(256).min(65535), 1),
+            256,
+            x.read([n_h, n_w, d])?,
+            out.write([tiles, width])?,
+            n_h,
+            n_w,
+            d,
+            r,
+            tiles_w,
+            width
         )
     }
     pub fn map_expert_slots(
@@ -2332,6 +2483,324 @@ mod tests {
         assert_eq!(
             gpu.get(&dh)[4 * d..],
             h[4 * d..].iter().map(|&v| bits(v)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn dspark_ring_only_prefill_last_row_wins() {
+        let gpu = Gpu::new();
+        let x = fixture(256 * 512, 15, 0.25);
+        let w = fixture(512, 52, 1.);
+        let cs = table(256);
+        let (kv, weight, table) = (gpu.bf(&x), gpu.f(&w), gpu.f(&cs));
+        let pos = gpu.put(&(0..256i32).collect::<Vec<_>>());
+        for (rows, window) in [(1, 8), (3, 8), (8, 8), (23, 8), (256, 128)] {
+            let mut expected = vec![7.; window * 512];
+            let ring = gpu.bf(&expected);
+            gpu.op
+                .win_kv_insert(
+                    &gpu.s,
+                    kv.v(),
+                    weight.v(),
+                    pos.v(),
+                    table.v(),
+                    ring.v(),
+                    None,
+                    None,
+                    rows,
+                    1e-6,
+                    true,
+                )
+                .unwrap();
+            for (p, row) in x.chunks_exact(512).take(rows as usize).enumerate() {
+                let i = p % window * 512;
+                let dst = &mut expected[i..i + 512];
+                dst.copy_from_slice(row);
+                norm(dst, Some(&w), 1e-6);
+                rope(dst, &cs[p * 64..], false);
+                quant(dst, 32, false);
+            }
+            gpu.check_b("DSpark prefill", &ring, &expected, 0., 0.);
+        }
+    }
+
+    #[test]
+    fn dspark_private_kv_matches_v41_and_fp64() {
+        let gpu = Gpu::new();
+        let mut x = fixture(5 * 512, 912, 1.5);
+        x[..512].fill(0.);
+        x[512..544].fill(2f64.powi(-24));
+        let w = fixture(512, 52, 1.25);
+        let cs = table(8);
+        let pos = gpu.put(&[3i32, 4, 5, 6, 7]);
+        let (kv, weight, table) = (gpu.bf(&x), gpu.f(&w), gpu.f(&cs));
+        let (ring, linear) = (gpu.zeros(512), gpu.zeros(x.len()));
+        let eps = 1e-4;
+        gpu.op
+            .win_kv_insert(
+                &gpu.s,
+                kv.v(),
+                weight.v(),
+                pos.v(),
+                table.v(),
+                ring.v(),
+                Some(linear.v()),
+                None,
+                5,
+                eps,
+                true,
+            )
+            .unwrap();
+        gpu.op
+            .dspark_kv_prep(&gpu.s, kv.v(), weight.v(), pos.v(), table.v(), 5, eps)
+            .unwrap();
+        assert_eq!(gpu.get(&kv), gpu.get(&linear));
+        for (r, row) in x.chunks_exact_mut(512).enumerate() {
+            norm(row, Some(&w), f64::from(eps));
+            rope(row, &cs[(r + 3) * 64..], false);
+            quant(row, 32, false);
+        }
+        gpu.check_b("DSpark private KV", &kv, &x, 0., 0.);
+
+        let invalid = gpu.put(&[-1i32, 8]);
+        gpu.op
+            .dspark_kv_prep(&gpu.s, kv.v(), weight.v(), invalid.v(), table.v(), 2, eps)
+            .unwrap();
+        assert_eq!(gpu.get(&kv), gpu.get(&linear));
+    }
+
+    #[test]
+    fn dspark_all_queries_see_all_drafts() {
+        let gpu = Gpu::new();
+        let (window, heads) = (128usize, 3usize);
+        let ring = fixture(window * 512, 33, 0.5);
+        let sink = [-2., 1., 6.];
+        let (dring, dsink) = (gpu.bf(&ring), gpu.f(&sink));
+        for (block, valid) in [(5, 0), (5, 1), (5, 3), (5, window), (1, 0)] {
+            let q = fixture(block * heads * 512, 61, 0.75);
+            let draft = fixture(block * 512, 411, 1.);
+            let (dq, dd, out) = (gpu.bf(&q), gpu.bf(&draft), gpu.zeros(q.len()));
+            gpu.op
+                .dspark_attend(
+                    &gpu.s,
+                    dq.v(),
+                    dring.v(),
+                    dd.v(),
+                    dsink.v(),
+                    out.v(),
+                    window as _,
+                    valid as _,
+                    block as _,
+                    heads as _,
+                )
+                .unwrap();
+
+            // Give each sparse attention query the same end position in a dense snapshot.
+            let keys = [&ring[..valid * 512], &draft].concat();
+            let dense = gpu.bf(&keys);
+            let end = gpu.put(&vec![(valid + block - 1) as i32; block]);
+            let other = gpu.zeros(q.len());
+            gpu.op
+                .sparse_attend(
+                    &gpu.s,
+                    dq.v(),
+                    Window::Linear(dense.v()),
+                    (valid + block) as _,
+                    None,
+                    dsink.v(),
+                    end.v(),
+                    other.v(),
+                    block as _,
+                    heads as _,
+                )
+                .unwrap();
+            assert_eq!(gpu.get(&out), gpu.get(&other));
+
+            let mut expected = Vec::with_capacity(q.len());
+            for (i, query) in q.chunks_exact(512).enumerate() {
+                let mut total = sink[i % heads].exp();
+                let mut y = [0.; 512];
+                for key in keys.chunks_exact(512) {
+                    let weight = (dot(query, key) / 512f64.sqrt()).exp();
+                    total += weight;
+                    for (v, k) in y.iter_mut().zip(key) {
+                        *v += weight * k;
+                    }
+                }
+                expected.extend(y.map(|v| bf(v / total)));
+            }
+            gpu.check_b(
+                &format!("DSpark block={block} valid={valid}"),
+                &out,
+                &expected,
+                1e-7,
+                0.009,
+            );
+        }
+    }
+
+    #[test]
+    fn dspark_head_limit_with_full_sized_buffers() {
+        let gpu = Gpu::new();
+        let q = gpu.zeros(1025 * 512);
+        let out = gpu.zeros(1025 * 512);
+        let sink = gpu.zeros(1025);
+        let kv = gpu.bf(&[1.; 512]);
+        let attend = |heads| {
+            gpu.op.dspark_attend(
+                &gpu.s,
+                q.v(),
+                kv.v(),
+                kv.v(),
+                sink.v(),
+                out.v(),
+                1,
+                0,
+                1,
+                heads,
+            )
+        };
+        assert!(attend(1025).is_err());
+        attend(1024).unwrap();
+        // One unit value with the same logit as the zero-valued sink.
+        let y = gpu.get(&out);
+        assert!(y[..1024 * 512].iter().all(|&v| v == bits(0.5)));
+        assert!(y[1024 * 512..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn dspark_strided_mean_preserves_other_taps() {
+        let gpu = Gpu::new();
+        let (rows, d, n) = (5usize, 259usize, 3usize);
+        let mut expected = vec![9.; rows * n * d];
+        let taps = gpu.bf(&expected);
+        for slot in [2, 0, 1] {
+            let h = fixture(rows * 4 * d, 37 + slot, 2.);
+            let input = gpu.bf(&h);
+            gpu.op
+                .stream_mean_tap(
+                    &gpu.s,
+                    input.v(),
+                    taps.v(),
+                    rows as _,
+                    d as _,
+                    n as _,
+                    slot as _,
+                )
+                .unwrap();
+            for (r, row) in h.chunks_exact(4 * d).enumerate() {
+                for c in 0..d {
+                    let sum = row.chunks_exact(d).map(|s| s[c]).sum::<f64>();
+                    expected[(r * n + slot) * d + c] = bf(sum * 0.25);
+                }
+            }
+            gpu.check_b("DSpark tap", &taps, &expected, 0., 0.);
+        }
+    }
+
+    #[test]
+    fn vision_split_swiglu_unclamped() {
+        let gpu = Gpu::new();
+        for inter in [1, 9, 2816] {
+            let mut x = fixture(3 * 2 * inter, 412, 4.);
+            let extreme = [-100., -80., -20., -1., 0., 1., 20., 80., 100.];
+            if inter >= extreme.len() {
+                x[..extreme.len()].copy_from_slice(&extreme);
+                x[inter..inter + extreme.len()].fill(32.);
+            }
+            let (input, out) = (gpu.bf(&x), gpu.zeros(3 * inter));
+            gpu.op
+                .swiglu_split_bf16(&gpu.s, input.v(), out.v(), 3, inter as _)
+                .unwrap();
+            let mut expected = Vec::with_capacity(3 * inter);
+            for row in x.chunks_exact(2 * inter) {
+                let (gate, up) = row.split_at(inter);
+                expected.extend(
+                    gate.iter()
+                        .zip(up)
+                        .map(|(&g, &u)| bf(bf(g * sigmoid(g)) * u)),
+                );
+            }
+            gpu.check_b("ViT split SwiGLU", &out, &expected, 0., 0.);
+        }
+    }
+
+    #[test]
+    fn vision_unfold_channel_major_with_padding() {
+        let gpu = Gpu::new();
+        for (nh, nw, d, r) in [
+            (6, 9, 35, 3),
+            (7, 11, 7, 3),
+            (10, 10, 4, 3),
+            (1, 2, 1, 3),
+            (2, 3, 5, 1),
+        ] {
+            let x = fixture(nh * nw * d, 71, 1.);
+            let mut expected = Vec::new();
+            for y0 in (0..nh).step_by(r) {
+                for x0 in (0..nw).step_by(r) {
+                    for c in 0..d {
+                        for y in y0..y0 + r {
+                            for col in x0..x0 + r {
+                                expected.push(if y < nh && col < nw {
+                                    x[(y * nw + col) * d + c]
+                                } else {
+                                    0.
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let (input, out) = (gpu.bf(&x), gpu.bf(&vec![-7.; expected.len()]));
+            gpu.op
+                .aligner_unfold_bf16(&gpu.s, input.v(), out.v(), nh as _, nw as _, d as _, r as _)
+                .unwrap();
+            gpu.check_b("aligner unfold", &out, &expected, 0., 0.);
+        }
+    }
+
+    #[test]
+    fn dspark_and_vision_reject_invalid_views_before_launch() {
+        let gpu = Gpu::new();
+        let (op, s) = (&gpu.op, &gpu.s);
+        let x = gpu.zeros::<u16>(2048);
+        let y = gpu.zeros::<u16>(2048);
+        let pos = gpu.zeros::<i32>(1);
+        let f = gpu.zeros::<f32>(512);
+        let (x, y, f) = (x.v(), y.v(), f.v());
+        assert!(op.dspark_kv_prep(s, x, f, pos.v(), f, 1, 0.).is_err());
+        assert!(
+            op.dspark_kv_prep(s, x, f, pos.v(), f.slice(0, 63).unwrap(), 1, 1e-6)
+                .is_err()
+        );
+        let attend =
+            |valid, block, heads| op.dspark_attend(s, x, x, x, f, y, 4, valid, block, heads);
+        for (valid, block, heads) in [(5, 1, 1), (0, 0, 1), (0, 1, 0), (1, u32::MAX, 1)] {
+            assert!(attend(valid, block, heads).is_err());
+        }
+        assert!(op.dspark_attend(s, x, x, x, f, x, 4, 1, 1, 1).is_err());
+        assert!(op.stream_mean_tap(s, x, y, 1, 512, 0, 0).is_err());
+        assert!(op.stream_mean_tap(s, x, y, 1, 512, 3, 3).is_err());
+        assert!(op.stream_mean_tap(s, x, y, 1, 0, 3, 0).is_err());
+        assert!(op.stream_mean_tap(s, x, y, 1, 512, 5, 0).is_err());
+        assert!(op.swiglu_split_bf16(s, x, y, 1, 1025).is_err());
+        assert!(op.swiglu_split_bf16(s, x, x, 1, 1).is_err());
+        let unfold = |nh, nw, d, r| op.aligner_unfold_bf16(s, x, y, nh, nw, d, r);
+        assert!(unfold(2, 3, 4, 0).is_err());
+        assert!(unfold(2, 3, 0, 3).is_err());
+        assert!(unfold(1, 1, 1, 65536).is_err());
+        let big = i32::MAX as u32;
+        assert!(unfold(big, big, 1, 1).is_err());
+        assert!(unfold(1, 1, big, big).is_err());
+        // 7*11*17 fits the input, but the padded 9*12*17 needs 1836 outputs.
+        assert!(
+            op.aligner_unfold_bf16(s, x, y.slice(0, 1835).unwrap(), 7, 11, 17, 3)
+                .is_err()
+        );
+        assert!(
+            op.aligner_unfold_bf16(s, x.slice(0, 1308).unwrap(), y, 7, 11, 17, 3)
+                .is_err()
         );
     }
 

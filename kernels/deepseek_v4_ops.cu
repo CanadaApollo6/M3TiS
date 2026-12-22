@@ -320,6 +320,17 @@ KERNEL ds4_stream_mean_bf16(const bf *res, bf *out, int d) {
     out[size_t(t) * d + i] = sum * .25f;
 }
 
+KERNEL ds4_stream_mean_tap(const bf *h, bf *taps, int d, int n_taps, int slot) {
+    int c = blockIdx.y * blockDim.x + threadIdx.x;
+    if (c >= d)
+        return;
+    size_t row = blockIdx.x;
+    float sum = 0;
+    for (int s = 0; s < 4; ++s)
+        sum += float(h[(row * 4 + s) * d + c]);
+    taps[(row * n_taps + slot) * d + c] = __float2bfloat16_rn(sum * .25f);
+}
+
 KERNEL ds4_mhc_post(const bf *res, const bf *x, const float *post, const float *comb, bf *out,
                     int d) {
     int i = blockIdx.y * blockDim.x + threadIdx.x, t = blockIdx.x;
@@ -450,6 +461,19 @@ KERNEL ds4_win_kv_insert(const bf *kv, const float *norm, const int *pos, const 
         linear[off] = y;
     if (gridDim.x - t <= window)
         ring[size_t(p % window) * 512 + i] = y;
+}
+
+// Draft rows stay private to the block and never enter the main KV ring.
+KERNEL ds4_dspark_kv_prep(bf *kv, const float *norm, const int *pos, const float *cs, int cap,
+                          float eps) {
+    int p = pos[blockIdx.x], i = threadIdx.x;
+    if (unsigned(p) >= unsigned(cap))
+        return;
+    kv += size_t(blockIdx.x) * 512;
+    float v = kv[i];
+    v = float(bf(v * rsqrtf(block_sum(v * v) / 512 + eps) * norm[i]));
+    v = rotate(v, 512, cs + size_t(p) * 64, false);
+    kv[i] = qat(v, 32, false);
 }
 
 // Pool before publishing state. A negative chunk-relative row refers to either
@@ -695,8 +719,53 @@ KERNEL ds4_select(const float *scores, const int *pos, byte *mask, int *idx, int
     }
 }
 
+static __device__ __forceinline__ void attend_key(const float *query, const bf *v, float *acc,
+                                                   float &mx, float &den) {
+    int lane = threadIdx.x % 32;
+    float vals[16], dot = 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        vals[i] = v[32 * i + lane];
+        dot += query[i] * vals[i];
+    }
+    float score = warp_sum(dot) * 0.04419417382415922f;
+    float next = fmaxf(mx, score), old = expf(mx - next), weight = expf(score - next);
+#pragma unroll
+    for (int i = 0; i < 16; i++)
+        acc[i] = acc[i] * old + weight * vals[i];
+    mx = next;
+    den = den * old + weight;
+}
+
 // Each warp owns a disjoint subsequence. Merge in a common max frame and
 // include the sink exactly once, including rows with no valid cache entries.
+static __device__ __forceinline__ void finish_attention(const float *acc, float mx, float den,
+                                                        const float *sink, bf *out, size_t row) {
+    int h = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __shared__ float maxes[8], sums[8], values[8][512];
+    if (!lane) {
+        maxes[warp] = mx;
+        sums[warp] = den;
+    }
+#pragma unroll
+    for (int i = 0; i < 16; i++)
+        values[warp][32 * i + lane] = acc[i];
+    __syncthreads();
+    float global = fmaxf(sink[h], -1e30f);
+    for (int i = 0; i < 8; i++)
+        global = fmaxf(global, maxes[i]);
+    float total = expf(sink[h] - global), a = 0, b = 0;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        float f = sums[i] ? expf(maxes[i] - global) : 0;
+        total += sums[i] * f;
+        a += values[i][threadIdx.x] * f;
+        b += values[i][threadIdx.x + 256] * f;
+    }
+    out[row + threadIdx.x] = total ? a / total : 0.f;
+    out[row + threadIdx.x + 256] = total ? b / total : 0.f;
+}
+
 KERNEL ds4_sparse_attend(const bf *q, const bf *ring, const bf *linear, const bf *comp,
                          const int *idx, const float *sink, const int *pos, bf *out, int window,
                          int capacity, int ratio, int topk, int offset, int linear_rows) {
@@ -733,42 +802,27 @@ KERNEL ds4_sparse_attend(const bf *q, const bf *ring, const bf *linear, const bf
                 continue;
             v = comp + size_t(key) * 512;
         }
-        float vals[16], dot = 0;
-#pragma unroll
-        for (int i = 0; i < 16; i++) {
-            vals[i] = v[32 * i + lane];
-            dot += query[i] * vals[i];
-        }
-        float score = warp_sum(dot) * 0.04419417382415922f;
-        float next = fmaxf(mx, score), old = expf(mx - next), weight = expf(score - next);
-#pragma unroll
-        for (int i = 0; i < 16; i++)
-            acc[i] = acc[i] * old + weight * vals[i];
-        mx = next;
-        den = den * old + weight;
+        attend_key(query, v, acc, mx, den);
     }
-    __shared__ float maxes[8], sums[8], values[8][512];
-    if (!lane) {
-        maxes[warp] = mx;
-        sums[warp] = den;
-    }
+    finish_attention(acc, mx, den, sink, out, row);
+}
+
+// Every draft query sees the same physical ring prefix and the entire draft, in that order.
+KERNEL ds4_dspark_attend(const bf *q, const bf *ring, const bf *draft_kv, const float *sink,
+                         bf *out, int valid_ring) {
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    size_t row = (size_t(blockIdx.x) * gridDim.y + blockIdx.y) * 512;
+    float query[16], acc[16] = {};
 #pragma unroll
     for (int i = 0; i < 16; i++)
-        values[warp][32 * i + lane] = acc[i];
-    __syncthreads();
-    float global = fmaxf(sink[h], -1e30f);
-    for (int i = 0; i < 8; i++)
-        global = fmaxf(global, maxes[i]);
-    float total = expf(sink[h] - global), a = 0, b = 0;
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-        float f = sums[i] ? expf(maxes[i] - global) : 0;
-        total += sums[i] * f;
-        a += values[i][threadIdx.x] * f;
-        b += values[i][threadIdx.x + 256] * f;
+        query[i] = q[row + 32 * i + lane];
+    float mx = -CUDART_INF_F, den = 0;
+    for (int j = warp; j < valid_ring + int(gridDim.x); j += 8) {
+        const bf *v = j < valid_ring ? ring + size_t(j) * 512
+                                     : draft_kv + size_t(j - valid_ring) * 512;
+        attend_key(query, v, acc, mx, den);
     }
-    out[row + threadIdx.x] = total ? a / total : 0.f;
-    out[row + threadIdx.x + 256] = total ? b / total : 0.f;
+    finish_attention(acc, mx, den, sink, out, row);
 }
 
 KERNEL ds4_engram_gate_add(bf *h, const bf *kv, const float *qk, const byte *mask, int d,
@@ -866,6 +920,29 @@ KERNEL ds4_swiglu_clamped_bf16(const bf *g, const bf *u, const float *w, bf *out
     if (j < d)
         out[i] = swiglu(g[i], u[i], limit, w ? w[blockIdx.x] : 1.f);
 }
+
+KERNEL ds4_bf16_swiglu_split(const bf *gate_up, bf *out, unsigned inter) {
+    size_t row = size_t(blockIdx.x) * inter;
+    for (unsigned j = blockIdx.y * blockDim.x + threadIdx.x; j < inter;
+         j += gridDim.y * blockDim.x) {
+        float g = gate_up[2 * row + j], u = gate_up[2 * row + inter + j];
+        float silu = float(__float2bfloat16_rn(g / (1.f + expf(-g))));
+        out[row + j] = __float2bfloat16_rn(silu * u);
+    }
+}
+
+// F.unfold orders each patch by (channel, dy, dx), including right/bottom padding.
+KERNEL ds4_aligner_unfold_bf16(const bf *x, bf *out, unsigned nh, unsigned nw, unsigned d,
+                               unsigned r, unsigned tiles_w, unsigned width) {
+    unsigned y0 = blockIdx.x / tiles_w * r, x0 = blockIdx.x % tiles_w * r;
+    for (unsigned col = blockIdx.y * blockDim.x + threadIdx.x; col < width;
+         col += gridDim.y * blockDim.x) {
+        unsigned y = y0 + col / r % r, xcol = x0 + col % r, c = col / (r * r);
+        out[size_t(blockIdx.x) * width + col] =
+            y < nh && xcol < nw ? x[(size_t(y) * nw + xcol) * d + c] : bf(0.f);
+    }
+}
+
 KERNEL ds4_map_expert_slots(const int *ids, const int *map, int *slots, int routes, int experts) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i < routes) {
