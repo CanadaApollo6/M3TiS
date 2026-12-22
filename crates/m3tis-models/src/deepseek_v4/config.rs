@@ -19,7 +19,20 @@ pub enum ExpertKind {
     Exl3,
 }
 
+#[derive(Clone, Debug)]
+pub struct DsparkConfig {
+    pub layers: usize,
+    pub block_size: usize,
+    pub noise_id: usize,
+    pub markov_rank: usize,
+    pub target_layers: Vec<usize>,
+    pub experts: usize,
+    pub topk: usize,
+}
+
+#[derive(Clone)]
 pub struct DeepseekV4Config {
+    pub dspark: Option<DsparkConfig>,
     pub variant: Variant,
     pub layers: usize,
     pub h: usize,
@@ -230,6 +243,44 @@ impl DeepseekV4Config {
         {
             return Err("invalid Engram layers".into());
         }
+        let dspark = if v41
+            && o.get_i64("num_nextn_predict_layers").unwrap_or(0) > 0
+            && o.get_i64("dspark_block_size").unwrap_or(0) > 0
+        {
+            let optional = |key, default| match o.get(key) {
+                None | Some(JsonVal::Null) => Ok(default),
+                Some(v) if v.as_i64() == Some(0) => Ok(default),
+                _ => dim(key),
+            };
+            let mut target_layers = ids(o, "dspark_target_layer_ids")?;
+            // Upstream collects taps in backbone traversal order.
+            target_layers.sort_unstable();
+            let ds = DsparkConfig {
+                layers: dim("num_nextn_predict_layers")?,
+                block_size: dim("dspark_block_size")?,
+                noise_id: o
+                    .get_f64("dspark_noise_token_id")
+                    .filter(|i| i.fract() == 0. && *i >= 0.)
+                    .ok_or("invalid DSpark noise id")? as usize,
+                markov_rank: dim("dspark_markov_rank")?,
+                experts: optional("dspark_n_routed_experts", experts)?,
+                topk: optional("dspark_num_experts_per_tok", topk)?,
+                target_layers,
+            };
+            if ds.target_layers.is_empty()
+                || ds.target_layers.iter().any(|&l| l >= layers)
+                || ds.target_layers.windows(2).any(|a| a[0] == a[1])
+                || ds.layers > 65535
+                || ds.experts > 512
+                || ds.topk > ds.experts.min(32)
+                || ds.noise_id >= dim("vocab_size")?
+            {
+                return Err("invalid DeepSeek DSpark configuration".into());
+            }
+            Some(ds)
+        } else {
+            None
+        };
         let mut eos_tokens = vec![1];
         if !v41
             && (root.get_i64("eos_token_id") == Some(128016)
@@ -242,6 +293,7 @@ impl DeepseekV4Config {
         }
         Ok(Self {
             variant,
+            dspark,
             layers,
             h,
             inter,
@@ -294,6 +346,22 @@ impl DeepseekV4Config {
         Ok(ChatTemplateKind::DeepseekV4Unsupported)
     }
     pub fn check_pack(&self, cat: &PackCatalog) -> Result<()> {
+        self.check_geometry(cat, self.layers, self.experts, self.topk)
+    }
+    pub fn check_dspark_pack(&self, cat: &PackCatalog) -> Result<()> {
+        let ds = self
+            .dspark
+            .as_ref()
+            .ok_or("checkpoint does not declare DSpark")?;
+        self.check_geometry(cat, ds.layers, ds.experts, ds.topk)
+    }
+    fn check_geometry(
+        &self,
+        cat: &PackCatalog,
+        layers: usize,
+        experts: usize,
+        topk: usize,
+    ) -> Result<()> {
         let kind = match cat.version {
             PackVersion::V4Mxfp4 => ExpertKind::Mxfp4,
             PackVersion::V5Mxfp8 => ExpertKind::Mxfp8,
@@ -301,10 +369,10 @@ impl DeepseekV4Config {
         };
         let elems = self.h * self.inter;
         if kind != self.kind
-            || cat.layers != self.layers
-            || cat.experts_per_layer != self.experts
-            || cat.entries.len() != self.layers * self.experts
-            || (0..self.layers).any(|l| cat.layer_live_count(l) < self.topk)
+            || cat.layers != layers
+            || cat.experts_per_layer != experts
+            || cat.entries.len() != layers * experts
+            || (0..layers).any(|l| cat.layer_live_count(l) < topk)
             || cat
                 .entries
                 .iter()
@@ -321,7 +389,7 @@ impl DeepseekV4Config {
         {
             return Err(format!(
                 "DeepSeek pack does not match {:?} {}x{} experts, {}x{}, top_k={}",
-                self.kind, self.layers, self.experts, self.h, self.inter, self.topk
+                self.kind, layers, experts, self.h, self.inter, topk
             )
             .into());
         }

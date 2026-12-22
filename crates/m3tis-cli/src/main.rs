@@ -1836,7 +1836,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         tot0 as f64 / (1u64 << 30) as f64,
         if arch == ModelArch::DeepseekV4 { "deepseek-v4" } else if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if arch == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if arch == ModelArch::MuseGlimmer { "fq4" } else if arch == ModelArch::NemotronH { "exl3/bf16" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
         load_opts.pack_head_q4,
-        if builtin_mtp { "MTP" } else if load_opts.solospec_dir.is_some() { "SoloSpec" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if arch == ModelArch::Mistral5 && !no_drafter { "MTP auto" } else if arch == ModelArch::MuseGlimmer && !no_drafter && load_opts.drafter_dir.is_none() { "DFlash2 auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
+        if builtin_mtp { "MTP" } else if load_opts.solospec_dir.is_some() { "SoloSpec" } else if matches!(arch, ModelArch::Ernie55 | ModelArch::DeepseekV4) && !no_drafter { "DSpark auto" } else if arch == ModelArch::Mistral5 && !no_drafter { "MTP auto" } else if arch == ModelArch::MuseGlimmer && !no_drafter && load_opts.drafter_dir.is_none() { "DFlash2 auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
         if load_opts.drafter_dir.is_some() && load_opts.pack_drafter_q3 { "(q3)" } else { "" },
         load_opts.lora_dir.is_some(),
         fwd_opts.adaptive_draft,
@@ -1983,10 +1983,15 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                         effort_ref,
                     )?
                 }
+                ChatTemplateKind::DeepseekV41 => {
+                    let effort: String = parse_flag(args, "--reasoning-effort", String::new());
+                    m3tis_format::chat::format_deepseek_v41_messages_segments(
+                        &msgs, &[], thinking, (!effort.trim().is_empty()).then_some(effort.as_str()),
+                    )?
+                }
                 ChatTemplateKind::Glm5
                 | ChatTemplateKind::Ernie55
                 | ChatTemplateKind::NemotronH
-                | ChatTemplateKind::DeepseekV41
                 | ChatTemplateKind::Intellect4
                 | ChatTemplateKind::DeepseekV4Unsupported => {
                     return Err("this model does not support image inputs".into());
@@ -2138,8 +2143,10 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     let tok_rd = (res.spec_stats.rounds + res.spec_stats.total_accepted) as f64
                         / res.spec_stats.rounds as f64;
                     let acc_pct = 100.0 * res.spec_stats.total_accepted as f64 / res.spec_stats.total_drafted.max(1) as f64;
-                    let spec_name = if arch == ModelArch::Ernie55 {
+                    let spec_name = if matches!(arch, ModelArch::Ernie55 | ModelArch::DeepseekV4) && engine.has_drafter() {
                         "DSpark"
+                    } else if arch == ModelArch::DeepseekV4 {
+                        "n-gram"
                     } else if builtin_mtp || arch == ModelArch::Mistral5 {
                         "MTP"
                     } else if load_opts.solospec_dir.is_some() {
@@ -2148,11 +2155,11 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                         "DFlash"
                     };
                     format!(
-                        " | {spec_name}={tok_rd:.2} tok/rd ({acc_pct:.1}% acc, {} rds, dr={:.2}s ver={:.2}s com={:.2}s)",
+                        " | {spec_name}={tok_rd:.2} tok/rd ({acc_pct:.1}% acc, {} rds, draft={:.2}ms verify={:.2}ms commit={:.2}ms)",
                         res.spec_stats.rounds,
-                        res.spec_stats.draft_secs,
-                        res.spec_stats.verify_secs,
-                        res.spec_stats.commit_secs,
+                        res.spec_stats.draft_secs * 1000.,
+                        res.spec_stats.verify_secs * 1000.,
+                        res.spec_stats.commit_secs * 1000.,
                     )
                 } else {
                     String::new()
@@ -2167,7 +2174,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 let (decode_count, decode_note) = if arch == ModelArch::Ernie55 {
                     let skipped = post_stats.nvme_tail_skipped - pre_stats.nvme_tail_skipped;
                     (generated, format!(" ({dec_steps} steps, {skipped} NVMe routes skipped)"))
-                } else if arch == ModelArch::Mistral5 || arch == ModelArch::MuseGlimmer {
+                } else if matches!(arch, ModelArch::Mistral5 | ModelArch::MuseGlimmer | ModelArch::DeepseekV4) {
                     (generated, format!(" ({dec_steps} steps)"))
                 } else {
                     (dec_steps, String::new())
@@ -2567,7 +2574,7 @@ fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     // The download itself succeeded: a pack that cannot be built here (low disk, a busy
     // directory) is a warning with the way forward, not a failed pull.
-    match exl3_pack::ensure_pack(&res.model_dir) {
+    match exl3_pack::ensure_pack_with_drafter(&res.model_dir, include_drafter) {
         Ok(_) => println!("[m3tis pull] ready: {}", res.model_dir.display()),
         Err(e) => {
             eprintln!("[m3tis pull] warning: the expert pack is not ready: {e}");
@@ -2691,6 +2698,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         args,
         auto_pull,
         |entry| solospec_dir.is_none() && drafter.allow_catalog(entry),
+        !no_drafter && solospec_dir.is_none(),
         !no_lora && lora_str.is_empty(),
     )?;
     let ckpt_dir = resolved.ckpt_dir;

@@ -20,6 +20,9 @@ impl Kernels {
         let exl = if c.kind == ExpertKind::Exl3 {
             let k = [
                 c.h,
+                c.dspark
+                    .as_ref()
+                    .map_or(0, |ds| ds.target_layers.len() * c.h),
                 c.inter,
                 c.q_rank,
                 c.heads * 512 / c.groups,
@@ -51,6 +54,8 @@ impl Kernels {
 pub(super) struct Scratch {
     pos: DeviceBuf,
     tokens: DeviceBuf,
+    image_mask: DeviceBuf,
+    engram_mask: DeviceBuf,
     h: DeviceBuf,
     res: DeviceBuf,
     x: DeviceBuf,
@@ -149,6 +154,8 @@ impl Scratch {
         Ok(Self {
             pos: f(1)?,
             tokens: f(1)?,
+            image_mask: alloc(rows)?,
+            engram_mask: alloc(rows)?,
             h: b(h * 4)?,
             res: b(h * 4)?,
             x: b(h)?,
@@ -199,10 +206,17 @@ impl Scratch {
                     .map(|p| p as i32)
                     .collect::<Vec<_>>(),
             )?,
-            qat: b([h, i * c.topk, c.q_rank, e, c.o_rank * c.groups]
-                .into_iter()
-                .max()
-                .unwrap())?,
+            qat: b([
+                h,
+                i * c.topk,
+                c.q_rank,
+                e,
+                c.o_rank * c.groups,
+                c.dspark.as_ref().map_or(0, |ds| ds.target_layers.len() * h),
+            ]
+            .into_iter()
+            .max()
+            .unwrap())?,
             route: b(h)?,
             stage: [
                 alloc(
@@ -408,23 +422,11 @@ impl Block<'_> {
         }
         Ok(())
     }
-    fn attention(&self, l: usize, w: &Layer, state: &State) -> Result<()> {
-        let s = self.s;
-        let b = self.b;
-        let c = self.c;
-        let ops = &self.k.ops;
-        let n = self.rows;
+    fn project_qkv(&self, w: &Layer, cs: F32) -> Result<()> {
+        let (s, b, c, n, ops) = (self.s, self.b, self.c, self.rows, &self.k.ops);
         let rows = n as u32;
         let v41 = c.variant == Variant::V41;
-        let r = c.ratios[l];
-        let st = &state.layers[l];
-        let src = &state.layers[c.kv_owner[l]];
         let pos = view(&b.pos)?;
-        let cs = view(if r == 0 {
-            &state.rope
-        } else {
-            &state.compressed_rope
-        })?;
         self.project(&w.qa, &b.x, &b.qr, n, false)?;
         self.k.glm.rmsnorm_bf16(
             s,
@@ -448,6 +450,26 @@ impl Block<'_> {
             (!v41).then_some(c.eps),
         )?;
         self.project(&w.kv, &b.x, &b.kv, n, false)?;
+        Ok(())
+    }
+    fn attention(&self, l: usize, w: &Layer, state: &State) -> Result<()> {
+        let s = self.s;
+        let b = self.b;
+        let c = self.c;
+        let ops = &self.k.ops;
+        let n = self.rows;
+        let rows = n as u32;
+        let v41 = c.variant == Variant::V41;
+        let r = c.ratios[l];
+        let st = &state.layers[l];
+        let src = &state.layers[c.kv_owner[l]];
+        let pos = view(&b.pos)?;
+        let cs = view(if r == 0 {
+            &state.rope
+        } else {
+            &state.compressed_rope
+        })?;
+        self.project_qkv(w, cs)?;
         let history = (n > 1).then(|| view(&b.history)).transpose()?;
         let linear = (n > 1).then(|| view(&b.win)).transpose()?;
         ops.win_kv_insert(
@@ -587,6 +609,11 @@ impl Block<'_> {
             c.heads as u32,
         )?;
         ops.inv_rope_o(s, view(&b.o)?, pos, cs, rows, c.heads as u32, v41)?;
+        self.output(w)
+    }
+    fn output(&self, w: &Layer) -> Result<()> {
+        let (s, b, c, n, ops) = (self.s, self.b, self.c, self.rows, &self.k.ops);
+        let rows = n as u32;
         let gi = c.heads * 512 / c.groups;
         match &w.oa {
             GroupedWoA::Bf16(buf) => ops.grouped_wo_a_bf16(
@@ -618,7 +645,14 @@ impl Block<'_> {
         }
         self.project(&w.ob, &b.oa, &b.y, n, false)
     }
-    fn before_experts(&self, l: usize, w: &Layer, state: &State) -> Result<()> {
+    fn before_experts(
+        &self,
+        l: usize,
+        w: &Layer,
+        state: &State,
+        images: bool,
+        draft: Option<&dspark::Dspark>,
+    ) -> Result<()> {
         let b = self.b;
         let c = self.c;
         let n = self.rows;
@@ -640,14 +674,32 @@ impl Block<'_> {
                 view(&b.h)?,
                 view(&b.ekv)?,
                 view(&e.qk)?,
-                None,
+                images.then(|| view(&b.engram_mask)).transpose()?,
                 n as u32,
                 c.h as u32,
                 c.eps,
             )?;
         }
+        if let Some(d) = draft {
+            let targets = &d.config().target_layers;
+            if let Ok(slot) = targets.binary_search(&l) {
+                ops.stream_mean_tap(
+                    s,
+                    view(&b.h)?,
+                    view(&d.taps)?,
+                    n as u32,
+                    c.h as u32,
+                    targets.len() as u32,
+                    slot as u32,
+                )?;
+            }
+        }
         self.pre(&w.attn, &w.attn_norm, false)?;
         self.attention(l, w, state)?;
+        self.feed_forward(w, images)
+    }
+    fn feed_forward(&self, w: &Layer, images: bool) -> Result<()> {
+        let (s, b, c, n, ops) = (self.s, self.b, self.c, self.rows, &self.k.ops);
         self.post(false)?;
         self.pre(&w.ffn, &w.ffn_norm, true)?;
         self.project(&w.router, &b.x, &b.logits, n, true)?;
@@ -659,7 +711,14 @@ impl Block<'_> {
         } else {
             Routing::Score {
                 bias: w.bias.as_ref().map(view).transpose()?,
-                vision: None,
+                vision: if images {
+                    Some((
+                        view(w.bias_vl.as_ref().ok_or("missing vision bias")?)?,
+                        view(&b.image_mask)?,
+                    ))
+                } else {
+                    None
+                },
             }
         };
         ops.router_sqrtsoftplus(
@@ -958,14 +1017,22 @@ impl Block<'_> {
 
 impl DeepseekV4Engine {
     pub(super) fn ingest(&mut self, tokens: &[i32]) -> Result<()> {
+        self.ingest_with_vision(tokens, &[])
+    }
+    pub(super) fn ingest_with_vision(
+        &mut self,
+        tokens: &[i32],
+        spans: &[VisionEmbedSpan<'_>],
+    ) -> Result<()> {
         if self.state.pos + tokens.len() > self.state.max_ctx {
             return Err("DeepSeek context full".into());
         }
         for chunk in tokens.chunks(self.chunk_rows) {
             let mut tmp = self.scratch.exl.take();
-            let result = self.chunk(chunk, tmp.as_mut(), None);
+            let result = self.chunk(chunk, tmp.as_mut(), None, spans);
             self.scratch.exl = tmp;
             result?;
+            self.ingest_draft(chunk.len())?;
             self.state.pos += chunk.len();
             self.state.prefix_tokens.extend_from_slice(chunk);
             if let Some(profile) = &mut self.reap_profile {
@@ -974,7 +1041,15 @@ impl DeepseekV4Engine {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(super) fn verify_lookup(&mut self, batch: &[i32]) -> Result<usize> {
+        Ok(self.verify_batch(batch, None)?.0)
+    }
+    pub(super) fn verify_batch(
+        &mut self,
+        batch: &[i32],
+        sample: Option<(&GenerateRequest<'_>, usize)>,
+    ) -> Result<(usize, Option<i32>)> {
         if batch.len() < 2
             || batch.len() > self.chunk_rows
             || self.state.pos + batch.len() > self.max_ctx()
@@ -985,7 +1060,7 @@ impl DeepseekV4Engine {
         let hash = self.state.hash.as_ref().map(|h| h.snapshot_tail());
         let mut tmp = self.scratch.exl.take();
         let mut predictions = Vec::with_capacity(batch.len() - 1);
-        let result = self.chunk(batch, tmp.as_mut(), Some(&mut predictions));
+        let result = self.chunk(batch, tmp.as_mut(), Some((&mut predictions, sample)), &[]);
         self.scratch.exl = tmp;
         result?;
         let matched = predictions
@@ -994,6 +1069,7 @@ impl DeepseekV4Engine {
             .take_while(|(a, b)| a == b && !self.cfg.eos_tokens.contains(a))
             .count();
         if matched + 1 == batch.len() {
+            self.ingest_draft(batch.len())?;
             self.state.pos += batch.len();
             self.state.prefix_tokens.extend_from_slice(batch);
         } else {
@@ -1003,13 +1079,14 @@ impl DeepseekV4Engine {
             }
             self.ingest(&batch[..=matched])?;
         }
-        Ok(matched)
+        Ok((matched, predictions.get(matched).copied()))
     }
     fn chunk(
         &mut self,
         chunk: &[i32],
         mut tmp: Option<&mut Exl3Weight>,
-        mut predictions: Option<&mut Vec<i32>>,
+        mut predictions: Option<(&mut Vec<i32>, Option<(&GenerateRequest<'_>, usize)>)>,
+        spans: &[VisionEmbedSpan<'_>],
     ) -> Result<()> {
         let b = &self.scratch;
         let s = &self.stream;
@@ -1019,6 +1096,33 @@ impl DeepseekV4Engine {
         let pos = self.state.pos;
         let mut embeddings = vec![];
         self.weights.embed.gather_into(chunk, &mut embeddings)?;
+        let mut image_mask = None;
+        for span in spans {
+            let start = pos.max(span.token_start);
+            let end = (pos + n).min(span.token_start + span.token_len);
+            if start >= end {
+                continue;
+            }
+            embeddings[(start - pos) * h..(end - pos) * h].copy_from_slice(
+                &span.embeds_bf16[(start - span.token_start) * h..(end - span.token_start) * h],
+            );
+            image_mask.get_or_insert_with(|| vec![false; n])[start - pos..end - pos].fill(true);
+        }
+        let engram_mask = if let Some(mask) = &image_mask {
+            upload(
+                s,
+                &b.image_mask,
+                &mask.iter().map(|&x| u8::from(x)).collect::<Vec<_>>(),
+            )?;
+            upload(
+                s,
+                &b.engram_mask,
+                &mask.iter().map(|&x| u8::from(!x)).collect::<Vec<_>>(),
+            )?;
+            Some(mask.iter().map(|&x| !x).collect::<Vec<_>>())
+        } else {
+            None
+        };
         let repeated: Vec<u16> = embeddings
             .chunks_exact(h)
             .flat_map(|r| r.iter().copied().cycle().take(4 * h))
@@ -1035,7 +1139,9 @@ impl DeepseekV4Engine {
         }
         let engram = if let (Some(hash), Some(store)) = (&mut self.state.hash, &self.weights.store)
         {
-            let ids = hash.push(chunk, None).map_err(|e| e.to_string())?;
+            let ids = hash
+                .push(chunk, engram_mask.as_deref())
+                .map_err(|e| e.to_string())?;
             store.fetch_all_layers(&ids, n).map_err(|e| e.to_string())?
         } else {
             vec![]
@@ -1053,10 +1159,19 @@ impl DeepseekV4Engine {
                 upload(s, &b.es, &engram[e.layer].scales)?
             }
             let resident = b.maps[l].is_some() && self.reap_profile.is_none() && self.all_resident;
-            let graph = (self.graphs_enabled && n == 1 && self.reap_profile.is_none())
-                .then(|| &mut self.graphs[l]);
+            let graph = (self.graphs_enabled
+                && n == 1
+                && image_mask.is_none()
+                && self.reap_profile.is_none())
+            .then(|| &mut self.graphs[l]);
             decode_graph::launch(graph, s, || {
-                block.before_experts(l, w, &self.state)?;
+                block.before_experts(
+                    l,
+                    w,
+                    &self.state,
+                    image_mask.is_some(),
+                    self.dspark.as_ref(),
+                )?;
                 if resident {
                     block.resident(l, &self.pool)?
                 }
@@ -1108,12 +1223,173 @@ impl DeepseekV4Engine {
             }
             block.project(&self.weights.head, &b.x, &self.state.last_logits, 1, true)?;
             if row + 1 < n
-                && let Some(out) = predictions.as_mut()
+                && let Some((out, sample)) = predictions.as_mut()
             {
-                out.push(argmax(&download(s, &self.state.last_logits, c.vocab)?));
+                let logits = download(s, &self.state.last_logits, c.vocab)?;
+                // For a point-mass proposal d, a single target draw accepts with
+                // P(d). On a mismatch it is distributed as P conditional on !=d.
+                // Carry that sample across rollback, even if replay uses a
+                // different GEMM batch size and rounds the logits differently.
+                out.push(match sample {
+                    Some((req, step)) => sample_target(&logits, req, *step + row),
+                    None => argmax(&logits),
+                });
             }
         }
         s.synchronize()?;
         Ok(())
+    }
+}
+
+impl DeepseekV4Engine {
+    /// The target has committed exactly the leading rows of the current tap matrix.
+    fn ingest_draft(&mut self, n: usize) -> Result<()> {
+        let Some(d) = &self.dspark else { return Ok(()) };
+        let st = self.state.draft.as_mut().ok_or("missing DSpark state")?;
+        let (s, c, k, b) = (&self.stream, &self.cfg, &self.kernels, &self.scratch);
+        let start = self.state.pos;
+        if start != st.pos {
+            return Err("DSpark cursor out of sync".into());
+        }
+        let rows = n.min(c.window);
+        let width = d.config().target_layers.len() * c.h;
+        let block = Block { s, c, k, b, rows };
+        let taps = if rows == n {
+            &d.taps
+        } else {
+            s.dtod_async(
+                d.tail.ptr(),
+                d.taps.at((n - rows) * width * 2),
+                rows * width * 2,
+            )?;
+            &d.tail
+        };
+        block.project(&d.weights.main, taps, &b.y, rows, false)?;
+        k.glm.rmsnorm_bf16(
+            s,
+            b.y.ptr(),
+            c.h,
+            d.weights.main_norm.ptr(),
+            b.x.ptr(),
+            c.h,
+            rows,
+            c.h,
+            c.eps,
+        )?;
+        let pos = I32::new(&b.pos)?.slice(n - rows, rows)?;
+        for (w, ring) in d.weights.layers.iter().zip(&st.rings) {
+            block.project(&w.kv, &b.x, &b.kv, rows, false)?;
+            k.ops.win_kv_insert(
+                s,
+                view(&b.kv)?,
+                view(&w.kvnorm)?,
+                pos,
+                view(&self.state.rope)?,
+                view(ring)?,
+                None,
+                None,
+                rows as u32,
+                c.eps,
+                true,
+            )?;
+        }
+        st.pos = start + n;
+        st.valid_from = st.pos.saturating_sub(c.window);
+        Ok(())
+    }
+}
+
+impl dspark::Dspark {
+    pub(super) fn forward(
+        &mut self,
+        s: &Stream,
+        k: &Kernels,
+        state: &State,
+        target: &Weights,
+        anchor: i32,
+    ) -> Result<Vec<u16>> {
+        let st = state.draft.as_ref().ok_or("missing DSpark state")?;
+        if st.pos != state.pos || st.valid_from != st.pos.saturating_sub(self.cfg.window) {
+            return Err("invalid DSpark context".into());
+        }
+        let rows = self.config().block_size;
+        let mut tokens = vec![self.config().noise_id as i32; rows];
+        tokens[0] = anchor;
+        let mut embed = vec![];
+        target.embed.gather_into(&tokens, &mut embed)?;
+        let c = &self.cfg;
+        let h = c.h;
+        let mut tmp = self.scratch.exl.take();
+        let b = &self.scratch;
+        let mut run = || -> Result<Vec<u16>> {
+            let repeated: Vec<u16> = embed
+                .chunks_exact(h)
+                .flat_map(|r| r.iter().copied().cycle().take(4 * h))
+                .collect();
+            upload(s, &b.h, &repeated)?;
+            upload(s, &b.pre, &vec![[1f32, 0., 0., 0.]; rows])?;
+            upload(
+                s,
+                &b.pos,
+                &(st.pos as i32..(st.pos + rows) as i32).collect::<Vec<_>>(),
+            )?;
+            let pos = view(&b.pos)?;
+            let cs = view(&state.rope)?;
+            let block = Block { s, c, k, b, rows };
+            let n = rows as u32;
+            for (l, w) in self.weights.layers.iter().enumerate() {
+                block.pre(&w.attn, &w.attn_norm, false)?;
+                block.project_qkv(w, cs)?;
+                k.ops
+                    .dspark_kv_prep(s, view(&b.kv)?, view(&w.kvnorm)?, pos, cs, n, c.eps)?;
+                k.ops.dspark_attend(
+                    s,
+                    view(&b.q)?,
+                    view(&st.rings[l])?,
+                    view(&b.kv)?,
+                    view(&w.sink)?,
+                    view(&b.o)?,
+                    c.window as u32,
+                    (st.pos - st.valid_from) as u32,
+                    n,
+                    c.heads as u32,
+                )?;
+                k.ops
+                    .inv_rope_o(s, view(&b.o)?, pos, cs, n, c.heads as u32, true)?;
+                block.output(w)?;
+                block.feed_forward(w, false)?;
+                if self.resident && b.maps[l].is_some() {
+                    block.resident(l, &self.pool)?;
+                } else {
+                    block.streamed(l, w, &mut self.pool, tmp.as_mut(), None)?;
+                }
+            }
+            k.ops.mhc_pre_norm(
+                s,
+                view(&b.h)?,
+                view(&b.pre)?,
+                None,
+                view(&b.x)?,
+                n,
+                h as u32,
+                c.eps,
+            )?;
+            k.glm.rmsnorm_bf16(
+                s,
+                b.x.ptr(),
+                h,
+                self.weights.norm.ptr(),
+                b.y.ptr(),
+                h,
+                rows,
+                h,
+                c.eps,
+            )?;
+            block.project(&target.head, &b.y, &self.logits, rows, true)?;
+            download(s, &b.x, rows * h)
+        };
+        let result = run();
+        self.scratch.exl = tmp;
+        result
     }
 }

@@ -2247,6 +2247,7 @@ fn is_image_recoverable_rejection(err: &str) -> bool {
         || low.contains("huffman")
         || low.contains("pixtral")
         || low.contains("muse-glimmer")
+        || low.contains("deepseek-v4.1")
 }
 
 /// Strip ALL `image_url` parts across the entire session history, replacing each multimodal

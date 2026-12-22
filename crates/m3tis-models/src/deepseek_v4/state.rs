@@ -20,6 +20,8 @@ pub(super) struct State {
     pub pos: usize,
     pub prefix_tokens: Vec<i32>,
     pub last_logits: DeviceBuf,
+    pub vision_spans: Vec<VisionSpanKey>,
+    pub draft: Option<dspark::DraftState>,
     rollback: DeviceBuf,
 }
 impl State {
@@ -52,9 +54,10 @@ impl State {
                 index_pool: (r == 4).then(|| partial(128)).transpose()?,
             })
         }
-        let rope = ctx.alloc_device(max * 64 * 4)?;
+        let rope_len = max + c.dspark.as_ref().map_or(0, |d| d.block_size);
+        let rope = ctx.alloc_device(rope_len * 64 * 4)?;
         let compressed_rope = ctx.alloc_device(max * 64 * 4)?;
-        upload(stream, &rope, &rope_table(max, c.theta, None))?;
+        upload(stream, &rope, &rope_table(rope_len, c.theta, None))?;
         upload(
             stream,
             &compressed_rope,
@@ -82,6 +85,8 @@ impl State {
             max_ctx: max,
             pos: 0,
             prefix_tokens: vec![],
+            vision_spans: vec![],
+            draft: None,
             last_logits: ctx.alloc_device(c.vocab * 4)?,
         };
         state.reset(stream)?;
@@ -90,6 +95,14 @@ impl State {
     pub fn reset(&mut self, s: &Stream) -> Result<()> {
         self.pos = 0;
         self.prefix_tokens.clear();
+        self.vision_spans.clear();
+        if let Some(d) = &mut self.draft {
+            d.pos = 0;
+            d.valid_from = 0;
+            for ring in &d.rings {
+                s.memset_d32_async(ring.ptr(), 0, ring.len() / 4)?;
+            }
+        }
         if let Some(hash) = &mut self.hash {
             hash.reset()
         }

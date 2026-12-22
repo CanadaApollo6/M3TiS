@@ -12,6 +12,8 @@
 //!   - [`VisionSpec::Inkling2`]: Inkling-2 (`Inkling-2-Mini`, upcoming `Inkling-2-Small`)
 //!     Perception-Encoder ViT with CLS token, 1-indexed `(W, H)` pairwise 2D RoPE, and LayerScale.
 
+pub mod deepseek_v41_vision;
+use deepseek_v41_vision::{DeepseekV41VisionConfig, encode_deepseek_v41_images};
 pub mod inkling2_vision;
 pub mod muse_glimmer_vision;
 pub mod pixtral;
@@ -249,6 +251,7 @@ pub enum VisionSpec {
     Qwen3Vl(Qwen3VlVisionConfig),
     Inkling2(Inkling2VisionConfig),
     Pixtral(PixtralVisionConfig),
+    DeepseekV41(DeepseekV41VisionConfig),
     MuseGlimmer(MuseGlimmerVisionConfig),
 }
 
@@ -257,6 +260,7 @@ impl VisionSpec {
         match self {
             VisionSpec::Qwen3Vl(_) => "qwen3_vl",
             VisionSpec::Inkling2(_) => "inkling2_vision",
+            VisionSpec::DeepseekV41(_) => "deepseek_v41_vision",
             VisionSpec::Pixtral(_) => "pixtral",
             VisionSpec::MuseGlimmer(_) => "muse_glimmer_vision",
         }
@@ -266,6 +270,7 @@ impl VisionSpec {
         match self {
             VisionSpec::Qwen3Vl(c) => c.image_token_id,
             VisionSpec::Inkling2(c) => c.image_token_id,
+            VisionSpec::DeepseekV41(c) => c.image_token_id,
             VisionSpec::Pixtral(c) => c.image_token_id,
             VisionSpec::MuseGlimmer(c) => c.image_token_id,
         }
@@ -276,6 +281,7 @@ impl VisionSpec {
         match self {
             VisionSpec::Qwen3Vl(c) => c.plan_image(img),
             VisionSpec::Inkling2(c) => c.plan_image(img),
+            VisionSpec::DeepseekV41(c) => c.plan_image(img),
             VisionSpec::Pixtral(c) => c.plan_image(img),
             VisionSpec::MuseGlimmer(c) => c.plan_image(img),
         }
@@ -336,6 +342,7 @@ impl VisionSpec {
                 c.image_std[2].to_bits(),
                 c.image_token_id,
             ),
+            VisionSpec::DeepseekV41(c) => format!("deepseek_v41_vision_v1:{c:?}"),
             VisionSpec::Pixtral(c) => format!(
                 "pixtral:l={}:h={}:i={}:nh={}:ps={}:sm={}:ms={}:th={}:rt={:08x}:pn={}:gt={}:tok={},{},{}",
                 c.num_hidden_layers,
@@ -456,6 +463,14 @@ fn detect_vision_spec_from_parsed(
     let vtype = vc.get_str("model_type").unwrap_or("");
     let root_type = root.get_str("model_type").unwrap_or("");
 
+    if vtype == "deepseek_v41_vision" || root_type == "deepseek_v41" {
+        if vc.get_i64("num_hidden_layers").unwrap_or(0) <= 0 ||
+            !["vision.patch_embed.proj.weight", "aligner.w1.weight", "image_start", "image_end", "image_newline"]
+                .iter().all(|&name| st.tensors.contains_key(name)) {
+            return Ok(None);
+        }
+        return Ok(Some(VisionSpec::DeepseekV41(DeepseekV41VisionConfig::parse(root, vc)?)));
+    }
     let text_type = root.get("text_config").and_then(|tc| tc.get_str("model_type"));
     let inkling_type = |ty| matches!(ty, "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text");
     if vtype == "inkling2_vision" || inkling_type(root_type) || text_type.is_some_and(inkling_type) {
@@ -529,6 +544,9 @@ pub fn encode_images_on_demand(
         }
         VisionSpec::Inkling2(cfg) => {
             encode_inkling2_images(cfg, ctx, stream, linear, &vis, &st, images)
+        }
+        VisionSpec::DeepseekV41(cfg) => {
+            encode_deepseek_v41_images(cfg, ctx, stream, linear, &vis, &st, images)
         }
         VisionSpec::Pixtral(cfg) => {
             encode_pixtral_images(cfg, ctx, stream, linear, &vis, &st, images)

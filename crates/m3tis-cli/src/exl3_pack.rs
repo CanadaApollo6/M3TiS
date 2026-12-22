@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+pub const DSPARK_PACK_NAME: &str = "dspark_experts.m3tis";
 pub const PACK_NAME: &str = "experts.m3tis";
 /// Default UE8M0 biased-exponent threshold for `--prune-dead` (`112`: prunes `w1` rows whose
 /// maximum UE8M0 block scale is `< 2^-15`, so every element magnitude is `<= 6 * 2^-16 ~= 9.2e-5`).
@@ -166,8 +167,15 @@ fn expert_layer(name: &str, prefix: &str) -> Option<usize> {
 }
 
 fn is_deepseek_expert(name: &str) -> bool {
-    name.starts_with("layers.")
-        && name.contains(".ffn.experts.")
+    name.starts_with("layers.") && is_deepseek_component(name)
+}
+
+fn is_dspark_expert(name: &str) -> bool {
+    name.starts_with("mtp.") && is_deepseek_component(name)
+}
+
+fn is_deepseek_component(name: &str) -> bool {
+    name.contains(".ffn.experts.")
         && [".trellis", ".weight", ".scale", ".weight_scale"]
             .iter()
             .any(|s| name.ends_with(s))
@@ -411,7 +419,7 @@ impl Plan {
             return Self::open_ernie(index, &listed, text, n_layers, experts);
         }
         if arch == Some(ModelArch::DeepseekV4) {
-            return Self::open_deepseek(index, &cfg, n_layers, experts, force_indexed);
+            return Self::open_deepseek(index, &cfg, false, force_indexed);
         }
         let prefix = EXPERT_PREFIXES
             .into_iter()
@@ -533,21 +541,23 @@ impl Plan {
     fn open_deepseek(
         index: SafetensorsIndex,
         config: &Value,
-        layers: usize,
-        experts: usize,
+        dspark: bool,
         force_indexed: bool,
     ) -> Result<Self> {
         let cfg = m3tis_models::deepseek_v4::DeepseekV4Config::parse(&serde_json::to_vec(config)?)?;
         let (h, i) = (cfg.h, cfg.inter);
-        if (layers, experts) != (cfg.layers, cfg.experts) {
-            return Err("DeepSeek backbone dimensions disagree".into());
-        }
+        let (prefix, layers, experts) = if dspark {
+            let ds = cfg.dspark.as_ref().ok_or("missing DSpark config")?;
+            ("mtp", ds.layers, ds.experts)
+        } else {
+            ("layers", cfg.layers, cfg.experts)
+        };
         let exl = index
             .tensors
-            .contains_key("layers.0.ffn.experts.0.w1.trellis");
+            .contains_key(&format!("{prefix}.0.ffn.experts.0.w1.trellis"));
         let mx8 = index
             .tensors
-            .contains_key("layers.0.ffn.experts.0.w1.weight_scale");
+            .contains_key(&format!("{prefix}.0.ffn.experts.0.w1.weight_scale"));
         use m3tis_models::deepseek_v4::config::ExpertKind;
         if exl != (cfg.kind == ExpertKind::Exl3) || mx8 != (cfg.kind == ExpertKind::Mxfp8) {
             return Err("DeepSeek expert tensors disagree with quantization_config".into());
@@ -558,7 +568,7 @@ impl Plan {
         for l in 0..layers {
             for e in 0..experts {
                 let mut projection = |p: usize| -> Result<Projection> {
-                    let base = format!("layers.{l}.ffn.experts.{e}.{}", ERNIE_PROJS[p]);
+                    let base = format!("{prefix}.{l}.ffn.experts.{e}.{}", ERNIE_PROJS[p]);
                     let (n, k) = if p == 2 { (h, i) } else { (i, h) };
                     let proj = if exl {
                         let key = format!("{base}.trellis");
@@ -641,7 +651,14 @@ impl Plan {
             PackVersion::V2MixedZipf
         };
         Ok(Self {
-            sources: expert_shards(&index, is_deepseek_expert),
+            sources: expert_shards(
+                &index,
+                if dspark {
+                    is_dspark_expert
+                } else {
+                    is_deepseek_expert
+                },
+            ),
             index,
             layers,
             experts,
@@ -1777,14 +1794,106 @@ pub fn build_with_options(
     prune_dead_exp: Option<u8>,
 ) -> Result<PathBuf> {
     let _lock = lock_dir(dir)?;
+    if is_companion(pack) {
+        return Err("dspark_experts.m3tis is reserved for the DSpark companion".into());
+    }
     if !force && fs::symlink_metadata(pack).is_ok() {
+        if prune_dead_exp.is_none() && detect_model_arch(dir).ok() == Some(ModelArch::DeepseekV4) {
+            let shards = Shards::scan(dir);
+            require_usable(dir, pack, &shards.sources)?;
+            companion(dir, false, true)?;
+            return Ok(pack.to_owned());
+        }
         return Err(format!(
             "{} already exists. Pass --force to replace it once the new pack is built, or delete it first.",
             pack.display()
         )
         .into());
     }
-    build_locked(dir, pack, force_indexed, force, prune_dead_exp, None, &mut || {})
+    let path = build_locked(
+        dir,
+        pack,
+        force_indexed,
+        force,
+        prune_dead_exp,
+        None,
+        &mut || {},
+    )?;
+    companion(dir, force, true)?;
+    Ok(path)
+}
+
+fn is_companion(pack: &Path) -> bool {
+    pack.file_name().is_some_and(|n| n == DSPARK_PACK_NAME)
+}
+
+fn require_usable(dir: &Path, pack: &Path, sources: &[PathBuf]) -> Result<()> {
+    match pack_state(dir, pack, Some(sources), false)? {
+        PackState::Verified | PackState::Unverified => Ok(()),
+        PackState::Broken(e) => Err(format!("invalid {}: {e}", pack.display()).into()),
+        PackState::Stale => Err(if is_companion(pack) {
+            format!(
+                "{} is stale. Delete {} and rerun to rebuild only the DSpark companion.",
+                pack.display(),
+                pack.display()
+            )
+        } else {
+            format!(
+                "{} is stale. Rebuild with 'm3tis pack {} --force'",
+                pack.display(),
+                dir.display()
+            )
+        }
+        .into()),
+    }
+}
+
+fn companion(dir: &Path, force: bool, locked: bool) -> Result<()> {
+    if detect_model_arch(dir).ok() != Some(ModelArch::DeepseekV4) {
+        return Ok(());
+    }
+    let cfg =
+        m3tis_models::deepseek_v4::DeepseekV4Config::parse(&fs::read(dir.join("config.json"))?)?;
+    if cfg.dspark.is_none() {
+        return Ok(());
+    }
+    let index = open_index(dir)?;
+    if !index
+        .tensors
+        .keys()
+        .any(|n| n.starts_with("mtp.0.ffn.experts.0."))
+    {
+        return Ok(());
+    }
+    let pack = dir.join(DSPARK_PACK_NAME);
+    let sources = expert_shards(&index, is_dspark_expert);
+    if !force && pack.try_exists()? {
+        return require_usable(dir, &pack, &sources);
+    }
+    let _lock = if locked {
+        None
+    } else {
+        match lock_dir(dir) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!(
+                    "[m3tis pack] warning: skipping DSpark companion {}: {e}",
+                    pack.display()
+                );
+                return Ok(());
+            }
+        }
+    };
+    if !force && pack.try_exists()? {
+        return require_usable(dir, &pack, &sources);
+    }
+    if let Err(e) = build_locked(dir, &pack, true, force, None, None, &mut || {}) {
+        eprintln!(
+            "[m3tis pack] warning: skipping DSpark companion {}: {e}",
+            pack.display()
+        );
+    }
+    Ok(())
 }
 
 /// Move the finished partial onto `pack`. Without `replace`, a file that appeared at `pack`
@@ -1821,10 +1930,24 @@ fn build_locked(
     // A shard replaced while the pack is planned or written (a `pull --force` in another
     // terminal) would leave a pack that mixes old and new experts, or reads them at offsets from
     // the old header: stamp the shards before their headers are read, and compare once written.
-    let sources = Shards::scan(dir).sources;
+    let sources = if is_companion(pack) {
+        expert_shards(&open_index(dir)?, is_dspark_expert)
+    } else {
+        Shards::scan(dir).sources
+    };
     let stamps = shard_stamps(&sources)?;
     mid_build();
-    let plan = Plan::open(dir, force_indexed, prune_dead_exp)?;
+    let plan = if is_companion(pack) {
+        check_shards(dir)?;
+        Plan::open_deepseek(
+            open_index(dir)?,
+            &read_json(&dir.join("config.json"))?,
+            true,
+            true,
+        )?
+    } else {
+        Plan::open(dir, force_indexed, prune_dead_exp)?
+    };
     if plan.sources != sources {
         return Err(shards_changed(dir));
     }
@@ -2045,7 +2168,7 @@ fn packs_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut packs: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("m3tis"))
+        .filter(|p| !is_companion(p) && p.extension().and_then(|s| s.to_str()) == Some("m3tis"))
         .collect();
     packs.sort();
     Ok(packs)
@@ -2083,7 +2206,12 @@ fn pack_state(
             let cfg = m3tis_models::deepseek_v4::DeepseekV4Config::parse(&fs::read(
                 dir.join("config.json"),
             )?)?;
-            if let Err(err) = cfg.check_pack(&catalog) {
+            let check = if is_companion(pack) {
+                cfg.check_dspark_pack(&catalog)
+            } else {
+                cfg.check_pack(&catalog)
+            };
+            if let Err(err) = check {
                 return Ok(PackState::Broken(err.to_string()));
             }
         }
@@ -2174,8 +2302,19 @@ fn rebuild_command(dir: &Path, pack: &Path) -> String {
 /// command. Returns the pack to load when exactly one is usable, and `None` for checkpoints
 /// without a pack loader or routed experts, or when several packs leave the choice to the
 /// loader.
+#[cfg(test)]
 pub fn ensure_pack(dir: &Path) -> Result<Option<PathBuf>> {
-    check_or_build(dir, true)
+    ensure_pack_with_drafter(dir, true)
+}
+
+/// [`ensure_pack`] with explicit control over whether optional DSpark companion packs are
+/// checked or built (`use_drafter = false` honors `--no-drafter`).
+pub fn ensure_pack_with_drafter(dir: &Path, use_drafter: bool) -> Result<Option<PathBuf>> {
+    let path = check_or_build(dir, true)?;
+    if path.is_some() && use_drafter {
+        companion(dir, false, false)?;
+    }
+    Ok(path)
 }
 
 /// [`ensure_pack`] for diagnostics (`forward-check`, `bench-moe`): where it would build a pack,
@@ -2431,8 +2570,40 @@ mod tests {
 
     #[test]
     fn deepseek_autopack_roundtrips_all_backbone_formats() {
+        deepseek_roundtrip(false);
+    }
+
+    #[test]
+    #[ignore = "requires DeepSeek V4.1 and REAP128 checkpoint headers"]
+    fn real_dspark_companion_plans() -> Result<()> {
+        for suffix in ["", "-REAP128-Coding-EXL3-3.28bpw"] {
+            let dir = PathBuf::from(format!(
+                "/mnt/models/m3tis/DeepSeek-V4.1-Flash-1214{suffix}"
+            ));
+            let index = open_index(&dir)?;
+            let cfg = read_json(&dir.join("config.json"))?;
+            if !suffix.is_empty() {
+                let pack = dir.join(PACK_NAME);
+                require_usable(&dir, &pack, &expert_shards(&index, is_deepseek_expert))?;
+            }
+            let plan = Plan::open_deepseek(index, &cfg, true, true)?;
+            assert_eq!((plan.layers, plan.experts, plan.tensors.len()), (3, 128, 384));
+            eprintln!("{} DSpark {:?}, {} expert shards", dir.display(), plan.version, plan.sources.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deepseek_dspark_companion_preserves_fresh_backbone() {
+        deepseek_roundtrip(true);
+    }
+
+    fn deepseek_roundtrip(draft: bool) {
         use PackVersion::*;
         for version in [V4Mxfp4, V5Mxfp8, V2MixedZipf] {
+            if draft && version == V5Mxfp8 {
+                continue;
+            }
             let dir = tempfile::tempdir().unwrap();
             let dir = dir.path();
             let mut cfg: Value = serde_json::from_str(if version == V5Mxfp8 {
@@ -2443,6 +2614,15 @@ mod tests {
             .unwrap();
             if version == V2MixedZipf {
                 cfg["quantization_config"] = json!({"quant_method":"exl3","codebook":"mul1"});
+            }
+            if draft {
+                let t = &mut cfg["text_config"];
+                t["num_nextn_predict_layers"] = json!(3);
+                t["dspark_block_size"] = json!(5);
+                t["dspark_markov_rank"] = json!(64);
+                t["dspark_target_layer_ids"] = json!([1, 4, 5]);
+                t["dspark_noise_token_id"] = json!(125);
+                t["dspark_n_routed_experts"] = json!(4);
             }
             fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
             let layers = if version == V5Mxfp8 { 3 } else { 6 };
@@ -2458,49 +2638,62 @@ mod tests {
                 map.insert(name, json!("routed.safetensors"));
                 data.resize(data.len() + len, fill);
             };
-            for l in 0..layers {
-                for e in 0..3 {
-                    for (p, w) in [1, 3, 2].into_iter().enumerate() {
-                        let base = format!("layers.{l}.ffn.experts.{e}.w{w}");
-                        let fill = ((l * 3 + e) * 3 + p) as u8;
-                        match version {
-                            V2MixedZipf => {
-                                add(
-                                    format!("{base}.trellis"),
-                                    "I16",
-                                    &[8, 8, if w == 2 { 64 } else { 48 }],
-                                    2,
-                                    fill,
-                                );
-                                add(format!("{base}.mul1"), "I32", &[], 4, 0);
-                                add(format!("{base}.suh"), "F16", &[128], 2, 0);
-                                add(format!("{base}.svh"), "F16", &[128], 2, 0);
-                            }
-                            V5Mxfp8 => {
-                                add(format!("{base}.weight"), "F8_E4M3", &[128, 128], 1, fill);
-                                add(
-                                    format!("{base}.weight_scale"),
-                                    "U8",
-                                    &[128, 4],
-                                    1,
-                                    128 + fill,
-                                );
-                            }
-                            _ => {
-                                add(format!("{base}.weight"), "I8", &[128, 64], 1, fill);
-                                add(format!("{base}.scale"), "F8_E8M0", &[128, 4], 1, 128 + fill);
+            for (prefix, n, experts) in
+                [("layers", layers, 3), ("mtp", if draft { 3 } else { 0 }, 4)]
+            {
+                for l in 0..n {
+                    for e in 0..experts {
+                        for (p, w) in [1, 3, 2].into_iter().enumerate() {
+                            let base = format!("{prefix}.{l}.ffn.experts.{e}.w{w}");
+                            let fill = ((l * experts + e) * 3 + p) as u8
+                                + if prefix == "mtp" { 64 } else { 0 };
+                            match version {
+                                V2MixedZipf => {
+                                    add(
+                                        format!("{base}.trellis"),
+                                        "I16",
+                                        &[8, 8, if w == 2 { 64 } else { 48 }],
+                                        2,
+                                        fill,
+                                    );
+                                    add(format!("{base}.mul1"), "I32", &[], 4, 0);
+                                    add(format!("{base}.suh"), "F16", &[128], 2, 0);
+                                    add(format!("{base}.svh"), "F16", &[128], 2, 0);
+                                }
+                                V5Mxfp8 => {
+                                    add(format!("{base}.weight"), "F8_E4M3", &[128, 128], 1, fill);
+                                    add(
+                                        format!("{base}.weight_scale"),
+                                        "U8",
+                                        &[128, 4],
+                                        1,
+                                        128 + fill,
+                                    );
+                                }
+                                _ => {
+                                    add(format!("{base}.weight"), "I8", &[128, 64], 1, fill);
+                                    add(
+                                        format!("{base}.scale"),
+                                        "F8_E8M0",
+                                        &[128, 4],
+                                        1,
+                                        128 + fill,
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
-            add(
-                "mtp.0.ffn.experts.0.w1.weight".into(),
-                "I8",
-                &[128, 64],
-                1,
-                127,
-            );
+            if !draft {
+                add(
+                    "mtp.0.ffn.experts.0.w1.weight".into(),
+                    "I8",
+                    &[128, 64],
+                    1,
+                    127,
+                );
+            }
             let header = serde_json::to_vec(&header).unwrap();
             let mut out = File::create(dir.join("routed.safetensors")).unwrap();
             out.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
@@ -2513,6 +2706,82 @@ mod tests {
             let cat = PackCatalog::open(&pack).unwrap();
             assert_eq!(cat.version, version);
             assert_eq!(cat.layers, layers);
+            if draft {
+                let companion = dir.join(DSPARK_PACK_NAME);
+                let ds = PackCatalog::open(&companion).unwrap();
+                assert_eq!(
+                    (ds.version, ds.layers, ds.experts_per_layer),
+                    (version, 3, 4)
+                );
+                let expected = fs::read(&companion).unwrap();
+                for (key, entry) in ds.entries.iter().enumerate() {
+                    for (p, c) in entry.components.iter().enumerate() {
+                        assert_eq!(expected[c.offset as usize], (64 + key * 3 + p) as u8);
+                    }
+                }
+                let original = inode(&pack);
+                let stamp = fs::read(sources_path(&pack)).unwrap();
+                for auto in [true, false] {
+                    fs::remove_file(&companion).unwrap();
+                    if auto {
+                        assert_eq!(ensure_pack(dir).unwrap().as_ref(), Some(&pack));
+                    } else {
+                        build(dir, &pack, false, false).unwrap();
+                    }
+                    assert_eq!(inode(&pack), original);
+                    assert_eq!(fs::read(sources_path(&pack)).unwrap(), stamp);
+                    assert_eq!(fs::read(&companion).unwrap(), expected);
+                    assert!(read_sources(&companion).is_some());
+                }
+                let second = inode(&companion);
+                let mut record = read_sources(&companion).unwrap();
+                record["shards"] = json!([]);
+                write_sources(&companion, &record).unwrap();
+                let stale_msg = err(ensure_pack(dir));
+                assert!(stale_msg.contains("stale"), "unexpected stale msg: {stale_msg}");
+                assert!(stale_msg.contains("Delete"), "stale companion msg must suggest delete: {stale_msg}");
+                assert!(!stale_msg.contains("--force"), "stale companion msg must not ask to rebuild backbone: {stale_msg}");
+                assert_eq!(
+                    ensure_pack_with_drafter(dir, false).unwrap().as_ref(),
+                    Some(&pack)
+                );
+                assert_eq!(inode(&pack), original);
+                assert_eq!(inode(&companion), second);
+                // Corrupt companion is refused when drafter is on, skipped when drafter is off.
+                fs::write(&companion, b"corrupt").unwrap();
+                assert!(err(ensure_pack(dir)).contains("invalid"));
+                assert_eq!(
+                    ensure_pack_with_drafter(dir, false).unwrap().as_ref(),
+                    Some(&pack)
+                );
+                // Missing companion is not built when drafter is off.
+                fs::remove_file(&companion).unwrap();
+                assert_eq!(
+                    ensure_pack_with_drafter(dir, false).unwrap().as_ref(),
+                    Some(&pack)
+                );
+                assert!(!companion.exists());
+                // Companion build failure on a read-only dir warns instead of failing serve or out-of-tree pack.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let orig_mode = fs::metadata(dir).unwrap().permissions().mode();
+                    let other = tempfile::tempdir().unwrap();
+                    let out_pack = other.path().join(PACK_NAME);
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+                    let ensure_res = ensure_pack(dir);
+                    let out_res = build(dir, &out_pack, false, false);
+                    fs::set_permissions(dir, fs::Permissions::from_mode(orig_mode)).unwrap();
+                    assert_eq!(ensure_res.unwrap().as_ref(), Some(&pack));
+                    assert!(!companion.exists());
+                    assert_eq!(out_res.unwrap(), out_pack);
+                    assert!(out_pack.exists());
+                }
+                build(dir, &pack, false, true).unwrap();
+                assert_ne!(inode(&pack), original);
+                assert!(companion.exists());
+                assert_eq!(fs::read(&companion).unwrap(), expected);
+            }
             let bytes = fs::read(&pack).unwrap();
             for (key, entry) in cat.entries.iter().enumerate() {
                 for (p, c) in entry.components.iter().enumerate() {

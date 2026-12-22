@@ -946,9 +946,17 @@ pub fn resolve_model_target(
     args: &[String],
     auto_pull: bool,
     allow_auto_drafter: impl Fn(&CatalogEntry) -> bool,
+    allow_builtin_drafter: bool,
     allow_auto_lora: bool,
 ) -> Result<ResolvedModelTarget, Box<dyn Error>> {
-    resolve_target(args, auto_pull, allow_auto_drafter, allow_auto_lora, true)
+    resolve_target(
+        args,
+        auto_pull,
+        allow_auto_drafter,
+        allow_builtin_drafter,
+        allow_auto_lora,
+        true,
+    )
 }
 
 /// [`resolve_model_target`] for diagnostics (`forward-check`, `bench-moe`): no pull, no
@@ -956,13 +964,14 @@ pub fn resolve_model_target(
 pub fn resolve_model_target_no_build(
     args: &[String],
 ) -> Result<ResolvedModelTarget, Box<dyn Error>> {
-    resolve_target(args, false, |_| false, false, false)
+    resolve_target(args, false, |_| false, false, false, false)
 }
 
 fn resolve_target(
     args: &[String],
     auto_pull: bool,
     allow_auto_drafter: impl Fn(&CatalogEntry) -> bool,
+    allow_builtin_drafter: bool,
     allow_auto_lora: bool,
     build_pack: bool,
 ) -> Result<ResolvedModelTarget, Box<dyn Error>> {
@@ -1095,7 +1104,7 @@ fn resolve_target(
         // or damaged pack is refused, never replaced.
         None => {
             let chosen = if build_pack {
-                crate::exl3_pack::ensure_pack(&ckpt_dir)?
+                crate::exl3_pack::ensure_pack_with_drafter(&ckpt_dir, allow_builtin_drafter)?
             } else {
                 crate::exl3_pack::check_pack(&ckpt_dir)?
             };
@@ -1621,7 +1630,7 @@ mod tests {
             fs::create_dir(&path).unwrap();
             fs::write(path.join("experts.m3tis"), []).unwrap();
             let model =
-                resolve_model_target(&[path.display().to_string()], false, |_| true, true).unwrap();
+                resolve_model_target(&[path.display().to_string()], false, |_| true, true, true).unwrap();
             let cat = model.catalog.unwrap();
             assert_eq!(cat.id, id);
             assert_eq!(

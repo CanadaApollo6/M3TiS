@@ -2589,7 +2589,7 @@ mod tests {
     }
 
     #[test]
-    fn primality_layout_offsets_and_multipliers_match_engram_json() {
+    fn primality_layout_offsets_and_multipliers() {
         assert!(!is_prime(0));
         assert!(!is_prime(1));
         assert!(is_prime(2));
@@ -2601,7 +2601,6 @@ mod tests {
         assert!(!is_prime(3_215_031_751));
 
         // Always verify NumPy PCG64 + SeedSequence deterministically for layers 1, 14, and 7.
-        let layout = reap128_layout();
         let mults = compute_hash_multipliers(&[1, 14], 4, 99_092).unwrap();
         assert_eq!(
             mults,
@@ -2630,11 +2629,15 @@ mod tests {
         }
         assert_ne!(extra[0], mults[0]);
         assert_ne!(extra[0], mults[1]);
+    }
 
+    #[test]
+    #[ignore = "requires /tmp/ds4_spec upstream engram.json"]
+    fn primality_layout_offsets_and_multipliers_match_engram_json() {
+        let layout = reap128_layout();
+        let mults = compute_hash_multipliers(&[1, 14], 4, 99_092).unwrap();
         let spec_path = Path::new(SPEC_DIR).join("engram.json");
-        if !spec_path.is_file() {
-            return;
-        }
+        assert!(spec_path.is_file(), "missing {}", spec_path.display());
         let ej = parse_json(&std::fs::read(&spec_path).unwrap()).unwrap();
         for (l, p_val) in ej.get("primes").unwrap().as_arr().unwrap().iter().enumerate() {
             assert_eq!(layout.flat_primes[l], parse_u64_vec(p_val));

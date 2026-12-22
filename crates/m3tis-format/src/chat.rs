@@ -5365,7 +5365,7 @@ pub fn resolve_deepseek_v41_reasoning_effort(reasoning_effort: Option<&str>) -> 
 
 enum DsV41Block<'a> {
     Text(&'a str),
-    Image,
+    Image(usize),
     ToolResult {
         tool_use_id: &'a str,
         content: Vec<DsV41SubBlock<'a>>,
@@ -5374,7 +5374,7 @@ enum DsV41Block<'a> {
 
 enum DsV41SubBlock<'a> {
     Text(&'a str),
-    Image,
+    Image(usize),
 }
 
 struct DsV41MergedMsg<'a> {
@@ -5614,7 +5614,7 @@ fn format_deepseek_v41_segments_inner<'a>(
                         .iter()
                         .map(|p| match p {
                             ChatContentPart::Text(t) => DsV41SubBlock::Text(t.as_str()),
-                            ChatContentPart::Image(_) => DsV41SubBlock::Image,
+                            ChatContentPart::Image(idx) => DsV41SubBlock::Image(*idx),
                         })
                         .collect()
                 } else {
@@ -5645,7 +5645,7 @@ fn format_deepseek_v41_segments_inner<'a>(
                         .iter()
                         .map(|p| match p {
                             ChatContentPart::Text(t) => DsV41Block::Text(t.as_str()),
-                            ChatContentPart::Image(_) => DsV41Block::Image,
+                            ChatContentPart::Image(idx) => DsV41Block::Image(*idx),
                         })
                         .collect()
                 } else {
@@ -5770,7 +5770,7 @@ fn format_deepseek_v41_segments_inner<'a>(
                 && (m.blocks.is_empty()
                     || m.blocks
                         .iter()
-                        .any(|b| matches!(b, DsV41Block::Text(_) | DsV41Block::Image))));
+                        .any(|b| matches!(b, DsV41Block::Text(_) | DsV41Block::Image(_)))));
         if starts_turn {
             last_user_idx = idx as isize;
         }
@@ -5808,8 +5808,8 @@ fn format_deepseek_v41_segments_inner<'a>(
                         }
                         match part {
                             ChatContentPart::Text(t) => push_coalesced_literal(&mut segs, t),
-                            ChatContentPart::Image(_) => {
-                                push_seg_text(&mut segs, deepseek_v41::IMAGE_PLACEHOLDER)
+                            ChatContentPart::Image(idx) => {
+                                segs.push(PromptSegment::ImagePlaceholder { image_idx: *idx })
                             }
                         }
                     }
@@ -5829,7 +5829,7 @@ fn format_deepseek_v41_segments_inner<'a>(
                     }
                     match block {
                         DsV41Block::Text(t) => push_coalesced_literal(&mut segs, t),
-                        DsV41Block::Image => push_seg_text(&mut segs, deepseek_v41::IMAGE_PLACEHOLDER),
+                        DsV41Block::Image(idx) => segs.push(PromptSegment::ImagePlaceholder { image_idx: *idx }),
                         DsV41Block::ToolResult { content, .. } => {
                             push_coalesced_literal(&mut segs, "<tool_result>");
                             for (si, sub) in content.iter().enumerate() {
@@ -5838,8 +5838,8 @@ fn format_deepseek_v41_segments_inner<'a>(
                                 }
                                 match sub {
                                     DsV41SubBlock::Text(t) => push_coalesced_literal(&mut segs, t),
-                                    DsV41SubBlock::Image => {
-                                        push_seg_text(&mut segs, deepseek_v41::IMAGE_PLACEHOLDER)
+                                    DsV41SubBlock::Image(idx) => {
+                                        segs.push(PromptSegment::ImagePlaceholder { image_idx: *idx })
                                     }
                                 }
                             }
@@ -5857,8 +5857,8 @@ fn format_deepseek_v41_segments_inner<'a>(
                         }
                         match part {
                             ChatContentPart::Text(t) => push_coalesced_literal(&mut segs, t),
-                            ChatContentPart::Image(_) => {
-                                push_seg_text(&mut segs, deepseek_v41::IMAGE_PLACEHOLDER)
+                            ChatContentPart::Image(idx) => {
+                                segs.push(PromptSegment::ImagePlaceholder { image_idx: *idx })
                             }
                         }
                     }
@@ -5884,8 +5884,8 @@ fn format_deepseek_v41_segments_inner<'a>(
                         }
                         match part {
                             ChatContentPart::Text(t) => ds_v41_push_assistant_content(&mut segs, t),
-                            ChatContentPart::Image(_) => {
-                                push_seg_text(&mut segs, deepseek_v41::IMAGE_PLACEHOLDER)
+                            ChatContentPart::Image(idx) => {
+                                segs.push(PromptSegment::ImagePlaceholder { image_idx: *idx })
                             }
                         }
                     }

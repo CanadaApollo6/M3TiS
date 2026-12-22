@@ -74,6 +74,7 @@ pub(super) struct Layer {
     pub indexer: Option<Indexer>,
     pub router: DenseWeight,
     pub bias: Option<DeviceBuf>,
+    pub bias_vl: Option<DeviceBuf>,
     pub tid: Option<DeviceBuf>,
     pub shared: [DenseWeight; 3],
     pub engram: Option<Engram>,
@@ -170,6 +171,8 @@ pub(super) fn validate_headers(
     source: &SafetensorsIndex,
     active: bool,
     cat: &PackCatalog,
+    prefix: &str,
+    vision: bool,
 ) -> Result<()> {
     let h = c.h;
     let float = |key: &str, dims: &[usize]| -> Result<()> {
@@ -211,8 +214,22 @@ pub(super) fn validate_headers(
     if c.variant == Variant::V4 {
         mix("hc_head", 4)?;
     }
+    if prefix == "mtp" {
+        let ds = c.dspark.as_ref().unwrap();
+        dense("mtp.0.main_proj", h, h * ds.target_layers.len())?;
+        float("mtp.0.main_norm.weight", &[h])?;
+        let last = ds.layers - 1;
+        float(&format!("mtp.{last}.norm.weight"), &[h])?;
+        for key in markov_keys(st, last) {
+            float(&key, &[c.vocab, ds.markov_rank])?;
+        }
+        float(
+            &format!("mtp.{last}.confidence_head.proj.weight"),
+            &[1, h + ds.markov_rank],
+        )?;
+    }
     for l in 0..c.layers {
-        let base = format!("layers.{l}");
+        let base = format!("{prefix}.{l}");
         for tag in ["attn", "ffn"] {
             mix(&format!("{base}.hc_{tag}"), 24)?;
             float(&format!("{base}.{tag}_norm.weight"), &[h])?;
@@ -276,6 +293,10 @@ pub(super) fn validate_headers(
             }
         } else {
             float(&format!("{f}.gate.bias"), &[c.experts])?;
+            let vl = format!("{f}.gate.bias_vl");
+            if vision || st.tensors.contains_key(&vl) {
+                float(&vl, &[c.experts])?;
+            }
         }
         for (p, w) in [1, 3, 2].into_iter().enumerate() {
             let (n, k) = if p == 2 { (h, c.inter) } else { (c.inter, h) };
@@ -442,12 +463,12 @@ impl Loader<'_> {
                 .transpose()?,
         })
     }
-    fn layer(&self, l: usize, cat: &PackCatalog, active: bool) -> Result<Layer> {
+    fn layer(&self, l: usize, cat: &PackCatalog, active: bool, prefix: &str) -> Result<Layer> {
         let c = self.c;
         let h = c.h;
         let r = c.ratios[l];
         let owned = c.kv_owner[l] == l;
-        let base = format!("layers.{l}");
+        let base = format!("{prefix}.{l}");
         let a = format!("{base}.attn");
         let f = format!("{base}.ffn");
         let dense = |p: &str, n, k| self.dense(&format!("{a}.{p}"), n, k, self.mode);
@@ -503,6 +524,23 @@ impl Loader<'_> {
         } else {
             None
         };
+        let load_bias = |key: &str| -> Result<DeviceBuf> {
+            shape(self.st, key, &[c.experts])?;
+            let mut bias = read_tensor_as_f32(self.st, key)?;
+            for (i, v) in bias.iter_mut().enumerate() {
+                if cat.entries[l * c.experts + i].is_pruned() {
+                    *v = f32::NEG_INFINITY
+                }
+            }
+            self.put(&bias)
+        };
+        let vl = format!("{f}.gate.bias_vl");
+        let bias_vl = self
+            .st
+            .tensors
+            .contains_key(&vl)
+            .then(|| load_bias(&vl))
+            .transpose()?;
         let (tid, bias) = if l < c.hash_layers {
             let key = format!("{f}.gate.tid2eid");
             shape(self.st, &key, &[c.vocab, c.topk])?;
@@ -536,15 +574,7 @@ impl Loader<'_> {
             }
             (Some(self.put(&ids)?), None)
         } else {
-            let key = format!("{f}.gate.bias");
-            shape(self.st, &key, &[c.experts])?;
-            let mut bias = read_tensor_as_f32(self.st, &key)?;
-            for (i, v) in bias.iter_mut().enumerate() {
-                if cat.entries[l * c.experts + i].is_pruned() {
-                    *v = f32::NEG_INFINITY
-                }
-            }
-            (None, Some(self.put(&bias)?))
+            (None, Some(load_bias(&format!("{f}.gate.bias"))?))
         };
         let mut scales = Vec::new();
         if c.kind == ExpertKind::Exl3 {
@@ -605,6 +635,7 @@ impl Loader<'_> {
             indexer,
             tid,
             bias,
+            bias_vl,
             router: self.dense(&format!("{f}.gate"), c.experts, h, DenseMode::Bf16)?,
             shared: [sw(1, c.inter, h)?, sw(3, c.inter, h)?, sw(2, h, c.inter)?],
             scales,
@@ -621,16 +652,16 @@ impl Weights {
         cat: &PackCatalog,
         opts: &LoadOptions,
         kernels: &Kernels,
+        vision: bool,
+        st: &SafetensorsIndex,
     ) -> Result<Self> {
-        let mut st = SafetensorsIndex::open_dir(dir)?;
-        st.enable_content_digest();
         let mut digest = StreamingHasher::new();
         digest.update(&st.shards_meta_digest()?.to_le_bytes());
         let mode = DenseMode::select(opts);
         let ext = opts.engram_dir.as_deref().map(external).transpose()?;
-        let source = ext.as_ref().unwrap_or(&st);
+        let source = ext.as_ref().unwrap_or(st);
         let active = ext.is_some() || table_present(source);
-        validate_headers(c, &st, source, active, cat)?;
+        validate_headers(c, st, source, active, cat, "layers", vision)?;
         let mut store = None;
         let mut tables = None;
         if let Some(layout) = &c.engram {
@@ -661,15 +692,15 @@ impl Weights {
         let ld = Loader {
             ctx,
             s,
-            st: &st,
+            st,
             c,
             kernels,
             mode,
         };
-        shape(&st, "embed.weight", &[c.vocab, c.h])?;
-        let embed = HostEmbedTable::load(&st, "embed.weight", c.vocab, c.h)?;
+        shape(st, "embed.weight", &[c.vocab, c.h])?;
+        let embed = HostEmbedTable::load(st, "embed.weight", c.vocab, c.h)?;
         let layers = (0..c.layers)
-            .map(|l| ld.layer(l, cat, store.is_some()))
+            .map(|l| ld.layer(l, cat, store.is_some(), "layers"))
             .collect::<Result<_>>()?;
         let norm = ld.f("norm.weight", &[c.h])?;
         let hc = (c.variant == Variant::V4)
@@ -696,6 +727,119 @@ impl Weights {
             store,
             tables,
             digest: digest.finish(),
+        })
+    }
+}
+
+pub(super) const DSPARK_PACK_NAME: &str = "dspark_experts.m3tis";
+
+fn markov_keys(st: &SafetensorsIndex, last: usize) -> [String; 2] {
+    let base = format!("mtp.{last}.markov_head");
+    let names = if st.tensors.contains_key(&format!("{base}.embed.weight")) {
+        ["embed", "head"]
+    } else {
+        ["markov_w1", "markov_w2"]
+    };
+    names.map(|n| format!("{base}.{n}.weight"))
+}
+
+pub(super) fn draft_geometry(
+    c: &DeepseekV4Config,
+    opts: &LoadOptions,
+    dir: &Path,
+    st: &SafetensorsIndex,
+) -> Result<Option<DeepseekV4Config>> {
+    if c.dspark.is_none() {
+        return Ok(None);
+    };
+    if opts.disable_drafter
+        || !["mtp.0.main_proj.trellis", "mtp.0.main_proj.weight"]
+            .iter()
+            .any(|&n| st.tensors.contains_key(n))
+    {
+        return Ok(None);
+    }
+    let path = dir.join(DSPARK_PACK_NAME);
+    if !path.try_exists()? {
+        eprintln!(
+            "[deepseek_v4] {DSPARK_PACK_NAME} missing, DSpark disabled. Run m3tis pack to build it."
+        );
+        return Ok(None);
+    }
+    let cat = PackCatalog::open(&path)?;
+    let draft = validate_draft_headers(c, st, &cat)?;
+    Ok(Some(draft))
+}
+
+pub(super) fn validate_draft_headers(
+    c: &DeepseekV4Config,
+    st: &SafetensorsIndex,
+    cat: &PackCatalog,
+) -> Result<DeepseekV4Config> {
+    c.check_dspark_pack(cat)?;
+    let ds = c.dspark.as_ref().unwrap();
+    // The MTP namespace uses the backbone block geometry without compression or Engram.
+    let mut draft = c.clone();
+    draft.layers = ds.layers;
+    draft.experts = ds.experts;
+    draft.topk = ds.topk;
+    draft.ratios = vec![0; ds.layers];
+    draft.kv_owner = (0..ds.layers).collect();
+    draft.index_source = vec![false; ds.layers];
+    draft.engram = None;
+    draft.candidate = None;
+    validate_headers(&draft, st, st, false, cat, "mtp", false)?;
+    Ok(draft)
+}
+
+pub(super) struct DraftWeights {
+    pub layers: Vec<Layer>,
+    pub main: DenseWeight,
+    pub main_norm: DeviceBuf,
+    pub norm: DeviceBuf,
+    pub markov: Vec<u16>,
+    pub markov_head: DeviceBuf,
+    pub confidence: Vec<f32>,
+    pub digest: u64,
+}
+impl DraftWeights {
+    pub fn load(
+        ctx: &Arc<CudaContext>,
+        s: &Stream,
+        st: &SafetensorsIndex,
+        c: &DeepseekV4Config,
+        cat: &PackCatalog,
+        opts: &LoadOptions,
+        kernels: &Kernels,
+    ) -> Result<Self> {
+        let ld = Loader {
+            ctx,
+            s,
+            st,
+            c,
+            kernels,
+            mode: DenseMode::select(opts),
+        };
+        let ds = c.dspark.as_ref().unwrap();
+        let last = ds.layers - 1;
+        let [w1, w2] = markov_keys(st, last);
+        let layers = (0..ds.layers)
+            .map(|l| ld.layer(l, cat, false, "mtp"))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            layers,
+            main: ld.dense(
+                "mtp.0.main_proj",
+                c.h,
+                c.h * ds.target_layers.len(),
+                ld.mode,
+            )?,
+            main_norm: ld.b("mtp.0.main_norm.weight", &[c.h])?,
+            norm: ld.b(&format!("mtp.{last}.norm.weight"), &[c.h])?,
+            markov: read_tensor_as_bf16(st, &w1)?,
+            markov_head: ld.b(&w2, &[c.vocab, ds.markov_rank])?,
+            confidence: read_tensor_as_f32(st, &format!("mtp.{last}.confidence_head.proj.weight"))?,
+            digest: st.content_digest(),
         })
     }
 }

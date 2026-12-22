@@ -14,7 +14,8 @@ fn embedded_geometry() {
     assert_eq!(v4.ratios, [0, 4, 128]);
     assert_eq!(v4.hash_layers, 1);
     assert_eq!(
-        v4.chat_template(Path::new("/nonexistent/v4-plain")).unwrap(),
+        v4.chat_template(Path::new("/nonexistent/v4-plain"))
+            .unwrap(),
         ChatTemplateKind::DeepseekV4Unsupported
     );
     for class in ["DeepseekV41ForCausalLM", "DeepseekV4ForCausalLM"] {
@@ -81,7 +82,7 @@ fn release_configs() -> Result<()> {
     }
     Ok(())
 }
-fn validate_release_geometry(cfg: &DeepseekV4Config, dir: &Path) -> Result<()> {
+fn test_catalog(cfg: &DeepseekV4Config) -> PackCatalog {
     use m3tis_format::{ComponentSpan, ExpertEntry, PackVersion};
     let elems = cfg.h * cfg.inter;
     let (version, k2, len) = match cfg.kind {
@@ -91,7 +92,7 @@ fn validate_release_geometry(cfg: &DeepseekV4Config, dir: &Path) -> Result<()> {
     };
     let aligned_len = len.next_multiple_of(4096);
     let parts = cfg.layers * cfg.experts;
-    let mut cat = PackCatalog {
+    PackCatalog {
         version,
         layers: cfg.layers,
         experts_per_layer: cfg.experts,
@@ -112,7 +113,10 @@ fn validate_release_geometry(cfg: &DeepseekV4Config, dir: &Path) -> Result<()> {
             })
             .collect(),
         pruned_provenance: None,
-    };
+    }
+}
+fn validate_release_geometry(cfg: &DeepseekV4Config, dir: &Path) -> Result<()> {
+    let mut cat = test_catalog(cfg);
     let opts = LoadOptions {
         max_ctx: 8192,
         ..Default::default()
@@ -177,7 +181,20 @@ fn fixture(mode: &str) -> Result<Fixture> {
         ] {
             fs::copy(src.join(name), dir.join(name))?;
         }
-        if mode == "exl" {
+        if mode == "vl" {
+            fs::copy(src.join("image.bin"), dir.join("image.bin"))?;
+        }
+        if matches!(mode, "vl" | "draft_exl") {
+            for name in [
+                "dspark_experts.m3tis",
+                "draft.bin",
+                "draft_ids.bin",
+                "confidence.bin",
+            ] {
+                fs::copy(src.join(name), dir.join(name))?;
+            }
+        }
+        if matches!(mode, "exl" | "draft_exl") {
             fs::create_dir(dir.join("external"))?;
             fs::copy(
                 src.join("external/engram.safetensors"),
@@ -209,6 +226,9 @@ fn fixture(mode: &str) -> Result<Fixture> {
     Ok(tmp)
 }
 fn compare(label: &str, a: &[f32], b: &[f32], tolerance: f32) {
+    compare_cosine(label, a, b, tolerance, 0.9999)
+}
+fn compare_cosine(label: &str, a: &[f32], b: &[f32], tolerance: f32, min_cosine: f64) {
     assert_eq!(a.len(), b.len());
     assert!(a.iter().chain(b).all(|x| x.is_finite()));
     let dot = |x: &[f32], y: &[f32]| {
@@ -228,7 +248,7 @@ fn compare(label: &str, a: &[f32], b: &[f32], tolerance: f32) {
         &a[..4],
         &b[..4]
     );
-    assert!(err <= tolerance && cosine > 0.9999);
+    assert!(err <= tolerance && cosine > min_cosine);
 }
 fn gpu(mode: &str) -> Result<()> {
     let tmp = fixture(mode)?;
@@ -447,4 +467,378 @@ fn gpu_intellect_mxfp8() -> Result<()> {
 #[ignore = "requires /tmp/ds4_spec or M3TIS_DS4_FIXTURES upstream GPU oracle"]
 fn gpu_flash_mxfp4() -> Result<()> {
     gpu("flash")
+}
+
+#[test]
+#[ignore = "requires CUDA and V4.1 PyTorch sources"]
+fn gpu_dspark_mxfp4_vision() -> Result<()> {
+    gpu_dspark("vl")
+}
+#[test]
+#[ignore = "requires CUDA and V4.1 PyTorch sources"]
+fn gpu_dspark_exl3() -> Result<()> {
+    gpu_dspark("draft_exl")
+}
+
+fn gpu_dspark(mode: &str) -> Result<()> {
+    let tmp = fixture(mode)?;
+    let dir = &tmp.0;
+    let pack = dir.join("experts.m3tis");
+    let vl = mode == "vl";
+    let mut opts = LoadOptions {
+        max_ctx: 144,
+        max_chunk_rows: 3,
+        prefill_batch: 3,
+        pack_dense_q4: true,
+        pack_head_q4: false,
+        vram_gib: Some(0.01),
+        ram_gib: 0.02,
+        prewarm_vram: true,
+        prewarm_ram: true,
+        prewarm_cold: true,
+        prefix_cache_dir: Some(dir.join("cache")),
+        prefix_cache_max_gib: 0.1,
+        prefix_cache_slots: 2,
+        engram_dir: (!vl).then(|| dir.join("external")),
+        disable_drafter: false,
+        ..Default::default()
+    };
+    let ctx = CudaContext::new(0)?;
+    let before = ctx.mem_info()?.0;
+    let mut engine = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+    assert!(engine.has_drafter() && engine.dspark.as_ref().unwrap().resident);
+    assert_eq!(engine.chunk_rows, 6);
+    assert_eq!(engine.health().vision, vl);
+    let mut tokens: Vec<i32> = (0..25).map(|i| (i * 29 + 7) % 128).collect();
+    let mut spans = vec![];
+    let encoded;
+    if vl {
+        let pixels = (0usize..28 * 20)
+            .flat_map(|i| {
+                let ch = |j: usize| (j * 13 + j / 37) as u8;
+                [ch(3 * i), ch(3 * i + 1), ch(3 * i + 2), 255]
+            })
+            .collect();
+        let img = DecodedImage::from_rgba(28, 20, pixels, false)?;
+        let spec = engine.vision_spec().unwrap();
+        let layout = spec.plan_image(&img)?;
+        encoded = engine.encode_images(&[img])?.remove(0);
+        assert_eq!(encoded.token_count, layout.token_count);
+        tokens[3..3 + encoded.token_count].fill(spec.image_token_id());
+        spans.push(VisionEmbedSpan {
+            token_start: 3,
+            token_len: encoded.token_count,
+            grid_thw: encoded.grid_thw,
+            embeds_bf16: &encoded.embeds_bf16,
+            content_sha256: encoded.content_sha256,
+        });
+    }
+    let floats = |name: &str| -> Result<Vec<f32>> {
+        Ok(fs::read(dir.join(name))?
+            .chunks_exact(4)
+            .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+            .collect())
+    };
+    let ids: Vec<_> = fs::read(dir.join("draft_ids.bin"))?
+        .chunks_exact(4)
+        .map(|x| i32::from_le_bytes(x.try_into().unwrap()))
+        .collect();
+    let req = GenerateRequest {
+        prompt_tokens: &tokens,
+        vision_spans: &spans,
+        max_tokens: 14,
+        max_drafts: 5,
+        conf_threshold: 0.,
+        temperature: 0.,
+        top_p: 1.,
+        min_p: 0.,
+        seed: 23,
+        fwd_opts: Default::default(),
+    };
+    let hit = engine.prepare_prompt(&tokens, &spans)?;
+    assert_eq!(hit.tokens, 0);
+    let logits = engine.last_logits_host()?;
+    let expected = floats("reference.bin")?;
+    if vl {
+        // Independent CPU linear+bias rounding can move the BF16 inputs across
+        // quantization bins. Also check the target with identical image rows.
+        let image = fs::read(dir.join("image.bin"))?
+            .chunks_exact(2)
+            .map(|x| u16::from_le_bytes(x.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        let rows = |data: &[u16]| {
+            data.iter()
+                .copied()
+                .map(vision::bf16_to_f32)
+                .collect::<Vec<_>>()
+        };
+        compare_cosine(
+            "synthetic tower",
+            &rows(spans[0].embeds_bf16),
+            &rows(&image),
+            0.04,
+            0.9995,
+        );
+        let exact = [VisionEmbedSpan {
+            embeds_bf16: &image,
+            ..spans[0]
+        }];
+        engine.prepare_prompt(&tokens, &exact)?;
+        compare(
+            "same image rows",
+            &engine.last_logits_host()?,
+            &expected,
+            1e-6,
+        );
+        let identical = engine.draft_trace(ids[0])?;
+        assert_eq!(identical.0, ids[1..]);
+        compare(
+            "same rows draft",
+            &identical.1,
+            &floats("draft.bin")?,
+            0.005,
+        );
+        compare(
+            "same rows confidence",
+            &identical.2,
+            &floats("confidence.bin")?,
+            0.0005,
+        );
+        engine.prepare_prompt(&tokens, &spans)?;
+        compare_cosine("multimodal prefill", &logits, &expected, 0.05, 0.9995);
+    } else {
+        compare("EXL3 prefill", &logits, &expected, 0.02);
+    }
+    let anchor = argmax(&logits);
+    assert_eq!(ids[0], anchor);
+    let trace = engine.draft_trace(anchor)?;
+    eprintln!("{mode} tokens {:?} vs {:?}", trace.0, &ids[1..]);
+    compare(
+        &format!("{mode} draft"),
+        &trace.1,
+        &floats("draft.bin")?,
+        0.04,
+    );
+    compare(
+        &format!("{mode} confidence"),
+        &trace.2,
+        &floats("confidence.bin")?,
+        0.005,
+    );
+    assert_eq!(trace.0, ids[1..]);
+    assert_eq!(engine.propose_block(anchor, 5, 1.)?.len(), 1);
+    assert!(before.saturating_sub(ctx.mem_info()?.0) < 1 << 30);
+    engine.prepare(&[3, 5, 7])?;
+    let ram = engine.prepare_prompt(&tokens, &spans)?;
+    assert_eq!((ram.tokens, ram.disk), (tokens.len(), false));
+    assert_eq!(engine.draft_trace(anchor)?, trace);
+    drop(engine);
+    let mut engine = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+    let disk = engine.prepare_prompt(&tokens, &spans)?;
+    assert_eq!((disk.tokens, disk.disk), (25, true));
+    assert_eq!(engine.last_logits_host()?, logits);
+    assert_eq!(engine.draft_trace(anchor)?, trace);
+    if vl {
+        let mut changed = spans.clone();
+        changed[0].content_sha256 = [0; 32];
+        assert_eq!(engine.prepare_prompt(&tokens, &changed)?.tokens, 0);
+        assert_eq!(engine.prepare_prompt(&tokens, &[])?.tokens, 0);
+        assert_ne!(engine.last_logits_host()?, logits);
+    }
+    let mut run = |r: &GenerateRequest<'_>| -> Result<Vec<i32>> {
+        let mut emitted = vec![];
+        let result = engine.generate_stream(r, &mut |id| {
+            emitted.push(id);
+            true
+        })?;
+        assert_eq!(result.generated_tokens, emitted);
+        eprintln!(
+            "{mode} T={} rounds={} accepted={}/{}",
+            r.temperature,
+            result.spec_stats.rounds,
+            result.spec_stats.total_accepted,
+            result.spec_stats.total_drafted
+        );
+        assert!(result.spec_stats.rounds > 0);
+        Ok(emitted)
+    };
+    let greedy = run(&req)?;
+    let stochastic = GenerateRequest {
+        temperature: 0.83,
+        top_p: 0.82,
+        min_p: 0.24,
+        ..req
+    };
+    let sampled = run(&stochastic)?;
+    assert!(greedy.len() >= 6);
+    engine.prepare_prompt(&tokens, &spans)?;
+    // Force a fully accepted six-row verification and a mismatch after two matches.
+    assert_eq!(engine.verify_lookup(&greedy[..6])?, 5);
+    let after = engine.draft_trace(greedy[5])?;
+    engine.prepare_prompt(&tokens, &spans)?;
+    let mut bad = greedy[..6].to_vec();
+    bad[3] = (bad[3] + 1) % 128;
+    assert_eq!(engine.verify_lookup(&bad)?, 2);
+    engine.ingest(&greedy[3..6])?;
+    assert_eq!(engine.draft_trace(greedy[5])?, after);
+    assert_eq!(engine.state.draft.as_ref().unwrap().pos, 31);
+    // The callback may stop before all accepted rows have been emitted.
+    let mut count = 0;
+    let stopped = engine.generate_stream(&req, &mut |_| {
+        count += 1;
+        count < 2
+    })?;
+    assert_eq!(stopped.generated_tokens, greedy[..2]);
+    assert_eq!(stopped.finish_reason, "stop");
+    assert_eq!(engine.state.draft.as_ref().unwrap().pos, engine.state.pos);
+    assert!(engine.state.pos <= tokens.len() + count);
+    let eos = greedy[2];
+    engine.cfg.eos_tokens = vec![eos];
+    let stopped = engine.generate_stream(&req, &mut |_| true)?;
+    assert_eq!(
+        stopped.generated_tokens,
+        greedy[..greedy.iter().position(|&x| x == eos).unwrap()]
+    );
+    assert_eq!(stopped.finish_reason, "stop");
+    assert_eq!(engine.state.draft.as_ref().unwrap().pos, engine.state.pos);
+    drop(engine);
+
+    // Ingest a whole prompt longer than the ring without restoring a cached prefix.
+    let mut wide = DeepseekV4Engine::load(
+        &ctx,
+        dir,
+        &pack,
+        &LoadOptions {
+            max_chunk_rows: tokens.len(),
+            prefill_batch: tokens.len(),
+            prefix_cache_slots: 0,
+            ..opts.clone()
+        },
+    )?;
+    assert_eq!(wide.prepare_prompt(&tokens, &spans)?.tokens, 0);
+    assert_eq!(wide.draft_trace(anchor)?, trace);
+    drop(wide);
+    opts.disable_drafter = true;
+    let mut serial = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+    assert!(!serial.has_drafter());
+    assert_eq!(
+        serial
+            .generate_stream(
+                &GenerateRequest {
+                    max_drafts: 0,
+                    ..req
+                },
+                &mut |_| true
+            )?
+            .generated_tokens,
+        greedy
+    );
+    assert_eq!(
+        serial
+            .generate_stream(
+                &GenerateRequest {
+                    max_drafts: 0,
+                    ..stochastic
+                },
+                &mut |_| true
+            )?
+            .generated_tokens,
+        sampled
+    );
+    drop(serial);
+    let path = dir.join(weights::DSPARK_PACK_NAME);
+    opts.disable_drafter = false;
+    let mut tiny_ram = opts.clone();
+    tiny_ram.ram_gib = 0.0;
+    assert!(!DeepseekV4Engine::load(&ctx, dir, &pack, &tiny_ram)?.has_drafter());
+    let mut tiny_vram = opts.clone();
+    tiny_vram.vram_gib = Some(0.0);
+    assert!(!DeepseekV4Engine::load(&ctx, dir, &pack, &tiny_vram)?.has_drafter());
+    fs::write(&path, b"broken")?;
+    assert!(DeepseekV4Engine::load(&ctx, dir, &pack, &opts).is_err());
+    fs::remove_file(path)?;
+    assert!(!DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?.has_drafter());
+    Ok(())
+}
+
+#[test]
+fn dspark_geometry_and_defaults() {
+    let base = include_str!("fixture.json").replace(
+        r#""hidden_size": 128"#,
+        r#""hidden_size": 128,
+        "num_nextn_predict_layers":3, "dspark_block_size":5, "dspark_noise_token_id":125,
+        "dspark_markov_rank":64, "dspark_target_layer_ids":[5,1,4]"#,
+    );
+    let cfg = DeepseekV4Config::parse(base.as_bytes()).unwrap();
+    let ds = cfg.dspark.unwrap();
+    // Missing dspark_n_routed_experts / dspark_num_experts_per_tok fall back to backbone (3, 2).
+    assert_eq!(
+        (ds.layers, ds.experts, ds.topk, ds.block_size),
+        (3, 3, 2, 5)
+    );
+    assert_eq!(ds.target_layers, [1, 4, 5]);
+    // Explicit 0 also falls back to backbone counts, matching upstream get_moe_config.
+    let zero_cfg = DeepseekV4Config::parse(
+        base.replace(
+            "[5,1,4]",
+            r#"[5,1,4], "dspark_n_routed_experts":0, "dspark_num_experts_per_tok":0"#,
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let zds = zero_cfg.dspark.unwrap();
+    assert_eq!((zds.experts, zds.topk), (3, 2));
+    for invalid in [
+        "[]",
+        "[6]",
+        "[1,1]",
+        r#"[2], "dspark_n_routed_experts":513"#,
+        r#"[2], "dspark_num_experts_per_tok":33"#,
+        r#"[2], "dspark_n_routed_experts":1"#,
+    ] {
+        assert!(DeepseekV4Config::parse(base.replace("[5,1,4]", invalid).as_bytes()).is_err());
+    }
+    assert!(DeepseekV4Config::parse(base.replace("125", "128").as_bytes()).is_err());
+}
+
+#[test]
+#[ignore = "requires stock and REAP128 safetensors headers"]
+fn real_dspark_headers() -> Result<()> {
+    for suffix in ["", "-REAP128-Coding-EXL3-3.28bpw"] {
+        let dir = PathBuf::from(format!(
+            "/mnt/models/m3tis/DeepSeek-V4.1-Flash-1214{suffix}"
+        ));
+        let raw = fs::read(dir.join("config.json"))?;
+        let c = DeepseekV4Config::parse(&raw)?;
+        let st = SafetensorsIndex::open_dir(&dir)?;
+        let vision = vision::detect_vision_spec_from_loaded(&dir, &raw, &st)?;
+        assert_eq!(vision.is_some(), suffix.is_empty());
+        let ds = c.dspark.as_ref().unwrap();
+        assert_eq!(
+            (ds.layers, ds.experts, ds.topk, ds.target_layers.len() * c.h),
+            (3, 128, 3, 15360)
+        );
+        // Validate the actual headers without building either multi-GiB expert pack.
+        let mut geo = c.clone();
+        geo.layers = ds.layers;
+        geo.experts = ds.experts;
+        let mut cat = test_catalog(&geo);
+        if c.kind == ExpertKind::Exl3 {
+            for e in &mut cat.entries {
+                for (p, w) in [1, 3, 2].iter().enumerate() {
+                    let key = format!("mtp.{}.ffn.experts.{}.w{w}.trellis", e.layer, e.expert);
+                    let tr = st.get(&key)?;
+                    e.components[p].k2 = (tr.shape[2] / 8) as u8;
+                    e.components[p].len = tr.nbytes;
+                }
+            }
+        }
+        weights::validate_draft_headers(&c, &st, &cat)?;
+        eprintln!(
+            "validated {:?} MTP headers, vision={}",
+            c.kind,
+            vision.is_some()
+        );
+    }
+    Ok(())
 }

@@ -25,6 +25,9 @@ impl PrefixCache {
         pack: &Path,
         meta: &std::fs::Metadata,
         pool: &TieredExpertPool,
+        vision: Option<&VisionSpec>,
+        draft: Option<&dspark::Dspark>,
+        ckpt: &Path,
     ) -> Self {
         let disk = (|| {
             if opts.prefix_cache_slots == 0 {
@@ -35,6 +38,18 @@ impl PrefixCache {
             let mut h = StreamingHasher::new();
             h.update(b"deepseek_v4_pfx_v2");
             h.update(raw);
+            if let Some(spec) = vision {
+                h.update(spec.fingerprint_tag().as_bytes());
+            }
+            if let Some(d) = draft {
+                let path = ckpt.join(weights::DSPARK_PACK_NAME);
+                let meta = std::fs::metadata(&path).ok()?;
+                let id =
+                    digest_pack_identity(&path, d.pool.pack_fd(), &meta, &d.pool.catalog).ok()?;
+                h.update(b"dspark_v1");
+                h.update(&id.to_le_bytes());
+                h.update(&d.weights.digest.to_le_bytes());
+            }
             h.update(&weights.digest.to_le_bytes());
             h.update(&pool.catalog.pruned_mask_hash().to_le_bytes());
             let pack_id = digest_pack_identity(pack, pool.pack_fd(), meta, &pool.catalog)
@@ -61,7 +76,8 @@ impl PrefixCache {
     }
 
     fn remember(&mut self, snapshot: Snapshot) {
-        self.ram.retain(|s| s.tokens != snapshot.tokens);
+        self.ram
+            .retain(|s| s.tokens != snapshot.tokens || s.vision_spans != snapshot.vision_spans);
         if self.ram.len() == self.slots {
             self.ram.pop_front();
         }
@@ -74,12 +90,14 @@ impl PrefixCache {
         cfg: &DeepseekV4Config,
         state: &mut State,
         prompt: &[i32],
+        keys: &[VisionSpanKey],
     ) -> Result<PrefixHit> {
         let mut live = PrefixHit::default();
         if self.slots != 0
             && state.pos > 0
             && state.pos <= prompt.len()
             && prompt[..state.pos] == state.prefix_tokens[..state.pos]
+            && vision::vision_prefix_keys_compatible(state.pos, &state.vision_spans, keys)
         {
             live.tokens = state.pos;
         }
@@ -99,7 +117,10 @@ impl PrefixCache {
             .enumerate()
             .filter(|(_, snap)| {
                 let n = snap.tokens.len();
-                n > live.tokens && n <= prompt.len() && prompt[..n] == snap.tokens[..]
+                n > live.tokens
+                    && n <= prompt.len()
+                    && prompt[..n] == snap.tokens[..]
+                    && vision::vision_prefix_keys_compatible(n, &snap.vision_spans, keys)
             })
             .max_by_key(|(_, snap)| snap.tokens.len())
             .map(|(i, snap)| (i, snap.tokens.len()));
@@ -107,7 +128,7 @@ impl PrefixCache {
         let resident_tokens = ram.map_or(live.tokens, |(_, n)| n);
 
         while let Some((index, matched)) = self.disk.as_ref().and_then(|disk| {
-            disk.find_best_keys_filtered(prompt, &[], state.max_ctx, true, false)
+            disk.find_best_keys_filtered(prompt, keys, state.max_ctx, true, state.draft.is_some())
                 .filter(|&(_, n)| n > resident_tokens)
         }) {
             let disk = self.disk.as_mut().unwrap();
@@ -115,14 +136,19 @@ impl PrefixCache {
             match loaded {
                 Ok((meta, body))
                     if !meta.has_tiered_kv
-                        && !meta.has_drafter
-                        && meta.vision_spans.is_empty()
+                        && meta.has_drafter == state.draft.is_some()
+                        && vision::vision_prefix_keys_compatible(
+                            matched,
+                            &meta.vision_spans,
+                            keys,
+                        )
                         && meta.has_logits
                         && meta.tokens.len() == matched
                         && prompt.starts_with(&meta.tokens) =>
                 {
                     let snapshot = Snapshot {
                         tokens: meta.tokens,
+                        vision_spans: meta.vision_spans,
                         ..body
                     };
                     snapshot.restore(stream, cfg, state)?;
@@ -165,10 +191,10 @@ impl PrefixCache {
             && let Err(err) = disk.save_stream(
                 &DiskPrefixMeta {
                     tokens: &snapshot.tokens,
-                    vision_spans: &[],
+                    vision_spans: &snapshot.vision_spans,
                     pos: state.pos,
                     has_logits: true,
-                    has_drafter: false,
+                    has_drafter: state.draft.is_some(),
                     has_tiered_kv: false,
                 },
                 |w| w.write_all(&snapshot.payload),
@@ -182,6 +208,7 @@ impl PrefixCache {
 }
 
 struct Snapshot {
+    vision_spans: Vec<VisionSpanKey>,
     tokens: Vec<i32>,
     payload: Vec<u8>,
 }
@@ -191,7 +218,11 @@ impl Snapshot {
             .hash
             .as_ref()
             .map_or(0, |h| pos.min(h.tables().layout.max_ngram_size - 1) * 4);
-        tail + state.regions(c, pos).iter().map(|(_, n)| n).sum::<usize>()
+        tail + state
+            .draft
+            .as_ref()
+            .map_or(0, |d| 8 + d.rings.iter().map(DeviceBuf::len).sum::<usize>())
+            + state.regions(c, pos).iter().map(|(_, n)| n).sum::<usize>()
     }
     fn capture(stream: &Stream, c: &DeepseekV4Config, state: &State) -> Result<Self> {
         let len = Self::size(c, state, state.pos);
@@ -205,6 +236,14 @@ impl Snapshot {
                 off += n
             }
         }
+        if let Some(d) = &state.draft {
+            payload[off..off + 8].copy_from_slice(&(d.valid_from as u64).to_le_bytes());
+            off += 8;
+            for ring in &d.rings {
+                unsafe { stream.dtoh_async(payload[off..].as_mut_ptr(), ring.ptr(), ring.len())? }
+                off += ring.len();
+            }
+        }
         stream.synchronize()?;
         if let Some(hash) = &state.hash {
             for v in hash.snapshot_tail().tail {
@@ -214,6 +253,7 @@ impl Snapshot {
         }
         Ok(Self {
             tokens: state.prefix_tokens.clone(),
+            vision_spans: state.vision_spans.clone(),
             payload,
         })
     }
@@ -226,7 +266,17 @@ impl Snapshot {
                 off += n
             }
         }
+        if let Some(d) = &mut state.draft {
+            d.valid_from = u64::from_le_bytes(self.payload[off..off + 8].try_into()?).try_into()?;
+            d.pos = pos;
+            off += 8;
+            for ring in &d.rings {
+                unsafe { stream.htod_async(ring.ptr(), self.payload[off..].as_ptr(), ring.len())? }
+                off += ring.len();
+            }
+        }
         stream.synchronize()?;
+        state.vision_spans.clone_from(&self.vision_spans);
         if let Some(hash) = &mut state.hash {
             let tail = self.payload[off..]
                 .chunks_exact(4)
@@ -256,8 +306,20 @@ impl Snapshot {
         payload.try_reserve_exact(n).map_err(io::Error::other)?;
         payload.resize(n, 0u8);
         r.read_exact(&mut payload)?;
+        if state.draft.is_some() {
+            let off = state.regions(c, pos).iter().map(|(_, n)| n).sum::<usize>();
+            if u64::from_le_bytes(payload[off..off + 8].try_into().unwrap())
+                != pos.saturating_sub(c.window) as u64
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid DSpark window",
+                ));
+            }
+        }
         Ok(Self {
             tokens: vec![],
+            vision_spans: vec![],
             payload,
         })
     }

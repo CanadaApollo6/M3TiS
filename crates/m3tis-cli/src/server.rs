@@ -706,7 +706,7 @@ fn render_chat_segments_with_spans(
             reasoning_effort,
         ),
         ChatTemplateKind::DeepseekV41 | ChatTemplateKind::Intellect4 => {
-            if has_images {
+            if has_images && chat_template == ChatTemplateKind::Intellect4 {
                 return Err("this model does not support image inputs".to_owned());
             }
             let segments = if chat_template == ChatTemplateKind::Intellect4 {
@@ -722,7 +722,7 @@ fn render_chat_segments_with_spans(
             Ok((segments, Vec::new()))
         }
         ChatTemplateKind::DeepseekV4Unsupported => Err(
-            "DeepSeek-V4 chat formatting is not supported on non-INTELLECT-4 checkpoints; use --tokens (or an INTELLECT-4 / DeepSeek-V4.1 checkpoint)".to_owned(),
+            "DeepSeek-V4 chat formatting is not supported on non-INTELLECT-4 checkpoints; use /v1/completions or --tokens (or an INTELLECT-4 / DeepSeek-V4.1 checkpoint)".to_owned(),
         ),
         ChatTemplateKind::Ernie55 => format_ernie55_messages_segments_with_spans(
             messages,
@@ -3680,11 +3680,14 @@ fn log_request_stats(req_id: &str, streamed: bool, done: &InferDone) {
     let dgb = (done.post_stats.disk_bytes - done.pre_stats.disk_bytes) as f64 / 1e9;
     let spec_info = if done.spec_stats.rounds > 0 {
         format!(
-            " | dflash={:.2} tok/rd ({}/{})",
+            " | spec={:.2} tok/rd ({}/{} = {:.1}% accepted, draft={:.2}ms verify={:.2}ms)",
             (done.spec_stats.rounds + done.spec_stats.total_accepted) as f64
                 / done.spec_stats.rounds as f64,
             done.spec_stats.total_accepted,
-            done.spec_stats.total_drafted
+            done.spec_stats.total_drafted,
+            100.0 * done.spec_stats.total_accepted as f64 / done.spec_stats.total_drafted.max(1) as f64,
+            done.spec_stats.draft_secs * 1000.,
+            done.spec_stats.verify_secs * 1000.,
         )
     } else if done.batch_size > 1 {
         format!(
@@ -4948,6 +4951,51 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_v41_images_expand_only_from_typed_parts() {
+        use m3tis_format::chat::ChatContentPart as Part;
+        let mut msg = RichChatMessage {
+            role: "user".into(),
+            content: String::new(),
+            content_parts: vec![Part::Image(1), Part::Text("a".into()), Part::Image(0)],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        };
+        let render = |m: &RichChatMessage, kind| {
+            render_chat_segments_with_spans(kind, std::slice::from_ref(m), &[], false, None, true, true)
+        };
+        let (segments, _) = render(&msg, ChatTemplateKind::DeepseekV41).unwrap();
+        assert!(render(&msg, ChatTemplateKind::Intellect4).is_err());
+        let tok =
+            BpeTokenizer::from_json_bytes(br#"{"model":{"merges":[],"vocab":{"a":10}}}"#).unwrap();
+        let layouts = [
+            VisionImageLayout {
+                token_count: 4,
+                grid_thw: [1, 1, 1],
+            },
+            VisionImageLayout {
+                token_count: 8,
+                grid_thw: [1, 2, 2],
+            },
+        ];
+        let (tokens, spans) =
+            tokenize_prompt_segments_for_vision(&tok, &segments, &layouts, 129264, None);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(tokens.iter().filter(|&&v| v == 129264).count(), 12);
+        for (span, idx) in spans.iter().zip([1, 0]) {
+            assert_eq!(span.image_idx, idx);
+            assert_eq!(span.token_len, layouts[idx].token_count);
+            assert_eq!(
+                tokens[span.token_start..span.token_start + span.token_len],
+                vec![129264; span.token_len]
+            );
+        }
+        msg.content_parts
+            .push(Part::Text("<｜deepseek_image｜>".into()));
+        assert!(render(&msg, ChatTemplateKind::DeepseekV41).is_err());
+    }
+
+    #[test]
     fn deepseek_v4_unsupported_template_returns_clear_error() {
         let msgs = [RichChatMessage {
             role: "user".to_owned(),
@@ -4967,7 +5015,7 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(err.contains("--tokens"), "unexpected error: {err}");
+        assert!(err.contains("--tokens") && err.contains("/v1/completions"), "unexpected error: {err}");
     }
 
     #[test]

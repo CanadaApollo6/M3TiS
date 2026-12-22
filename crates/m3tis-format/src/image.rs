@@ -1128,6 +1128,380 @@ pub fn preprocess_pixtral_image(
 }
 
 // =================================================================================================
+// 1d. DeepSeek-V4.1 Vision Preprocessing (`plan_image_grid` + PIL `ImageOps.pad` + BF16 patchify)
+// =================================================================================================
+
+/// Token-type sentinel for ordinary text positions in DeepSeek-V4.1 multimodal sequences.
+pub const DEEPSEEK_V41_TOKEN_TEXT: i8 = -1;
+/// Token-type tag emitted at the start of every DeepSeek-V4.1 image span.
+pub const DEEPSEEK_V41_TOKEN_IMAGE_START: u8 = 0;
+/// Token-type tag emitted for each aligner vision token slot in reading order.
+pub const DEEPSEEK_V41_TOKEN_IMAGE: u8 = 1;
+/// Token-type tag emitted at the end of each row of aligner vision tokens.
+pub const DEEPSEEK_V41_TOKEN_IMAGE_NEW_LINE: u8 = 2;
+/// Token-type tag emitted at the end of every DeepSeek-V4.1 image span.
+pub const DEEPSEEK_V41_TOKEN_IMAGE_END: u8 = 3;
+
+/// DeepSeek-V4.1 vision preprocessing configuration matching upstream `config.json` `vision_config`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeepseekV41ImageConfig {
+    pub patch_size: u32,
+    pub downsample_ratio: u32,
+    pub max_n_token: u32,
+    pub min_pixels: u64,
+    pub max_wh_ratio: Option<f64>,
+}
+
+impl Default for DeepseekV41ImageConfig {
+    fn default() -> Self {
+        Self {
+            patch_size: 14,
+            downsample_ratio: 3,
+            max_n_token: 1024,
+            min_pixels: 295_936,
+            max_wh_ratio: None,
+        }
+    }
+}
+
+/// Planned DeepSeek-V4.1 ViT patch grid and aligner LLM token grid dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeepseekV41ImagePlan {
+    pub n_llm_h: usize,
+    pub n_llm_w: usize,
+    pub best_height: u32,
+    pub best_width: u32,
+    pub n_vit_h: usize,
+    pub n_vit_w: usize,
+    pub token_count: usize,
+}
+
+/// Preprocessed DeepSeek-V4.1 image patches (BF16 bits) and per-position token type tags.
+#[derive(Debug, Clone)]
+pub struct DeepseekV41PreprocessedImage {
+    pub plan: DeepseekV41ImagePlan,
+    /// Tightly packed `[n_vit_h * n_vit_w, 3, patch_size, patch_size]` BF16 (`u16` bits), matching
+    /// `x.reshape(3, n_vit_h, p, n_vit_w, p).permute(1, 3, 0, 2, 4).reshape(n_vit_h * n_vit_w, 3, p, p)`
+    /// after `((rgb_f32 / 255.0) - 0.5) / 0.5` rounded to IEEE BF16 round-to-nearest-even.
+    pub patches_bf16: Vec<u16>,
+    /// `[IMAGE_START] + ([IMAGE] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_END]`.
+    pub token_types: Vec<u8>,
+}
+
+/// Build the DeepSeek-V4.1 token-type sequence for an `n_llm_h x n_llm_w` aligner token grid.
+pub fn deepseek_v41_image_token_types(n_llm_h: usize, n_llm_w: usize) -> Vec<u8> {
+    let total = n_llm_h
+        .checked_mul(n_llm_w.checked_add(1).expect("token_types width overflow"))
+        .and_then(|n| n.checked_add(2))
+        .expect("token_types length overflow");
+    let mut types = Vec::with_capacity(total);
+    types.push(DEEPSEEK_V41_TOKEN_IMAGE_START);
+    for _ in 0..n_llm_h {
+        types.resize(types.len() + n_llm_w, DEEPSEEK_V41_TOKEN_IMAGE);
+        types.push(DEEPSEEK_V41_TOKEN_IMAGE_NEW_LINE);
+    }
+    types.push(DEEPSEEK_V41_TOKEN_IMAGE_END);
+    types
+}
+
+/// Exact match to DeepSeek-V4.1 `image_processor.py`: `plan_image_grid`, `safe_resize`,
+/// `solve_resize_ratio`, `llm_grid`, and `num_image_tokens`.
+pub fn plan_deepseek_v41_image_grid(
+    width: u32,
+    height: u32,
+    config: &DeepseekV41ImageConfig,
+) -> Result<DeepseekV41ImagePlan, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid DeepSeek-V4.1 image dimensions {width}x{height}"));
+    }
+    if config.patch_size == 0 || config.downsample_ratio == 0 {
+        return Err(format!(
+            "invalid DeepSeek-V4.1 vision grid params patch_size={} downsample_ratio={}",
+            config.patch_size, config.downsample_ratio
+        ));
+    }
+    if config.max_n_token < 4 {
+        return Err(format!(
+            "invalid DeepSeek-V4.1 max_n_token {} (must be >= 4 for a 1x1 token grid)",
+            config.max_n_token
+        ));
+    }
+    if let Some(max_wh_ratio) = config.max_wh_ratio {
+        if !max_wh_ratio.is_finite() || max_wh_ratio <= 0.0 {
+            return Err(format!(
+                "invalid DeepSeek-V4.1 max_wh_ratio {max_wh_ratio} (must be finite and > 0)"
+            ));
+        }
+    }
+
+    let p_u64 = config.patch_size as u64;
+    let d_u64 = config.downsample_ratio as u64;
+    let cell = p_u64
+        .checked_mul(d_u64)
+        .ok_or_else(|| "DeepSeek-V4.1 cell size (patch_size * downsample_ratio) overflow".to_owned())?;
+
+    let mut w = width as f64;
+    let mut h = height as f64;
+    let mut capped = false;
+    if let Some(max_wh_ratio) = config.max_wh_ratio {
+        let max_w = h * max_wh_ratio;
+        if w > max_w {
+            w = max_w;
+            capped = true;
+        }
+    }
+    let min_px_f = config.min_pixels as f64;
+    if capped {
+        let area = w * h;
+        if area > 0.0 && area < min_px_f {
+            let ratio = (min_px_f / area).sqrt();
+            if !ratio.is_finite() {
+                return Err("DeepSeek-V4.1 min_pixels scale ratio is not finite".to_owned());
+            }
+            w = (w * ratio).trunc();
+            h = (h * ratio).trunc();
+        }
+    } else {
+        let area_u64 = (width as u64) * (height as u64);
+        if area_u64 > 0 && area_u64 < config.min_pixels {
+            let ratio = (min_px_f / (area_u64 as f64)).sqrt();
+            w = (w * ratio).trunc();
+            h = (h * ratio).trunc();
+        }
+    }
+
+    let p_f = config.patch_size as f64;
+    let bw_tiles = (w / p_f).ceil();
+    let bh_tiles = (h / p_f).ceil();
+    if !bw_tiles.is_finite() || !bh_tiles.is_finite() || bw_tiles < 0.0 || bh_tiles < 0.0 {
+        return Err("DeepSeek-V4.1 planned grid size is not finite".to_owned());
+    }
+    let mut best_width = (bw_tiles as u64)
+        .checked_mul(p_u64)
+        .ok_or_else(|| "DeepSeek-V4.1 best_width overflow".to_owned())?;
+    let mut best_height = (bh_tiles as u64)
+        .checked_mul(p_u64)
+        .ok_or_else(|| "DeepSeek-V4.1 best_height overflow".to_owned())?;
+
+    let llm_grid = |bh: u64, bw: u64| -> (u64, u64) {
+        ((bh / p_u64).div_ceil(d_u64), (bw / p_u64).div_ceil(d_u64))
+    };
+    let num_tokens = |lh: u64, lw: u64| -> Option<u64> {
+        lh.checked_mul(lw.checked_add(1)?)?.checked_add(2)
+    };
+
+    let max_n = config.max_n_token as u64;
+    let (mut n_llm_h, mut n_llm_w) = llm_grid(best_height, best_width);
+    if num_tokens(n_llm_h, n_llm_w).is_none_or(|t| t > max_n) {
+        let r = h / w;
+        let max_w_float = (((max_n - 2) as f64) / r + 0.25).sqrt() - 0.5;
+        let max_h_float = max_w_float * r;
+        let (sh, sw) = if max_w_float < 1.0 {
+            let lh = (max_n - 2) / 2;
+            (
+                lh.checked_mul(cell)
+                    .ok_or_else(|| "DeepSeek-V4.1 collapsed height overflow".to_owned())?,
+                cell,
+            )
+        } else if max_h_float < 1.0 {
+            let lw = max_n - 3;
+            (
+                cell,
+                lw.checked_mul(cell)
+                    .ok_or_else(|| "DeepSeek-V4.1 collapsed width overflow".to_owned())?,
+            )
+        } else {
+            let cell_f = cell as f64;
+            let beta = (max_w_float.floor() * cell_f / w).min(max_h_float.floor() * cell_f / h);
+            let bh = (h * beta / p_f).floor();
+            let bw = (w * beta / p_f).floor();
+            if !bh.is_finite() || !bw.is_finite() || bh < 0.0 || bw < 0.0 {
+                return Err("DeepSeek-V4.1 safe_resize produced invalid dimensions".to_owned());
+            }
+            (
+                (bh as u64)
+                    .checked_mul(p_u64)
+                    .ok_or_else(|| "DeepSeek-V4.1 resized height overflow".to_owned())?,
+                (bw as u64)
+                    .checked_mul(p_u64)
+                    .ok_or_else(|| "DeepSeek-V4.1 resized width overflow".to_owned())?,
+            )
+        };
+        best_height = sh;
+        best_width = sw;
+        (n_llm_h, n_llm_w) = llm_grid(best_height, best_width);
+    }
+
+    if best_width < p_u64 || best_height < p_u64 {
+        return Err(format!(
+            "DeepSeek-V4.1 planned size {best_width}x{best_height} is smaller than patch_size {}",
+            config.patch_size
+        ));
+    }
+    let token_count_u64 = num_tokens(n_llm_h, n_llm_w)
+        .ok_or_else(|| "DeepSeek-V4.1 token_count overflow".to_owned())?;
+    if token_count_u64 > max_n {
+        return Err(format!(
+            "DeepSeek-V4.1 planned token_count {token_count_u64} exceeds max_n_token {}",
+            config.max_n_token
+        ));
+    }
+
+    let best_height = u32::try_from(best_height)
+        .map_err(|_| format!("DeepSeek-V4.1 best_height {best_height} exceeds u32::MAX"))?;
+    let best_width = u32::try_from(best_width)
+        .map_err(|_| format!("DeepSeek-V4.1 best_width {best_width} exceeds u32::MAX"))?;
+    let n_llm_h = usize::try_from(n_llm_h)
+        .map_err(|_| format!("DeepSeek-V4.1 n_llm_h {n_llm_h} exceeds usize::MAX"))?;
+    let n_llm_w = usize::try_from(n_llm_w)
+        .map_err(|_| format!("DeepSeek-V4.1 n_llm_w {n_llm_w} exceeds usize::MAX"))?;
+    let token_count = usize::try_from(token_count_u64)
+        .map_err(|_| format!("DeepSeek-V4.1 token_count {token_count_u64} exceeds usize::MAX"))?;
+    let n_vit_h = (best_height / config.patch_size) as usize;
+    let n_vit_w = (best_width / config.patch_size) as usize;
+    Ok(DeepseekV41ImagePlan {
+        n_llm_h,
+        n_llm_w,
+        best_height,
+        best_width,
+        n_vit_h,
+        n_vit_w,
+        token_count,
+    })
+}
+
+/// Exact match to `PIL.ImageOps.pad(image, (dst_w, dst_h), method=Resampling.BICUBIC, color=color, centering=(0.5, 0.5))`.
+fn pad_rgb_bicubic(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    color: [u8; 3],
+) -> Vec<u8> {
+    let im_ratio = (src_w as f64) / (src_h as f64);
+    let dest_ratio = (dst_w as f64) / (dst_h as f64);
+    let mut fit_w = dst_w;
+    let mut fit_h = dst_h;
+    if im_ratio != dest_ratio {
+        if im_ratio > dest_ratio {
+            let new_h = ((src_h as f64) / (src_w as f64) * (dst_w as f64)).round_ties_even() as u32;
+            if new_h != dst_h {
+                fit_h = new_h;
+            }
+        } else {
+            let new_w = ((src_w as f64) / (src_h as f64) * (dst_h as f64)).round_ties_even() as u32;
+            if new_w != dst_w {
+                fit_w = new_w;
+            }
+        }
+    }
+    if fit_w == dst_w && fit_h == dst_h {
+        return resize_rgb_bicubic(rgb, src_w, src_h, dst_w, dst_h);
+    }
+    let out_w = dst_w as usize;
+    let out_h = dst_h as usize;
+    let mut out = vec![0u8; out_w * out_h * 3];
+    for px in out.chunks_exact_mut(3) {
+        px.copy_from_slice(&color);
+    }
+    if fit_w == 0 || fit_h == 0 {
+        return out;
+    }
+    let resized = resize_rgb_bicubic(rgb, src_w, src_h, fit_w, fit_h);
+    let rw = fit_w as usize;
+    let rh = fit_h as usize;
+    let (off_x, off_y) = if fit_w != dst_w {
+        ((((dst_w - fit_w) as f64) * 0.5).round_ties_even() as usize, 0usize)
+    } else {
+        (0usize, (((dst_h - fit_h) as f64) * 0.5).round_ties_even() as usize)
+    };
+    let row_bytes = rw * 3;
+    for y in 0..rh {
+        let src_start = y * row_bytes;
+        let dst_start = ((off_y + y) * out_w + off_x) * 3;
+        out[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&resized[src_start..src_start + row_bytes]);
+    }
+    out
+}
+
+/// Preprocess a decoded image for the DeepSeek-V4.1 vision tower:
+/// drop alpha (`PIL.Image.convert("RGB")`), plan the ViT/LLM grid, bicubic-resize directly when
+/// `max_wh_ratio` is set and `width >= max_wh_ratio * height` else `ImageOps.pad(..., (127, 127, 127))`,
+/// normalize with `((rgb / 255.0) - 0.5) / 0.5` to BF16 RNE, and pack `[n_vit_h * n_vit_w, 3, p, p]`.
+pub fn preprocess_deepseek_v41_image(
+    img: &DecodedImage,
+    config: &DeepseekV41ImageConfig,
+) -> Result<DeepseekV41PreprocessedImage, String> {
+    let plan = plan_deepseek_v41_image_grid(img.width(), img.height(), config)?;
+    let out_w = plan.best_width as usize;
+    let out_h = plan.best_height as usize;
+    let patch_elems = out_w
+        .checked_mul(out_h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "DeepSeek-V4.1 patch buffer size overflow".to_owned())?;
+
+    let rgb = img.to_rgb();
+    // Matches `load_image` line 120: non-strict `>=` (whereas `plan_image_grid` uses strict `>`).
+    let direct_resize = config
+        .max_wh_ratio
+        .is_some_and(|r| (img.width() as f64) >= r * (img.height() as f64));
+    let canvas = if direct_resize {
+        resize_rgb_bicubic(&rgb, img.width(), img.height(), plan.best_width, plan.best_height)
+    } else {
+        pad_rgb_bicubic(
+            &rgb,
+            img.width(),
+            img.height(),
+            plan.best_width,
+            plan.best_height,
+            [127, 127, 127],
+        )
+    };
+    debug_assert_eq!(canvas.len(), patch_elems);
+
+    let mut norm_f32 = [0.0f32; 256];
+    for (v, dst) in norm_f32.iter_mut().enumerate() {
+        *dst = ((v as f32) / 255.0 - 0.5) / 0.5;
+    }
+    let mut bf16_lut = [0u16; 256];
+    crate::zero_kernels::f32_to_bf16_rne(&norm_f32, &mut bf16_lut);
+
+    let p = config.patch_size as usize;
+    let plane_len = p * p;
+    let patch_stride = 3 * plane_len;
+    let mut patches_bf16 = vec![0u16; patch_elems];
+    for vh in 0..plan.n_vit_h {
+        let y0 = vh * p;
+        for vw in 0..plan.n_vit_w {
+            let x0 = vw * p;
+            let base = (vh * plan.n_vit_w + vw) * patch_stride;
+            let (ch_r, rest) = patches_bf16[base..base + patch_stride].split_at_mut(plane_len);
+            let (ch_g, ch_b) = rest.split_at_mut(plane_len);
+            for py in 0..p {
+                let src_row = (y0 + py) * out_w + x0;
+                let dst_row = py * p;
+                for px in 0..p {
+                    let s = (src_row + px) * 3;
+                    let d = dst_row + px;
+                    ch_r[d] = bf16_lut[canvas[s] as usize];
+                    ch_g[d] = bf16_lut[canvas[s + 1] as usize];
+                    ch_b[d] = bf16_lut[canvas[s + 2] as usize];
+                }
+            }
+        }
+    }
+
+    let token_types = deepseek_v41_image_token_types(plan.n_llm_h, plan.n_llm_w);
+    Ok(DeepseekV41PreprocessedImage {
+        plan,
+        patches_bf16,
+        token_types,
+    })
+}
+
+// =================================================================================================
 // 2. Clean-Room FIPS 180-4 SHA-256 (for collision-free multimodal prefix cache keys)
 // =================================================================================================
 
@@ -3314,5 +3688,236 @@ mod tests {
         assert!((p7[196] - 1.0).abs() < 1e-6);
         let expect_b = (163.0f32 / 255.0 - 0.5) / 0.5;
         assert!((p7[2 * 196 + 13 * 14 + 13] - expect_b).abs() < 1e-5);
+    }
+
+    #[test]
+    fn deepseek_v41_plan_grid_validation_and_edge_cases() {
+        let cfg = DeepseekV41ImageConfig::default();
+        assert_eq!(cfg.patch_size, 14);
+        assert_eq!(cfg.downsample_ratio, 3);
+        assert_eq!(cfg.max_n_token, 1024);
+        assert_eq!(cfg.min_pixels, 295_936);
+        assert_eq!(cfg.max_wh_ratio, None);
+
+        // Validation errors
+        assert!(plan_deepseek_v41_image_grid(0, 100, &cfg).is_err());
+        assert!(plan_deepseek_v41_image_grid(100, 0, &cfg).is_err());
+        assert!(plan_deepseek_v41_image_grid(100, 100, &DeepseekV41ImageConfig { patch_size: 0, ..cfg }).is_err());
+        assert!(plan_deepseek_v41_image_grid(100, 100, &DeepseekV41ImageConfig { downsample_ratio: 0, ..cfg }).is_err());
+        assert!(plan_deepseek_v41_image_grid(100, 100, &DeepseekV41ImageConfig { max_n_token: 3, ..cfg }).is_err());
+        for bad_ratio in [0.0, -1.5, f64::NAN, f64::INFINITY] {
+            assert!(
+                plan_deepseek_v41_image_grid(
+                    100,
+                    100,
+                    &DeepseekV41ImageConfig {
+                        max_wh_ratio: Some(bad_ratio),
+                        ..cfg
+                    },
+                )
+                .is_err()
+            );
+        }
+
+        // Minimum legal max_n_token = 4 -> 1x1 token grid (42x42 pixels)
+        let min_plan = plan_deepseek_v41_image_grid(
+            512,
+            512,
+            &DeepseekV41ImageConfig {
+                max_n_token: 4,
+                min_pixels: 0,
+                ..cfg
+            },
+        )
+        .unwrap();
+        assert_eq!((min_plan.n_llm_h, min_plan.n_llm_w, min_plan.best_height, min_plan.best_width, min_plan.token_count), (1, 1, 42, 42, 4));
+
+        // Exact outputs verified against upstream /tmp/ds4c_spec/v41/inference/image_processor.py
+        let cases: &[(u32, u32, Option<f64>, (usize, usize, u32, u32, usize, usize, usize))] = &[
+            (10, 10, None, (13, 13, 546, 546, 39, 39, 184)),
+            (50, 200, None, (26, 7, 1092, 280, 78, 20, 210)),
+            (224, 224, None, (13, 13, 546, 546, 39, 39, 184)),
+            (640, 480, None, (12, 16, 490, 644, 35, 46, 206)),
+            (1024, 768, None, (19, 25, 770, 1036, 55, 74, 496)),
+            (1920, 1080, None, (23, 41, 966, 1708, 69, 122, 968)),
+            (4096, 4096, None, (31, 31, 1302, 1302, 93, 93, 994)),
+            (8000, 6000, None, (27, 36, 1134, 1512, 81, 108, 1001)),
+            // Tall: non-collapse and max_w_float < 1.0 collapse to single column (1)
+            (32, 4096, None, (147, 2, 6160, 56, 440, 4, 443)),
+            (10, 5000, None, (290, 1, 12166, 28, 869, 2, 582)),
+            (10, 6000, None, (318, 1, 13328, 28, 952, 2, 638)),
+            (1, 2000, None, (511, 1, 21462, 42, 1533, 3, 1024)),
+            // Wide: non-collapse and max_h_float < 1.0 collapse to single row (1)
+            (4096, 32, None, (2, 147, 56, 6160, 4, 440, 298)),
+            (5000, 10, None, (1, 290, 28, 12166, 2, 869, 293)),
+            (11000, 10, None, (1, 430, 28, 18046, 2, 1289, 433)),
+            (16000, 1, None, (1, 1021, 42, 42882, 3, 3063, 1024)),
+            // max_wh_ratio = Some(4.0) and Some(2.5): below, equal, and above threshold
+            (799, 200, Some(4.0), (7, 26, 280, 1092, 20, 78, 191)),
+            (800, 200, Some(4.0), (7, 26, 280, 1092, 20, 78, 191)),
+            (1600, 200, Some(4.0), (7, 26, 280, 1092, 20, 78, 191)),
+            (4000, 100, Some(4.0), (7, 26, 280, 1092, 20, 78, 191)),
+            (499, 200, Some(2.5), (9, 21, 350, 868, 25, 62, 200)),
+            (500, 200, Some(2.5), (9, 21, 350, 868, 25, 62, 200)),
+            (1000, 200, Some(2.5), (9, 21, 350, 868, 25, 62, 200)),
+        ];
+        for &(w, h, ratio, expect) in cases {
+            let plan = plan_deepseek_v41_image_grid(
+                w,
+                h,
+                &DeepseekV41ImageConfig {
+                    max_wh_ratio: ratio,
+                    ..cfg
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                (
+                    plan.n_llm_h,
+                    plan.n_llm_w,
+                    plan.best_height,
+                    plan.best_width,
+                    plan.n_vit_h,
+                    plan.n_vit_w,
+                    plan.token_count
+                ),
+                expect,
+                "case {w}x{h} max_wh_ratio={ratio:?}"
+            );
+            assert!(plan.token_count <= cfg.max_n_token as usize);
+        }
+
+        // Non-zero best_size invariant catches downsample_ratio=1 collapse edge case (best_height=0).
+        assert!(
+            plan_deepseek_v41_image_grid(
+                1000,
+                550,
+                &DeepseekV41ImageConfig {
+                    patch_size: 14,
+                    downsample_ratio: 1,
+                    max_n_token: 5,
+                    min_pixels: 0,
+                    max_wh_ratio: None,
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn deepseek_v41_preprocess_pad_ratio_branch_tokens_and_bf16_layout() {
+        let cfg = DeepseekV41ImageConfig {
+            patch_size: 14,
+            downsample_ratio: 3,
+            max_n_token: 1024,
+            min_pixels: 0,
+            max_wh_ratio: None,
+        };
+        let bf16_of = |v: u8| crate::exl3_ref::f32_to_bf16(((v as f32) / 255.0 - 0.5) / 0.5);
+
+        // 1. Alpha is dropped (matching `PIL.Image.convert("RGB")`), NOT composited onto white,
+        //    and `ImageOps.pad` centers using Python round-half-to-even (off_y = round(3.5) = 4).
+        //    Input 140x70 -> best 140x70 exact; use 140x71 -> best 140x84:
+        //    im_ratio = 140/71 > 140/84 -> fit 140x71, diff = 13, round(6.5) = 6 top pad, 7 bottom pad!
+        let mut rgba = vec![0u8; 140 * 71 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 0, 128, 0]); // transparent magenta -> RGB (255, 0, 128)
+        }
+        let img = DecodedImage::from_rgba(140, 71, rgba, true).unwrap();
+        let prep = preprocess_deepseek_v41_image(&img, &cfg).unwrap();
+        assert_eq!((prep.plan.best_height, prep.plan.best_width), (84, 140));
+        assert_eq!((prep.plan.n_vit_h, prep.plan.n_vit_w), (6, 10));
+        assert_eq!((prep.plan.n_llm_h, prep.plan.n_llm_w, prep.plan.token_count), (2, 4, 12));
+        assert_eq!(
+            prep.token_types,
+            vec![
+                DEEPSEEK_V41_TOKEN_IMAGE_START,
+                DEEPSEEK_V41_TOKEN_IMAGE,
+                DEEPSEEK_V41_TOKEN_IMAGE,
+                DEEPSEEK_V41_TOKEN_IMAGE,
+                DEEPSEEK_V41_TOKEN_IMAGE,
+                DEEPSEEK_V41_TOKEN_IMAGE_NEW_LINE,
+                DEEPSEEK_V41_TOKEN_IMAGE,
+                DEEPSEEK_V41_TOKEN_IMAGE,
+                DEEPSEEK_V41_TOKEN_IMAGE,
+                DEEPSEEK_V41_TOKEN_IMAGE,
+                DEEPSEEK_V41_TOKEN_IMAGE_NEW_LINE,
+                DEEPSEEK_V41_TOKEN_IMAGE_END,
+            ]
+        );
+        let at_patch = |vh: usize, vw: usize, c: usize, py: usize, px: usize| {
+            let idx = (((vh * prep.plan.n_vit_w + vw) * 3 + c) * 14 + py) * 14 + px;
+            prep.patches_bf16[idx]
+        };
+        // Rows 0..6 are pad (127, 127, 127); rows 6..77 are image (255, 0, 128); rows 77..84 are pad.
+        for py in 0..6 {
+            assert_eq!(at_patch(0, 0, 0, py, 3), bf16_of(127));
+            assert_eq!(at_patch(0, 0, 1, py, 3), bf16_of(127));
+            assert_eq!(at_patch(0, 0, 2, py, 3), bf16_of(127));
+        }
+        assert_eq!(at_patch(0, 0, 0, 6, 3), bf16_of(255));
+        assert_eq!(at_patch(0, 0, 1, 6, 3), bf16_of(0));
+        assert_eq!(at_patch(0, 0, 2, 6, 3), bf16_of(128));
+        // Row 76 -> vh=5, py=6 (image); row 77 -> vh=5, py=7 (pad 127)
+        assert_eq!(at_patch(5, 9, 0, 6, 13), bf16_of(255));
+        assert_eq!(at_patch(5, 9, 0, 7, 13), bf16_of(127));
+        assert_eq!(at_patch(5, 9, 1, 13, 13), bf16_of(127));
+
+        // 2. max_wh_ratio equality (`width == max_wh_ratio * height`) takes direct resize (NO pad!),
+        //    whereas strictly below (`width < max_wh_ratio * height`) takes ImageOps.pad!
+        let make_solid = |w: u32, h: u32, rgb: [u8; 3]| {
+            let mut buf = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                buf.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            DecodedImage::from_rgba(w, h, buf, false).unwrap()
+        };
+        let cfg_r = DeepseekV41ImageConfig {
+            max_wh_ratio: Some(2.0),
+            ..cfg
+        };
+        // 100x50 -> best 112x56 -> wait, use 100x50? 100/50 == 2.0 == 112/56, so use 116x58 (2.0):
+        // best_w = ceil(116/14)*14 = 126, best_h = ceil(58/14)*14 = 70 (ratio 1.8 != 2.0!)
+        let eq_img = make_solid(116, 58, [255, 0, 0]);
+        let eq_prep = preprocess_deepseek_v41_image(&eq_img, &cfg_r).unwrap();
+        assert_eq!((eq_prep.plan.best_width, eq_prep.plan.best_height), (126, 70));
+        // Direct resize fills row 0 with red (NO gray pad border!)
+        assert_eq!(eq_prep.patches_bf16[0], bf16_of(255));
+        assert_eq!(eq_prep.patches_bf16[14 * 14], bf16_of(0));
+
+        // 115x58 (< 2.0 * 58 = 116) -> best 126x70 -> takes ImageOps.pad, so row 0 is gray (127)!
+        let lt_img = make_solid(115, 58, [255, 0, 0]);
+        let lt_prep = preprocess_deepseek_v41_image(&lt_img, &cfg_r).unwrap();
+        assert_eq!((lt_prep.plan.best_width, lt_prep.plan.best_height), (126, 70));
+        assert_eq!(lt_prep.patches_bf16[0], bf16_of(127));
+        assert_eq!(lt_prep.patches_bf16[14 * 14], bf16_of(127));
+        assert_eq!(lt_prep.patches_bf16[2 * 14 * 14], bf16_of(127));
+
+        // 3. Exact [n_vit_h * n_vit_w, 3, 14, 14] patch layout with spatially unique pixels (aligned 28x42)
+        let mut ramp = Vec::with_capacity(42 * 28 * 4);
+        for y in 0..28u32 {
+            for x in 0..42u32 {
+                ramp.extend_from_slice(&[((x * 5) & 0xFF) as u8, ((y * 9) & 0xFF) as u8, (((x + y) * 3) & 0xFF) as u8, 255]);
+            }
+        }
+        let ramp_img = DecodedImage::from_rgba(42, 28, ramp, false).unwrap();
+        let ramp_prep = preprocess_deepseek_v41_image(&ramp_img, &cfg).unwrap();
+        assert_eq!((ramp_prep.plan.n_vit_h, ramp_prep.plan.n_vit_w), (2, 3));
+        assert_eq!(ramp_prep.patches_bf16.len(), 6 * 3 * 14 * 14);
+        // Check every single element matches x.reshape(3,2,14,3,14).permute(1,3,0,2,4).reshape(6,3,14,14)
+        for vh in 0..2usize {
+            for vw in 0..3usize {
+                for py in 0..14usize {
+                    for px in 0..14usize {
+                        let y = vh * 14 + py;
+                        let x = vw * 14 + px;
+                        let base = (((vh * 3 + vw) * 3) * 14 + py) * 14 + px;
+                        assert_eq!(ramp_prep.patches_bf16[base], bf16_of(((x * 5) & 0xFF) as u8));
+                        assert_eq!(ramp_prep.patches_bf16[base + 14 * 14], bf16_of(((y * 9) & 0xFF) as u8));
+                        assert_eq!(ramp_prep.patches_bf16[base + 2 * 14 * 14], bf16_of((((x + y) * 3) & 0xFF) as u8));
+                    }
+                }
+            }
+        }
     }
 }
