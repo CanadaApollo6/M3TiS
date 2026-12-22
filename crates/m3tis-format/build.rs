@@ -15,23 +15,24 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-struct BundleSpec {
-    dir: &'static str,
-    symbol: &'static str,
-}
-
-const BUNDLES: &[BundleSpec] = &[
-    BundleSpec { dir: "json_scan_str", symbol: "m3tis_zero_json_scan_str" },
-    BundleSpec { dir: "json_scan_escape", symbol: "m3tis_zero_json_scan_escape" },
-    BundleSpec { dir: "b64_decode_fast", symbol: "m3tis_zero_b64_decode_fast" },
-    BundleSpec { dir: "rgba_to_rgb", symbol: "m3tis_zero_rgba_to_rgb" },
-    BundleSpec { dir: "hwc_f32_to_norm_chw", symbol: "m3tis_zero_hwc_f32_to_norm_chw" },
-    BundleSpec { dir: "rgb_u8_to_norm_chw_f32", symbol: "m3tis_zero_rgb_u8_to_norm_chw_f32" },
-    BundleSpec { dir: "u8_madd_i32", symbol: "m3tis_zero_u8_madd_i32" },
-    BundleSpec { dir: "i32_rshift_clamp_u8", symbol: "m3tis_zero_i32_rshift_clamp_u8" },
-    BundleSpec { dir: "f32_to_bf16_rne", symbol: "m3tis_zero_f32_to_bf16_rne" },
+const BUNDLES: &[&str] = &[
+    "json_scan_str",
+    "json_scan_escape",
+    "b64_decode_fast",
+    "rgba_to_rgb",
+    "hwc_f32_to_norm_chw",
+    "rgb_u8_to_norm_chw_f32",
+    "u8_madd_i32",
+    "i32_rshift_clamp_u8",
+    "f32_to_bf16_rne",
+    "b64_decode_fast_avx2",
+    "json_scan_delimiter_avx2",
+    "json_scan_escape_avx2",
+    "json_scan_str_avx2",
+    "png_sub4_avx2",
+    "rgba_to_rgb_avx2",
 ];
 
 fn main() {
@@ -45,12 +46,13 @@ fn main() {
     }
 
     // Always verify bundle integrity on every platform so tampered/drifted artifacts fail fast.
-    let mut verified_blobs: Vec<(&'static str, Vec<u8>)> = Vec::with_capacity(BUNDLES.len());
-    for b in BUNDLES {
-        let bdir = zero_root.join(b.dir);
-        let expected_id = format!("m3tis/{}", b.dir);
+    println!("cargo:rustc-env=M3TIS_ZERO_BUNDLES={}", BUNDLES.join(","));
+    let mut verified_blobs = Vec::with_capacity(BUNDLES.len());
+    for &name in BUNDLES {
+        let bdir = zero_root.join(name);
+        let expected_id = format!("m3tis/{name}");
         let code = verify_bundle(&bdir, &expected_id);
-        verified_blobs.push((b.symbol, code));
+        verified_blobs.push((format!("m3tis_zero_{name}"), code));
     }
 
     if env::var("M3TIS_DISABLE_ZERO_KERNELS").ok().as_deref() == Some("1") {
@@ -93,6 +95,61 @@ fn main() {
     println!("cargo:rustc-cfg=m3tis_zero_x86_64");
 }
 
+fn verify_safe_bundle_file(bdir: &Path, rel: &str, manifest_path: &Path) -> PathBuf {
+    if rel.is_empty()
+        || rel.contains('\\')
+        || rel.split('/').any(|c| matches!(c, "" | "." | ".."))
+    {
+        panic!(
+            "{}: invalid relative bundle path `{rel}`",
+            manifest_path.display()
+        );
+    }
+    let rel_path = Path::new(rel);
+    let mut cur = bdir.to_path_buf();
+    let mut components = rel_path.components().peekable();
+    if components.peek().is_none() {
+        panic!(
+            "{}: empty relative bundle path `{rel}`",
+            manifest_path.display()
+        );
+    }
+    while let Some(comp) = components.next() {
+        let Component::Normal(part) = comp else {
+            panic!(
+                "{}: non-normal path component in bundle path `{rel}`",
+                manifest_path.display()
+            );
+        };
+        cur.push(part);
+        let meta = fs::symlink_metadata(&cur)
+            .unwrap_or_else(|e| panic!("failed to stat bundle path {}: {e}", cur.display()));
+        if meta.file_type().is_symlink() {
+            panic!(
+                "{}: symlink not allowed in bundle path {}",
+                manifest_path.display(),
+                cur.display()
+            );
+        }
+        if components.peek().is_some() {
+            if !meta.file_type().is_dir() {
+                panic!(
+                    "{}: expected directory component at {}",
+                    manifest_path.display(),
+                    cur.display()
+                );
+            }
+        } else if !meta.file_type().is_file() {
+            panic!(
+                "{}: expected regular file at {}",
+                manifest_path.display(),
+                cur.display()
+            );
+        }
+    }
+    cur
+}
+
 fn verify_bundle(bdir: &Path, expected_id: &str) -> Vec<u8> {
     let manifest_path = bdir.join("manifest.json");
     let contract_path = bdir.join("contract.json");
@@ -102,18 +159,42 @@ fn verify_bundle(bdir: &Path, expected_id: &str) -> Vec<u8> {
     println!("cargo:rerun-if-changed={}", contract_path.display());
     println!("cargo:rerun-if-changed={}", code_path.display());
 
+    let manifest_meta = fs::symlink_metadata(&manifest_path)
+        .unwrap_or_else(|e| panic!("failed to stat {}: {e}", manifest_path.display()));
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
+        panic!("{}: manifest.json must be a regular file", manifest_path.display());
+    }
     let manifest_bytes = fs::read(&manifest_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
     let manifest = parse_json_obj(&manifest_bytes)
         .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", manifest_path.display()));
 
     let manifest_schema = expect_str(&manifest, "schema", &manifest_path);
-    if manifest_schema != "zerolang-manifest-v1" {
-        panic!(
-            "{}: unexpected manifest schema `{manifest_schema}`",
+    let mut canonical = match manifest_schema {
+        "zerolang-manifest-v1" => {
+            if manifest.contains_key("kind") {
+                panic!(
+                    "{}: manifest v1 must not contain `kind`",
+                    manifest_path.display()
+                );
+            }
+            String::new()
+        }
+        "zerolang-manifest-v2" => {
+            let kind = expect_str(&manifest, "kind", &manifest_path);
+            if kind != "routine" {
+                panic!(
+                    "{}: unexpected manifest v2 kind `{kind}` (expected `routine`)",
+                    manifest_path.display()
+                );
+            }
+            String::from("kind routine\n")
+        }
+        other => panic!(
+            "{}: unexpected manifest schema `{other}`",
             manifest_path.display()
-        );
-    }
+        ),
+    };
     let manifest_id = expect_str(&manifest, "id", &manifest_path);
     if manifest_id != expected_id {
         panic!(
@@ -129,15 +210,14 @@ fn verify_bundle(bdir: &Path, expected_id: &str) -> Vec<u8> {
     };
 
     // Recompute every file digest listed in manifest.json and verify canonical bundle_digest.
-    let mut canonical = String::new();
-    let mut manifest_code_sha: Option<String> = None;
-    let mut manifest_contract_sha: Option<String> = None;
+    let mut code = None;
+    let mut contract_bytes = None;
     for (rel, v) in files_map {
         let want = match v {
             Val::Str(s) => s,
             _ => panic!("{}: non-string digest for {rel}", manifest_path.display()),
         };
-        let p = bdir.join(rel);
+        let p = verify_safe_bundle_file(bdir, rel, &manifest_path);
         println!("cargo:rerun-if-changed={}", p.display());
         let data = fs::read(&p)
             .unwrap_or_else(|e| panic!("failed to read bundle file {}: {e}", p.display()));
@@ -151,21 +231,21 @@ fn verify_bundle(bdir: &Path, expected_id: &str) -> Vec<u8> {
             );
         }
         if rel == "x86_64/code.bin" {
-            manifest_code_sha = Some(got.clone());
+            code = Some(data);
         } else if rel == "contract.json" {
-            manifest_contract_sha = Some(got.clone());
+            contract_bytes = Some(data);
         }
         canonical.push_str(rel);
         canonical.push(' ');
         canonical.push_str(&got);
         canonical.push('\n');
     }
-    if manifest_code_sha.is_none() || manifest_contract_sha.is_none() {
+    let (Some(code), Some(contract_bytes)) = (code, contract_bytes) else {
         panic!(
             "{}: manifest.files must cover both contract.json and x86_64/code.bin",
             manifest_path.display()
         );
-    }
+    };
     let got_bundle_digest = sha256_prefixed(canonical.as_bytes());
     if got_bundle_digest != expected_bundle_digest {
         panic!(
@@ -177,8 +257,6 @@ fn verify_bundle(bdir: &Path, expected_id: &str) -> Vec<u8> {
     }
 
     // Verify contract.json identity, schema, and code digest/length against x86_64/code.bin.
-    let contract_bytes = fs::read(&contract_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", contract_path.display()));
     let contract = parse_json_obj(&contract_bytes)
         .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", contract_path.display()));
     let contract_schema = expect_str(&contract, "schema", &contract_path);
@@ -212,8 +290,6 @@ fn verify_bundle(bdir: &Path, expected_id: &str) -> Vec<u8> {
         );
     }
 
-    let code = fs::read(&code_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", code_path.display()));
     if code.len() != expected_code_len {
         panic!(
             "ZeroLang code_bytes mismatch in {}: contract expects {}, got {}",
@@ -229,12 +305,6 @@ fn verify_bundle(bdir: &Path, expected_id: &str) -> Vec<u8> {
             code_path.display(),
             expected_code_sha,
             got_code_sha
-        );
-    }
-    if manifest_code_sha.as_deref() != Some(got_code_sha.as_str()) {
-        panic!(
-            "ZeroLang manifest/contract code_sha256 mismatch in {}",
-            bdir.display()
         );
     }
     code

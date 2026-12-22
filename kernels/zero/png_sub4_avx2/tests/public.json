@@ -1,0 +1,11 @@
+{
+  "cases": [
+    {
+      "name": "wrap",
+      "n": 20,
+      "src_hex": "ffffffffffffffffffffffffffffffffffffffff",
+      "left": 0,
+      "expected_dst_hex": "fffffffffefefefefdfdfdfdfcfcfcfcfbfbfbfb"
+    }
+  ]
+}

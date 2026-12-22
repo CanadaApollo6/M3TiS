@@ -1,4 +1,4 @@
-//! Safe Rust bindings to ZeroLang 0.13.0 statically verified x86-64 leaves, with
+//! Safe Rust bindings to ZeroLang 0.14.3 statically verified x86-64 leaves, with
 //! bit-exact pure-Rust reference implementations used both as the portable fallback on
 //! non-`linux-x86_64` targets and as the differential test oracle.
 //!
@@ -6,7 +6,7 @@
 //! against its SysV ABI, memory span, register preservation, and bounded loop contract,
 //! SHA-256 verified by `build.rs`, and embedded directly into read-only `.text` via
 //! `core::arch::global_asm!`. Every wrapper below chunks inputs strictly within the
-//! contract-verified parameter bounds (`4096` bytes for JSON scanners, `1024` quads for
+//! contract-verified parameter bounds (`4096` bytes for JSON scanners and PNG rows, `1024` quads for
 //! `b64_decode_fast`, `1024` pixels for `rgba_to_rgb`, and `1024` elements for the row leaves).
 
 #[cfg(m3tis_zero_x86_64)]
@@ -19,6 +19,24 @@ unsafe extern "C" {
     fn m3tis_zero_f32_to_bf16_rne(src: *const f32, n: usize, dst: *mut u16);
     fn m3tis_zero_json_scan_str(buf: *const u8, len: usize) -> usize;
     fn m3tis_zero_json_scan_escape(buf: *const u8, len: usize) -> usize;
+    fn m3tis_zero_json_scan_str_avx2(buf: *const u8, len: usize) -> usize;
+    fn m3tis_zero_json_scan_escape_avx2(buf: *const u8, len: usize) -> usize;
+    fn m3tis_zero_json_scan_delimiter_avx2(buf: *const u8, len: usize) -> usize;
+    fn m3tis_zero_png_sub4_avx2(src: *const u8, n: usize, dst: *mut u8, left: u64, masks: *const u8);
+    fn m3tis_zero_rgba_to_rgb_avx2(
+        dst: *mut u8,
+        dst_len: usize,
+        src: *const u8,
+        n_pixels: usize,
+        mask: *const u8,
+    );
+    fn m3tis_zero_b64_decode_fast_avx2(
+        src: *const u8,
+        n_quads: usize,
+        dst: *mut u8,
+        dst_len: usize,
+        tables: *const u8,
+    ) -> usize;
     fn m3tis_zero_b64_decode_fast(
         src: *const u8,
         n_quads: usize,
@@ -61,7 +79,7 @@ unsafe extern "C" {
 
 /// Verified contract domain maxima (must stay `<=` the `max` declared in each `contract.json`).
 #[cfg(m3tis_zero_x86_64)]
-const JSON_SCAN_MAX_LEN: usize = 4096;
+const BYTE_MAX_LEN: usize = 4096;
 #[cfg(m3tis_zero_x86_64)]
 const B64_MAX_QUADS: usize = 1024;
 #[cfg(m3tis_zero_x86_64)]
@@ -116,66 +134,124 @@ pub(crate) const B64_LUT_U32: [u32; 1024] = {
     t
 };
 
-/// Scan `buf` for the first byte equal to `b'"'`, `b'\\'`, or `>= 0x80`.
-/// Every byte in `buf[..ret]` is guaranteed strictly `< 0x80` and neither `"` nor `\`.
+#[cfg(m3tis_zero_x86_64)]
+type Scanner = unsafe extern "C" fn(*const u8, usize) -> usize;
+
+/// # Safety
+/// `leaf` must be a verified byte scanner supported by this CPU.
+#[cfg(m3tis_zero_x86_64)]
 #[inline]
-pub(crate) fn json_scan_str(buf: &[u8]) -> usize {
-    if buf.is_empty() {
-        return 0;
-    }
-    #[cfg(m3tis_zero_x86_64)]
-    {
-        let mut offset = 0usize;
-        while offset < buf.len() {
-            let chunk = (buf.len() - offset).min(JSON_SCAN_MAX_LEN);
-            // SAFETY: `chunk <= 4096` (`profile.max_input_bytes`) is inside the domain
-            // statically verified by ZeroLang (`m3tis/json_scan_str`, baseline SSE2): reads
-            // strictly within `buf[offset..offset + chunk]`, preserves all SysV callee-saved
-            // registers, and returns `0..=chunk`.
-            let n = unsafe { m3tis_zero_json_scan_str(buf.as_ptr().add(offset), chunk) };
-            debug_assert!(n <= chunk);
-            offset += n;
-            if n < chunk {
-                return offset;
-            }
+unsafe fn scan(buf: &[u8], leaf: Scanner) -> usize {
+    let mut offset = 0;
+    for chunk in buf.chunks(BYTE_MAX_LEN) {
+        // SAFETY: callers select an available ISA. All scanner contracts read only
+        // this unaligned span of at most 4096 bytes and return an index <= len.
+        let n = unsafe { leaf(chunk.as_ptr(), chunk.len()) };
+        offset += n;
+        if n < chunk.len() {
+            break;
         }
-        offset
     }
-    #[cfg(not(m3tis_zero_x86_64))]
-    {
-        reference::json_scan_str(buf)
-    }
+    offset
 }
 
-/// Scan UTF-8 `buf` for the first byte needing JSON escaping (`"`, `\`, or `< 0x20`).
+/// Stop at a quote, backslash or non-ASCII byte.
 #[inline]
-pub(crate) fn json_scan_escape(buf: &[u8]) -> usize {
-    if buf.is_empty() {
-        return 0;
-    }
+pub(crate) fn json_scan_str(buf: &[u8]) -> usize {
     #[cfg(m3tis_zero_x86_64)]
     {
-        let mut offset = 0usize;
-        while offset < buf.len() {
-            let chunk = (buf.len() - offset).min(JSON_SCAN_MAX_LEN);
-            // SAFETY: `chunk <= 4096` (`profile.max_input_bytes`) is inside the domain
-            // statically verified by ZeroLang (`m3tis/json_scan_escape`, baseline SSE2): reads
-            // strictly within `buf[offset..offset + chunk]`, preserves all SysV callee-saved
-            // registers, and returns `0..=chunk`.
-            let n = unsafe { m3tis_zero_json_scan_escape(buf.as_ptr().add(offset), chunk) };
-            debug_assert!(n <= chunk);
-            offset += n;
-            if n < chunk {
-                return offset;
-            }
+        if buf.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { scan(buf, m3tis_zero_json_scan_str_avx2) };
         }
-        offset
+        unsafe { scan(buf, m3tis_zero_json_scan_str) }
     }
     #[cfg(not(m3tis_zero_x86_64))]
-    {
-        reference::json_scan_escape(buf)
-    }
+    reference::json_scan_str(buf)
 }
+
+/// Stop at a quote, backslash or byte below 0x20.
+#[inline]
+pub(crate) fn json_scan_escape(buf: &[u8]) -> usize {
+    #[cfg(m3tis_zero_x86_64)]
+    {
+        if buf.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { scan(buf, m3tis_zero_json_scan_escape_avx2) };
+        }
+        unsafe { scan(buf, m3tis_zero_json_scan_escape) }
+    }
+    #[cfg(not(m3tis_zero_x86_64))]
+    reference::json_scan_escape(buf)
+}
+
+/// Find the end of an unescaped run in a string whose UTF-8 is checked by the caller.
+#[inline]
+pub(crate) fn json_scan_delimiter(buf: &[u8]) -> usize {
+    #[cfg(m3tis_zero_x86_64)]
+    if buf.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { scan(buf, m3tis_zero_json_scan_delimiter_avx2) };
+    }
+    buf.iter()
+        .position(|&b| matches!(b, b'"' | b'\\'))
+        .unwrap_or(buf.len())
+}
+
+#[cfg(m3tis_zero_x86_64)]
+const B64_TABLES: [[u8; 32]; 16] = {
+    let mut t = [[0x80; 32]; 16];
+    t[0] = [b'-'; 32];
+    t[1] = [b'_'; 32];
+    t[2] = [b'-' - b'+'; 32];
+    t[3] = [b'_' - b'/'; 32];
+    t[4] = [15; 32];
+    t[5] = [0; 32];
+    t[6] = [0; 32];
+    t[7] = [b'/'; 32];
+    // '/' uses index 1, '+' uses 2. The alphanumerics use their high nibble.
+    let upper = 0u8.wrapping_sub(b'A');
+    let lower = 26u8.wrapping_sub(b'a');
+    let roll = [0, 63 - b'/', 62 - b'+', 52 - b'0', upper, upper, lower, lower];
+    let mut lane = 0;
+    while lane < 2 {
+        let base = lane * 16;
+        let mut i = 0;
+        while i < roll.len() {
+            t[8][base + i] = roll[i];
+            if i >= 2 {
+                t[5][base + i] = 1 << i;
+            }
+            i += 1;
+        }
+        // The two nibble lookups intersect iff the normalized byte is valid.
+        i = 0;
+        while i < 128 {
+            if B64_LUT[i] < 64 && i != b'-' as usize && i != b'_' as usize {
+                t[6][base + i % 16] |= 1 << (i >> 4);
+            }
+            i += 1;
+        }
+        // For sextets A B C D, shifts of the sparse words in tables 9..=11
+        // produce [B<<4, B>>4, C<<6, C>>2] and A<<2. Tables 12..=15
+        // merge these with D into two 12-byte runs for overlapping stores.
+        i = 0;
+        while i < 4 {
+            let q = (4 * i) as u8;
+            let pos = base + 4 * i;
+            let dst = base + lane * 4 + 3 * i;
+            t[9][pos + 1] = q + 1;
+            t[10][pos + 3] = q + 2;
+            t[11][pos + 1] = q;
+            t[12][dst + 2] = q + 3;
+            t[13][dst] = q + 1;
+            t[13][dst + 1] = q;
+            t[13][dst + 2] = q + 2;
+            t[14][dst + 1] = q + 3;
+            t[15][dst] = q;
+            i += 1;
+        }
+        lane += 1;
+    }
+    t
+};
 
 /// Decode up to `n_quads` contiguous valid RFC 4648 base64 4-byte quads from `src` directly
 /// into `out`, returning the number of quads decoded (`0..=n_quads`).
@@ -184,7 +260,7 @@ pub(crate) fn b64_decode_fast_into_vec(out: &mut Vec<u8>, src: &[u8], n_quads: u
     if n_quads == 0 {
         return 0;
     }
-    assert!(src.len() >= n_quads * 4, "b64 src shorter than n_quads * 4");
+    assert!(n_quads <= src.len() / 4, "b64 src shorter than n_quads * 4");
     let needed = n_quads * 3;
     out.reserve(needed);
     let old_len = out.len();
@@ -195,7 +271,27 @@ pub(crate) fn b64_decode_fast_into_vec(out: &mut Vec<u8>, src: &[u8], n_quads: u
         let dst_base = spare.as_mut_ptr() as *mut u8;
         let mut total = 0usize;
         while total < n_quads {
-            let chunk_quads = (n_quads - total).min(B64_MAX_QUADS);
+            let mut chunk_quads = (n_quads - total).min(B64_MAX_QUADS);
+            if chunk_quads >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: as below, but only whole eight-quad blocks are written.
+                // The 512-byte table is read-only and disjoint from the output.
+                let d = unsafe {
+                    m3tis_zero_b64_decode_fast_avx2(
+                        src.as_ptr().add(total * 4),
+                        chunk_quads,
+                        dst_base.add(total * 3),
+                        chunk_quads * 3,
+                        B64_TABLES.as_ptr().cast(),
+                    )
+                };
+                debug_assert!(d <= chunk_quads && d % 8 == 0);
+                total += d;
+                if d == chunk_quads {
+                    continue;
+                }
+                // Let the LUT decoder identify the precise stopping quad.
+                chunk_quads -= d;
+            }
             let chunk_dst_len = chunk_quads * 3;
             // SAFETY: `chunk_quads <= 1024` and `chunk_dst_len <= 3072` are strictly within
             // the contract domain statically verified by ZeroLang (`m3tis/b64_decode_fast`):
@@ -247,6 +343,12 @@ pub(crate) fn b64_decode_fast_into_vec(out: &mut Vec<u8>, src: &[u8], n_quads: u
     decoded
 }
 
+#[cfg(m3tis_zero_x86_64)]
+const RGB_SHUFFLE: [u8; 32] = [
+    0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 128, 128, 128, 128,
+    128, 128, 128, 128, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14,
+];
+
 /// Pack `rgba.len() / 4` RGBA8 pixels into a freshly allocated tightly packed RGB8 `Vec<u8>`.
 #[inline]
 pub(crate) fn rgba_to_rgb_vec(rgba: &[u8]) -> Vec<u8> {
@@ -258,7 +360,8 @@ pub(crate) fn rgba_to_rgb_vec(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(dst_len);
     #[cfg(m3tis_zero_x86_64)]
     {
-        if std::is_x86_feature_detected!("ssse3") {
+        let avx2 = n_pixels >= 8 && std::arch::is_x86_feature_detected!("avx2");
+        if avx2 || std::arch::is_x86_feature_detected!("ssse3") {
             let spare = out.spare_capacity_mut();
             debug_assert!(spare.len() >= dst_len);
             let dst_base = spare.as_mut_ptr() as *mut u8;
@@ -266,18 +369,18 @@ pub(crate) fn rgba_to_rgb_vec(rgba: &[u8]) -> Vec<u8> {
             while done < n_pixels {
                 let chunk_px = (n_pixels - done).min(RGBA_MAX_PIXELS);
                 let chunk_dst_len = chunk_px * 3;
-                // SAFETY: SSSE3 (`pshufb`) availability was verified at runtime, and
-                // `chunk_px <= 1024`, `chunk_dst_len <= 3072` are strictly within the contract
-                // domain statically verified by ZeroLang (`m3tis/rgba_to_rgb`): reads
-                // `rgba[done*4 .. (done+chunk_px)*4]` and writes every byte of
-                // `dst_base[done*3 .. (done+chunk_px)*3]`, with `spare` disjoint from `rgba`.
+                // SAFETY: runtime-gated ISA, <= 1024 pixels, disjoint input,
+                // shuffle mask and spare capacity. Both leaves write exactly 3 bytes per pixel.
                 unsafe {
-                    m3tis_zero_rgba_to_rgb(
-                        dst_base.add(done * 3),
-                        chunk_dst_len,
-                        rgba.as_ptr().add(done * 4),
-                        chunk_px,
-                    );
+                    let dst = dst_base.add(done * 3);
+                    let src = rgba.as_ptr().add(done * 4);
+                    if avx2 {
+                        m3tis_zero_rgba_to_rgb_avx2(
+                            dst, chunk_dst_len, src, chunk_px, RGB_SHUFFLE.as_ptr(),
+                        );
+                    } else {
+                        m3tis_zero_rgba_to_rgb(dst, chunk_dst_len, src, chunk_px);
+                    }
                 }
                 done += chunk_px;
             }
@@ -290,6 +393,41 @@ pub(crate) fn rgba_to_rgb_vec(rgba: &[u8]) -> Vec<u8> {
     }
     reference::rgba_to_rgb_into_vec(&mut out, rgba);
     out
+}
+
+pub(crate) fn png_sub4(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(m3tis_zero_x86_64)]
+    if src.len() >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        const MASKS: [[u8; 16]; 3] = [
+            [128, 128, 128, 128, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            [128, 128, 128, 128, 128, 128, 128, 128, 0, 1, 2, 3, 4, 5, 6, 7],
+            [12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15],
+        ];
+        let mut left = 0;
+        for (s, d) in src.chunks(BYTE_MAX_LEN).zip(dst.chunks_mut(BYTE_MAX_LEN)) {
+            // SAFETY: equal disjoint spans of at most 4096 bytes. The 48-byte
+            // mask table is read-only. Every full chunk ends on a pixel boundary.
+            unsafe {
+                m3tis_zero_png_sub4_avx2(
+                    s.as_ptr(),
+                    s.len(),
+                    d.as_mut_ptr(),
+                    left,
+                    MASKS.as_ptr().cast(),
+                );
+            }
+            if d.len() == BYTE_MAX_LEN {
+                left = u32::from_le_bytes(d[d.len() - 4..].try_into().unwrap()) as u64;
+            }
+        }
+        return;
+    }
+    let mut left = [0u8; 4];
+    for (i, (&delta, value)) in src.iter().zip(dst).enumerate() {
+        left[i % 4] = left[i % 4].wrapping_add(delta);
+        *value = left[i % 4];
+    }
 }
 
 /// Deinterleave HWC `f32` RGB pixels into 3 planar CHW `f32` slices while applying
@@ -592,6 +730,69 @@ mod tests {
     use crate::json::{json_quote, parse_json, JsonVal};
 
     #[test]
+    fn scanners_match_at_vector_and_contract_boundaries() {
+        fn check(buf: &[u8]) {
+            let string = reference::json_scan_str(buf);
+            let escape = reference::json_scan_escape(buf);
+            let delim = buf.iter().position(|&b| b == 34 || b == 92).unwrap_or(buf.len());
+            assert_eq!(json_scan_str(buf), string);
+            assert_eq!(json_scan_escape(buf), escape);
+            assert_eq!(json_scan_delimiter(buf), delim);
+            // Force both implementations even when normal dispatch would take the other.
+            #[cfg(m3tis_zero_x86_64)]
+            unsafe {
+                assert_eq!(scan(buf, m3tis_zero_json_scan_str), string);
+                assert_eq!(scan(buf, m3tis_zero_json_scan_escape), escape);
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    assert_eq!(scan(buf, m3tis_zero_json_scan_str_avx2), string);
+                    assert_eq!(scan(buf, m3tis_zero_json_scan_escape_avx2), escape);
+                    assert_eq!(scan(buf, m3tis_zero_json_scan_delimiter_avx2), delim);
+                }
+            }
+        }
+
+        let mut raw = vec![b'a'; 8256];
+        for off in 0..32 {
+            for len in (0..=129).chain([4095, 4096, 4097, 8193]) {
+                let buf = &mut raw[off..off + len];
+                check(buf);
+                if let Some(last) = buf.last_mut() {
+                    *last = b'"';
+                    check(buf);
+                    buf[len - 1] = b'a';
+                }
+            }
+        }
+        for byte in 0..=255 {
+            for pos in 4097..4129 {
+                raw[pos] = byte;
+                raw[pos + 1] = b'\\';
+                check(&raw[1..]);
+                raw[pos..pos + 2].fill(b'a');
+            }
+        }
+    }
+
+    #[test]
+    fn png_sub4_wraps_and_carries_across_chunks() {
+        let raw: Vec<u8> = (0..8300).map(|i| (i * 211 + i / 11 + 255) as u8).collect();
+        for off in 0..32 {
+            for len in (0..=129).chain([4092, 4095, 4096, 4097, 4100, 8192, 8204]) {
+                let src = &raw[off..off + len];
+                let mut want = src.to_vec();
+                for i in 4..len {
+                    want[i] = want[i].wrapping_add(want[i - 4]);
+                }
+                let mut dst = vec![0xa5; len + 64];
+                let start = 32 - off;
+                png_sub4(src, &mut dst[start..start + len]);
+                assert_eq!(&dst[start..start + len], want, "offset={off}, len={len}");
+                assert!(dst[..start].iter().chain(&dst[start + len..]).all(|&x| x == 0xa5));
+            }
+        }
+    }
+
+    #[test]
     fn json_scan_str_exhaustive_differential_bytes_lengths_and_alignments() {
         assert_eq!(json_scan_str(&[]), 0);
         // Clean ASCII of all lengths 0..=80 at every alignment 0..16.
@@ -709,8 +910,8 @@ mod tests {
         const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         const URL_ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-        // Test 0..=65 quads plus multi-chunk boundaries around 1024 quads (verified contract limit).
-        let lengths: Vec<usize> = (0..=65)
+        // Test 0..=129 quads plus multi-chunk boundaries around 1024 quads (verified contract limit).
+        let lengths: Vec<usize> = (0..=129)
             .chain([1023, 1024, 1025, 2048, 2051])
             .collect();
         for alpha in [ALPHA, URL_ALPHA] {
@@ -764,6 +965,22 @@ mod tests {
             }
         }
 
+        // The second vector may stop anywhere. Include both alphabets, high-bit
+        // bytes, whitespace and padding, and require the exact valid prefix.
+        for byte in 0..=255 {
+            for pos in 0..32 {
+                let mut raw = [b'A'; 127];
+                let src = &mut raw[pos..pos + 96];
+                src[32 + pos] = byte;
+                let mut got = vec![0xaa; 5];
+                let mut want = [0; 72];
+                let n = reference::b64_decode_fast(src, 24, &mut want);
+                assert_eq!(b64_decode_fast_into_vec(&mut got, src, 24), n);
+                assert_eq!(&got[..5], &[0xaa; 5]);
+                assert_eq!(&got[5..], &want[..n * 3], "byte={byte}, lane={pos}");
+            }
+        }
+
         // Direct FFI canary test for undersized dst_len (must never overwrite guard bytes).
         #[cfg(m3tis_zero_x86_64)]
         {
@@ -783,6 +1000,53 @@ mod tests {
                 let want_q = reference::b64_decode_fast(&src, 5, &mut want[..dst_len]);
                 assert_eq!(got_q, want_q, "dst_len={dst_len}");
                 assert_eq!(dst, want, "dst_len={dst_len} canary/content mismatch");
+            }
+        }
+    }
+
+    #[cfg(m3tis_zero_x86_64)]
+    #[test]
+    fn b64_vector_stores_only_complete_blocks_and_matches_lut() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_";
+        let input: Vec<_> = (0..4200).map(|i| alphabet[(i * 17) % alphabet.len()]).collect();
+        for off in 0..32 {
+            for n in (0..=129).chain([1023, 1024]) {
+                let src = &input[off..off + 4 * n];
+                let mut lut = vec![0xcc; 3 * n + 64];
+                let start = 32 - off;
+                // SAFETY: both decoders receive at most 1024 quads, valid tables
+                // and disjoint output with guard space on each side.
+                let got = unsafe {
+                    m3tis_zero_b64_decode_fast(
+                        src.as_ptr(),
+                        n,
+                        lut.as_mut_ptr().add(start),
+                        n * 3,
+                        B64_LUT_U32.as_ptr(),
+                    )
+                };
+                assert_eq!(got, n);
+                let mut expected = vec![0xcc; lut.len()];
+                assert_eq!(reference::b64_decode_fast(src, n, &mut expected[start..]), n);
+                assert_eq!(lut, expected);
+                for limit in [n * 3, (n * 3).saturating_sub(1)] {
+                    let mut avx = vec![0xcc; lut.len()];
+                    let decoded = unsafe {
+                        m3tis_zero_b64_decode_fast_avx2(
+                            src.as_ptr(),
+                            n,
+                            avx.as_mut_ptr().add(start),
+                            limit,
+                            B64_TABLES.as_ptr().cast(),
+                        )
+                    };
+                    assert_eq!(decoded, limit / 24 * 8);
+                    expected[start + decoded * 3..].fill(0xcc);
+                    assert_eq!(avx, expected);
+                }
             }
         }
     }
@@ -847,28 +1111,39 @@ mod tests {
             }
         }
 
-        // Direct FFI canary + unaligned src/dst check.
+        // Exercise both paths with unaligned input/output and guard bytes.
         #[cfg(m3tis_zero_x86_64)]
-        if std::is_x86_feature_detected!("ssse3") {
-            let mut src_raw = vec![0u8; 64];
-            for (i, b) in src_raw.iter_mut().enumerate() {
-                *b = (i as u8).wrapping_mul(37).wrapping_add(13);
+        for avx2 in [false, true] {
+            if (avx2 && !std::arch::is_x86_feature_detected!("avx2"))
+                || (!avx2 && !std::arch::is_x86_feature_detected!("ssse3"))
+            {
+                continue;
             }
-            for src_off in 0..4 {
-                for n_pixels in 0..=13 {
-                    let src = &src_raw[src_off..src_off + n_pixels * 4];
-                    let dst_len = n_pixels * 3;
-                    let mut dst = vec![0x5Au8; dst_len + 16];
-                    unsafe {
-                        m3tis_zero_rgba_to_rgb(dst.as_mut_ptr(), dst_len, src.as_ptr(), n_pixels);
-                    }
-                    let mut want = Vec::with_capacity(dst_len);
+            let raw: Vec<u8> = (0..4128).map(|i| (i * 37 + 13) as u8).collect();
+            for off in 0..32 {
+                for n in (0..=129).chain([1023, 1024]) {
+                    let src = &raw[off..off + n * 4];
+                    let start = 32 - off;
+                    let mut want = vec![0x5a; start];
                     reference::rgba_to_rgb_into_vec(&mut want, src);
-                    assert_eq!(&dst[..dst_len], want.as_slice(), "src_off={src_off} n={n_pixels}");
-                    assert!(
-                        dst[dst_len..].iter().all(|&b| b == 0x5A),
-                        "rgba_to_rgb overwrote canary for n={n_pixels}"
-                    );
+                    want.resize(n * 3 + 64, 0x5a);
+                    let mut got = vec![0x5a; want.len()];
+                    // SAFETY: ISA checked above, disjoint 4*n and 3*n spans, n <= 1024.
+                    unsafe {
+                        let dst = got.as_mut_ptr().add(start);
+                        if avx2 {
+                            m3tis_zero_rgba_to_rgb_avx2(
+                                dst,
+                                n * 3,
+                                src.as_ptr(),
+                                n,
+                                RGB_SHUFFLE.as_ptr(),
+                            );
+                        } else {
+                            m3tis_zero_rgba_to_rgb(dst, n * 3, src.as_ptr(), n);
+                        }
+                    }
+                    assert_eq!(got, want, "avx2={avx2} off={off} n={n}");
                 }
             }
         }
@@ -1054,17 +1329,15 @@ mod tests {
             return;
         };
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/zero");
-        for name in [
-            "u8_madd_i32",
-            "i32_rshift_clamp_u8",
-            "f32_to_bf16_rne",
-            "json_scan_str",
-            "json_scan_escape",
-            "b64_decode_fast",
-            "rgba_to_rgb",
-            "hwc_f32_to_norm_chw",
-            "rgb_u8_to_norm_chw_f32",
-        ] {
+        let registered: std::collections::BTreeSet<_> = env!("M3TIS_ZERO_BUNDLES").split(',').collect();
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().join("manifest.json").is_file() {
+                let name = entry.file_name();
+                assert!(registered.contains(name.to_str().unwrap()), "unregistered bundle {name:?}");
+            }
+        }
+        for name in registered {
             let bdir = root.join(name);
             let hex = bdir.join("x86_64/code.hex");
             for (label, args) in [
@@ -1078,8 +1351,9 @@ mod tests {
                     .expect("run zero CLI");
                 assert!(
                     out.status.success(),
-                    "zero {label} failed for {name}:\n{}",
-                    String::from_utf8_lossy(&out.stdout)
+                    "zero {label} failed for {name}:\n{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
                 );
             }
         }

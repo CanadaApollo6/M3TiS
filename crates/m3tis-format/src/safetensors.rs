@@ -700,6 +700,7 @@ fn expect_byte(b: &[u8], i: &mut usize, want: u8) -> io::Result<()> {
 fn parse_json_str(b: &[u8], i: &mut usize) -> io::Result<String> {
     expect_byte(b, i, b'"')?;
     let start = *i;
+    *i += crate::zero_kernels::json_scan_delimiter(&b[start..]);
     let mut out = String::new();
     let mut escaped = false;
     while *i < b.len() {
@@ -801,6 +802,30 @@ fn skip_json_value(b: &[u8], i: &mut usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_string_scanner_preserves_utf8_escapes_and_eof() {
+        let prefix = "é".repeat(2048);
+        let input = format!("\"{prefix}\\\"tail\",");
+        let mut i = 0;
+        assert_eq!(
+            parse_json_str(input.as_bytes(), &mut i).unwrap(),
+            format!("{prefix}\"tail")
+        );
+        assert_eq!(input.as_bytes()[i], b',');
+        assert_eq!(
+            parse_json_str(&input.as_bytes()[..i - 1], &mut 0)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let mut bad = [b'"'; 66];
+        bad[1..65].fill(0xff);
+        assert_eq!(
+            parse_json_str(&bad, &mut 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     fn write_test_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
         let mut payload = Vec::new();

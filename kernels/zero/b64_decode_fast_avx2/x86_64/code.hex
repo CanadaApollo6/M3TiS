@@ -1,0 +1,70 @@
+0000: 53                               ; push   rbx
+0001: 31 c0                            ; xor    eax,eax
+0003: 45 31 c9                         ; xor    r9d,r9d
+0006: 48 83 fe 08                      ; cmp    rsi,0x8
+000a: 0f 82 54 01 00 00                ; jb     0x164
+0010: 48 83 f9 18                      ; cmp    rcx,0x18
+0014: 0f 82 4a 01 00 00                ; jb     0x164
+001a: 4c 8d 56 f8                      ; lea    r10,[rsi-0x8]
+001e: 4c 8d 59 e8                      ; lea    r11,[rcx-0x18]
+0022: c4 c1 7e 6f 20                   ; vmovdqu ymm4,YMMWORD PTR [r8]
+0027: c4 c1 7e 6f 68 20                ; vmovdqu ymm5,YMMWORD PTR [r8+0x20]
+002d: c4 c1 7e 6f 70 40                ; vmovdqu ymm6,YMMWORD PTR [r8+0x40]
+0033: c4 c1 7e 6f 78 60                ; vmovdqu ymm7,YMMWORD PTR [r8+0x60]
+0039: c4 41 7e 6f 80 80 00 00 00       ; vmovdqu ymm8,YMMWORD PTR [r8+0x80]
+0042: c4 41 7e 6f 88 a0 00 00 00       ; vmovdqu ymm9,YMMWORD PTR [r8+0xa0]
+004b: c4 41 7e 6f 90 c0 00 00 00       ; vmovdqu ymm10,YMMWORD PTR [r8+0xc0]
+0054: c4 41 7e 6f 98 e0 00 00 00       ; vmovdqu ymm11,YMMWORD PTR [r8+0xe0]
+005d: c4 41 7e 6f a0 00 01 00 00       ; vmovdqu ymm12,YMMWORD PTR [r8+0x100]
+0066: c4 41 7e 6f a8 20 01 00 00       ; vmovdqu ymm13,YMMWORD PTR [r8+0x120]
+006f: c4 41 7e 6f b0 40 01 00 00       ; vmovdqu ymm14,YMMWORD PTR [r8+0x140]
+0078: c4 41 7e 6f b8 60 01 00 00       ; vmovdqu ymm15,YMMWORD PTR [r8+0x160]
+0081: 4d 39 d9                         ; cmp    r9,r11
+0084: 0f 87 da 00 00 00                ; ja     0x164
+008a: c5 fe 6f 04 87                   ; vmovdqu ymm0,YMMWORD PTR [rdi+rax*4]
+008f: c5 fd 74 cc                      ; vpcmpeqb ymm1,ymm0,ymm4
+0093: c5 fd 74 d5                      ; vpcmpeqb ymm2,ymm0,ymm5
+0097: c5 f5 db ce                      ; vpand  ymm1,ymm1,ymm6
+009b: c5 ed db d7                      ; vpand  ymm2,ymm2,ymm7
+009f: c5 f5 eb ca                      ; vpor   ymm1,ymm1,ymm2
+00a3: c5 fd f8 c1                      ; vpsubb ymm0,ymm0,ymm1
+00a7: c5 f5 71 d0 04                   ; vpsrlw ymm1,ymm0,0x4
+00ac: c4 c1 75 db c8                   ; vpand  ymm1,ymm1,ymm8
+00b1: c4 e2 35 00 d1                   ; vpshufb ymm2,ymm9,ymm1
+00b6: c4 e2 2d 00 d8                   ; vpshufb ymm3,ymm10,ymm0
+00bb: c5 ed db d3                      ; vpand  ymm2,ymm2,ymm3
+00bf: c5 e5 ef db                      ; vpxor  ymm3,ymm3,ymm3
+00c3: c5 ed 74 d3                      ; vpcmpeqb ymm2,ymm2,ymm3
+00c7: c5 fd d7 da                      ; vpmovmskb ebx,ymm2
+00cb: 85 db                            ; test   ebx,ebx
+00cd: 0f 85 91 00 00 00                ; jne    0x164
+00d3: c4 c1 7d 74 d3                   ; vpcmpeqb ymm2,ymm0,ymm11
+00d8: c5 f5 fc ca                      ; vpaddb ymm1,ymm1,ymm2
+00dc: c4 e2 1d 00 c9                   ; vpshufb ymm1,ymm12,ymm1
+00e1: c5 fd fc c1                      ; vpaddb ymm0,ymm0,ymm1
+00e5: c4 c2 7d 00 cd                   ; vpshufb ymm1,ymm0,ymm13
+00ea: c5 f5 71 d1 04                   ; vpsrlw ymm1,ymm1,0x4
+00ef: c4 c2 7d 00 d6                   ; vpshufb ymm2,ymm0,ymm14
+00f4: c5 ed 71 d2 02                   ; vpsrlw ymm2,ymm2,0x2
+00f9: c5 f5 eb ca                      ; vpor   ymm1,ymm1,ymm2
+00fd: c4 c2 7d 00 d7                   ; vpshufb ymm2,ymm0,ymm15
+0102: c5 ed 71 d2 06                   ; vpsrlw ymm2,ymm2,0x6
+0107: c4 c2 6d 00 90 e0 01 00 00       ; vpshufb ymm2,ymm2,YMMWORD PTR [r8+0x1e0]
+0110: c4 c2 7d 00 80 80 01 00 00       ; vpshufb ymm0,ymm0,YMMWORD PTR [r8+0x180]
+0119: c5 fd eb c2                      ; vpor   ymm0,ymm0,ymm2
+011d: c4 c2 75 00 90 a0 01 00 00       ; vpshufb ymm2,ymm1,YMMWORD PTR [r8+0x1a0]
+0126: c5 fd eb c2                      ; vpor   ymm0,ymm0,ymm2
+012a: c4 c2 75 00 88 c0 01 00 00       ; vpshufb ymm1,ymm1,YMMWORD PTR [r8+0x1c0]
+0133: c5 fd eb c1                      ; vpor   ymm0,ymm0,ymm1
+0137: c4 e3 7d 39 c1 01                ; vextracti128 xmm1,ymm0,0x1
+013d: c4 a1 7a 7f 04 0a                ; vmovdqu XMMWORD PTR [rdx+r9*1],xmm0
+0143: c5 f9 73 d8 08                   ; vpsrldq xmm0,xmm0,0x8
+0148: c5 f1 eb c8                      ; vpor   xmm1,xmm1,xmm0
+014c: c4 a1 7a 7f 4c 0a 08             ; vmovdqu XMMWORD PTR [rdx+r9*1+0x8],xmm1
+0153: 48 83 c0 08                      ; add    rax,0x8
+0157: 49 83 c1 18                      ; add    r9,0x18
+015b: 4c 39 d0                         ; cmp    rax,r10
+015e: 0f 86 1d ff ff ff                ; jbe    0x81
+0164: c5 f8 77                         ; vzeroupper
+0167: 5b                               ; pop    rbx
+0168: c3                               ; ret

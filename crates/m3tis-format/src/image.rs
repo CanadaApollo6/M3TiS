@@ -1588,6 +1588,10 @@ fn unfilter_png_pass(
         let src = &raw[*offset..*offset + row_bytes];
         *offset += row_bytes;
         let cur_start = y * row_bytes;
+        if ftype == 1 && bpp == 4 {
+            crate::zero_kernels::png_sub4(src, &mut out[cur_start..cur_start + row_bytes]);
+            continue;
+        }
         for x in 0..row_bytes {
             let left = if x >= bpp { out[cur_start + x - bpp] } else { 0 };
             let up = if y > 0 { out[(y - 1) * row_bytes + x] } else { 0 };
@@ -3022,6 +3026,26 @@ mod tests {
         valid.extend_from_slice(&[0x0F, 0xFF, 0xD9]);
         let img = decode_image_bytes(&valid).unwrap();
         assert_eq!((img.width(), img.height()), (16, 8));
+    }
+
+    #[test]
+    fn png_sub_restarts_per_row_and_supplies_following_up_row() {
+        let w = 1027;
+        let mut raw = Vec::new();
+        let mut expected = Vec::new();
+        for delta in [1u8, 253] {
+            raw.push(1);
+            raw.extend(std::iter::repeat_n(delta, 4 * w));
+            for x in 1..=w {
+                expected.extend([delta.wrapping_mul(x as u8); 4]);
+            }
+        }
+        raw.push(2);
+        raw.extend(std::iter::repeat_n(0, 4 * w));
+        expected.extend_from_within(4 * w..);
+        let mut off = 0;
+        assert_eq!(unfilter_png_pass(&raw, &mut off, w, 3, 32).unwrap(), expected);
+        assert_eq!(off, raw.len());
     }
 
     #[test]

@@ -1,0 +1,39 @@
+0000: 31 c0                            ; xor    eax,eax
+0002: 48 83 fe 20                      ; cmp    rsi,0x20
+0006: 72 42                            ; jb     0x4a
+0008: b9 22 00 00 00                   ; mov    ecx,0x22
+000d: c5 f9 6e d9                      ; vmovd  xmm3,ecx
+0011: c4 e2 7d 78 db                   ; vpbroadcastb ymm3,xmm3
+0016: b9 5c 00 00 00                   ; mov    ecx,0x5c
+001b: c5 f9 6e e1                      ; vmovd  xmm4,ecx
+001f: c4 e2 7d 78 e4                   ; vpbroadcastb ymm4,xmm4
+0024: 4c 8d 46 e0                      ; lea    r8,[rsi-0x20]
+0028: c5 fe 6f 04 07                   ; vmovdqu ymm0,YMMWORD PTR [rdi+rax*1]
+002d: c5 fd 74 cb                      ; vpcmpeqb ymm1,ymm0,ymm3
+0031: c5 fd 74 d4                      ; vpcmpeqb ymm2,ymm0,ymm4
+0035: c5 f5 eb ca                      ; vpor   ymm1,ymm1,ymm2
+0039: c5 fd d7 c9                      ; vpmovmskb ecx,ymm1
+003d: 85 c9                            ; test   ecx,ecx
+003f: 75 28                            ; jne    0x69
+0041: 48 83 c0 20                      ; add    rax,0x20
+0045: 4c 39 c0                         ; cmp    rax,r8
+0048: 76 de                            ; jbe    0x28
+004a: 48 39 f0                         ; cmp    rax,rsi
+004d: 73 16                            ; jae    0x65
+004f: 0f b6 0c 07                      ; movzx  ecx,BYTE PTR [rdi+rax*1]
+0053: 80 f9 22                         ; cmp    cl,0x22
+0056: 74 0d                            ; je     0x65
+0058: 80 f9 5c                         ; cmp    cl,0x5c
+005b: 74 08                            ; je     0x65
+005d: 48 ff c0                         ; inc    rax
+0060: 48 39 f0                         ; cmp    rax,rsi
+0063: 72 ea                            ; jb     0x4f
+0065: c5 f8 77                         ; vzeroupper
+0068: c3                               ; ret
+0069: 0f bc c9                         ; bsf    ecx,ecx
+006c: 48 01 c8                         ; add    rax,rcx
+006f: 48 39 f0                         ; cmp    rax,rsi
+0072: 76 03                            ; jbe    0x77
+0074: 48 89 f0                         ; mov    rax,rsi
+0077: c5 f8 77                         ; vzeroupper
+007a: c3                               ; ret

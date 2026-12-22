@@ -1,0 +1,15 @@
+{
+  "schema": "zerolang-manifest-v1",
+  "id": "m3tis/png_sub4_avx2",
+  "version": "0.1.0",
+  "files": {
+    "contract.json": "sha256:2f5ed9ad5de8329005711cb30eeba23577a15b25baf9f73c071f500f87fc8242",
+    "intent.md": "sha256:244155f667637fcdf347b89f32f6f328d3ddbc8a69bf823e54089e1b12ef94e6",
+    "tests/public.json": "sha256:94c39ea016fd0b9ea479b12a6ec8e298222b54c14030c2d0638454fba5510faa",
+    "x86_64/code.bin": "sha256:d694d9296501253e53e341c52ced10e01b40718e00b6f465f9e1a9742ed8c174",
+    "x86_64/code.hex": "sha256:2722f77198753ce2fec954e45b56c6fffe954dbccc7e7b5e3815e958d6e17fe7",
+    "x86_64/convention.md": "sha256:5bc23f4df1823ca287a4102cd52ce88f4d92145d14a7245bfe4410f77c2d0393",
+    "x86_64/proof-card.md": "sha256:3144fe96b2efd486e84e4a20f984d5a5b7f2573beff1e7fc423d288217b3a3ec"
+  },
+  "bundle_digest": "sha256:e4e2b1462acdbf8065256e38f16c52c51586a3d54bafaabed09b545c477352b0"
+}

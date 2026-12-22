@@ -1,0 +1,39 @@
+0000: 31 c0                            ; xor    eax,eax
+0002: 45 31 c9                         ; xor    r9d,r9d
+0005: 48 83 f9 08                      ; cmp    rcx,0x8
+0009: 72 4b                            ; jb     0x56
+000b: 48 83 fe 18                      ; cmp    rsi,0x18
+000f: 72 45                            ; jb     0x56
+0011: c4 c1 7e 6f 10                   ; vmovdqu ymm2,YMMWORD PTR [r8]
+0016: 4c 8d 51 f8                      ; lea    r10,[rcx-0x8]
+001a: 4c 8d 5e e8                      ; lea    r11,[rsi-0x18]
+001e: 4d 39 d9                         ; cmp    r9,r11
+0021: 77 33                            ; ja     0x56
+0023: c5 fe 6f 04 82                   ; vmovdqu ymm0,YMMWORD PTR [rdx+rax*4]
+0028: c4 e2 7d 00 c2                   ; vpshufb ymm0,ymm0,ymm2
+002d: c4 e3 7d 39 c1 01                ; vextracti128 xmm1,ymm0,0x1
+0033: c4 a1 7a 7f 04 0f                ; vmovdqu XMMWORD PTR [rdi+r9*1],xmm0
+0039: c5 f9 73 d8 08                   ; vpsrldq xmm0,xmm0,0x8
+003e: c5 f1 eb c8                      ; vpor   xmm1,xmm1,xmm0
+0042: c4 a1 7a 7f 4c 0f 08             ; vmovdqu XMMWORD PTR [rdi+r9*1+0x8],xmm1
+0049: 48 83 c0 08                      ; add    rax,0x8
+004d: 49 83 c1 18                      ; add    r9,0x18
+0051: 4c 39 d0                         ; cmp    rax,r10
+0054: 76 c8                            ; jbe    0x1e
+0056: 48 39 c8                         ; cmp    rax,rcx
+0059: 73 30                            ; jae    0x8b
+005b: 48 83 fe 03                      ; cmp    rsi,0x3
+005f: 72 2a                            ; jb     0x8b
+0061: 4c 8d 56 fd                      ; lea    r10,[rsi-0x3]
+0065: 4d 39 d1                         ; cmp    r9,r10
+0068: 77 21                            ; ja     0x8b
+006a: 44 0f b7 1c 82                   ; movzx  r11d,WORD PTR [rdx+rax*4]
+006f: 66 46 89 1c 0f                   ; mov    WORD PTR [rdi+r9*1],r11w
+0074: 44 0f b6 5c 82 02                ; movzx  r11d,BYTE PTR [rdx+rax*4+0x2]
+007a: 46 88 5c 0f 02                   ; mov    BYTE PTR [rdi+r9*1+0x2],r11b
+007f: 48 ff c0                         ; inc    rax
+0082: 49 83 c1 03                      ; add    r9,0x3
+0086: 48 39 c8                         ; cmp    rax,rcx
+0089: 72 da                            ; jb     0x65
+008b: c5 f8 77                         ; vzeroupper
+008e: c3                               ; ret
