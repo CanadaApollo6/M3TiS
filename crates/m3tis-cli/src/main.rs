@@ -90,7 +90,7 @@ fn main() {
         "bench-io" => cmd_bench_io(&args[2..]),
         "bench-pool" => cmd_bench_pool(&args[2..]),
         "bench-moe" => cmd_bench_moe(&args[2..]),
-        "forward-check" => cmd_forward_check(&args[2..]),
+        "bench" | "forward-check" => cmd_forward_check(&args[2..]),
         "pack" => cmd_pack(&args[2..]),
         "pack-v2" => cmd_pack_v2(&args[2..]),
         "reap" => reap_cmd::run(&args[2..]),
@@ -120,8 +120,8 @@ fn print_usage() {
     eprintln!(
         "  m3tis pull <model|owner/repo[@rev]> [--revision <rev>] [--no-drafter] [--no-lora] [--force] [--plain]"
     );
-    eprintln!("  m3tis run <model|owner/repo|dir> [--host 127.0.0.1] [--port 8080] [--preset warp] [--kv-offload-mib <MiB>] [--kv-offload-dir <dir>]");
-    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--solospec <dir>] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha]");
+    eprintln!("  m3tis run <model|owner/repo|dir> [--engram-dir <PATH>] [--host 127.0.0.1] [--port 8080] [--preset warp] [--kv-offload-mib <MiB>] [--kv-offload-dir <dir>]");
+    eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--engram-dir <PATH>] [--solospec <dir>] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16|ddr5] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
@@ -133,14 +133,14 @@ fn print_usage() {
     eprintln!("  m3tis tool [list|search|schema|call] ...  (MCP control-plane CLI used inside `m3tis acp` sessions)");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
     eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force] [--prune-dead] [--prune-dead-exp <1..=254>]");
-    eprintln!("      (build an expert pack for EXL3, ERNIE-5.5 MXFP4, or Mistral 5 MXFP4 with optional per-expert dead-neuron pruning)");
+    eprintln!("      (build an expert pack for EXL3, DeepSeek V4/V4.1 MXFP4 or MXFP8, ERNIE-5.5 MXFP4, or Mistral 5 MXFP4 with optional per-expert dead-neuron pruning)");
     eprintln!("  m3tis info <pack.m3tis>");
     eprintln!("  m3tis patch info <patch.safetensors>");
     eprintln!("  m3tis bench-io <pack.m3tis> [--qd 24] [--gb 12] [--fixed] [--sqpoll]");
     eprintln!("  m3tis bench-pool <pack.m3tis> [--ram-gib 20] [--vram-gib 4.5] [--rounds 25] [--spec 3] [--policy 2q|clock]");
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
-    eprintln!("  m3tis forward-check <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
-    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--solospec <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
+    eprintln!("  m3tis forward-check (alias bench) <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
+    eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--engram-dir <PATH>] [--solospec <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16|ddr5] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
@@ -407,6 +407,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--dense-q3-moe",
     "--draft-conf",
     "--drafter",
+    "--engram-dir",
     "--drafter-q3",
     "--dyn-mass",
     "--dyn-min-k",
@@ -1092,6 +1093,21 @@ fn cmd_bench_pool(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 fn cmd_bench_moe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (ckpt_dir, pack_path) = resolve_ckpt_and_pack(args)?;
     let iters: usize = parse_flag(args, "--iters", 40);
+    if detect_model_arch(&ckpt_dir)? == ModelArch::DeepseekV4 {
+        // This family has no GLM-specific layer-3 checkpoint or fixed set of eight experts.
+        // Benchmark actual routing through its full forward and decode paths.
+        let mut bench = args.to_vec();
+        if !["--tokens", "--prompt", "--prompt-file"]
+            .iter()
+            .any(|k| has_flag(args, k))
+        {
+            bench.extend(["--tokens".into(), "0,3,4,5".into()]);
+        }
+        if !has_flag(args, "--max-tokens") {
+            bench.extend(["--max-tokens".into(), iters.to_string()]);
+        }
+        return cmd_forward_check(&bench);
+    }
     PackCatalog::open_exl3(&pack_path)?;
 
     let ctx = CudaContext::new(0)?;
@@ -1413,7 +1429,42 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         Vec::new()
     } else if !prompt_text.is_empty() {
         let tok = tokenizer.as_ref().unwrap();
-        if arch.default_chat_template() == ChatTemplateKind::ChatMlQwen4 {
+        if arch == ModelArch::DeepseekV4 {
+            let mut cfg = m3tis_models::deepseek_v4::DeepseekV4Config::parse(&std::fs::read(
+                ckpt_dir.join("config.json"),
+            )?)?;
+            let messages = [RichChatMessage {
+                role: "user".to_string(),
+                content: prompt_text.clone(),
+                content_parts: vec![],
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            }];
+            let effort: String = parse_flag(args, "--reasoning-effort", String::new());
+            let effort = (!effort.is_empty()).then_some(effort.as_str());
+            let segs = match cfg.chat_template(&ckpt_dir)? {
+                ChatTemplateKind::Intellect4 => {
+                    m3tis_format::chat::format_intellect4_messages_segments(&messages, &[], effort)?
+                }
+                ChatTemplateKind::DeepseekV41 => {
+                    m3tis_format::chat::format_deepseek_v41_messages_segments(
+                        &messages,
+                        &[],
+                        thinking,
+                        effort,
+                    )?
+                }
+                ChatTemplateKind::DeepseekV4Unsupported => {
+                    return Err(
+                        "DeepSeek-V4 chat formatting is not supported on non-INTELLECT-4 checkpoints; use --tokens"
+                            .into(),
+                    );
+                }
+                _ => unreachable!(),
+            };
+            server::tokenize_prompt_segments(tok, &segs, &[], 0).0
+        } else if arch.default_chat_template() == ChatTemplateKind::ChatMlQwen4 {
             let segs = format_qwen4_messages_segments(
                 &[RichChatMessage {
                     role: "user".to_string(),
@@ -1490,7 +1541,11 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     thinking,
                     None,
                 ),
-                ChatTemplateKind::ChatMlQwen4 | ChatTemplateKind::NemotronH => unreachable!(),
+                ChatTemplateKind::ChatMlQwen4
+                | ChatTemplateKind::NemotronH
+                | ChatTemplateKind::DeepseekV41
+                | ChatTemplateKind::Intellect4
+                | ChatTemplateKind::DeepseekV4Unsupported => unreachable!(),
                 ChatTemplateKind::Ernie55 => {
                     use m3tis_format::chat::{format_ernie55_messages_segments, PromptSegment};
                     let segs = format_ernie55_messages_segments(
@@ -1632,7 +1687,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     };
     let prefill_batch: usize = parse_flag(args, "--prefill-batch", if arch.is_qwen4() {
         m3tis_models::qwen4_exp::PREFILL_BATCH
-    } else if arch == ModelArch::Ernie55 {
+    } else if arch == ModelArch::DeepseekV4 { 8 } else if arch == ModelArch::Ernie55 {
         m3tis_models::ernie55::PREFILL_BATCH
     } else { 2048 });
     let chunk_rows: usize = parse_flag(
@@ -1645,13 +1700,13 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let default_ram = match arch {
         ModelArch::Qwen4Exp => m3tis_models::qwen4_exp::default_ram_gib(),
         ModelArch::Qwen4Moe | ModelArch::Inkling2 | ModelArch::MuseGlimmer | ModelArch::NemotronH => 0.0,
-        ModelArch::Ernie55 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
+        ModelArch::Ernie55 | ModelArch::DeepseekV4 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
         ModelArch::Mistral5 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
         _ => 10.0,
     };
     let ram_gib: f64 = parse_flag(args, "--ram-gib", default_ram);
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
-    let default_preset = if matches!(arch, ModelArch::Inkling2 | ModelArch::Ernie55) {
+    let default_preset = if matches!(arch, ModelArch::Inkling2 | ModelArch::Ernie55 | ModelArch::DeepseekV4) {
         resolved.catalog.map_or("warp", |entry| entry.default_preset)
     } else {
         ""
@@ -1730,6 +1785,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     let load_opts = Glm53LoadOptions {
+        engram_dir: optional_path(args, "--engram-dir")?,
         weight_patch_path: optional_path(args, "--weight-patch")?,
         pack_dense_q4: !bf16_dense,
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
@@ -1778,7 +1834,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ctx.name,
         free0 as f64 / (1u64 << 30) as f64,
         tot0 as f64 / (1u64 << 30) as f64,
-        if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if arch == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if arch == ModelArch::MuseGlimmer { "fq4" } else if arch == ModelArch::NemotronH { "exl3/bf16" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
+        if arch == ModelArch::DeepseekV4 { "deepseek-v4" } else if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if arch == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if arch == ModelArch::MuseGlimmer { "fq4" } else if arch == ModelArch::NemotronH { "exl3/bf16" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
         load_opts.pack_head_q4,
         if builtin_mtp { "MTP" } else if load_opts.solospec_dir.is_some() { "SoloSpec" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if arch == ModelArch::Mistral5 && !no_drafter { "MTP auto" } else if arch == ModelArch::MuseGlimmer && !no_drafter && load_opts.drafter_dir.is_none() { "DFlash2 auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
         if load_opts.drafter_dir.is_some() && load_opts.pack_drafter_q3 { "(q3)" } else { "" },
@@ -1819,7 +1875,9 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
             }
         } else if no_drafter {
             0
-        } else if has_flag(args, "--max-drafts") || engine.arch() == ModelArch::Glm5Next {
+        } else if has_flag(args, "--max-drafts")
+            || matches!(engine.arch(), ModelArch::Glm5Next | ModelArch::DeepseekV4)
+        {
             max_drafts
         } else if engine.arch().is_qwen4() && engine.has_drafter() {
             if load_opts.drafter_dir.is_some() { 7 } else { 2 }
@@ -1838,7 +1896,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         };
         let eff_draft_conf = if has_flag(args, "--draft-conf")
             || fwd_opts.residency_bias > 0.0
-            || matches!(engine.arch(), ModelArch::Glm5Next | ModelArch::Inkling2 | ModelArch::Ernie55)
+            || matches!(engine.arch(), ModelArch::Glm5Next | ModelArch::Inkling2 | ModelArch::Ernie55 | ModelArch::DeepseekV4)
         {
             draft_conf
         } else if engine.arch().is_inkling2() && engine.has_drafter() {
@@ -1925,7 +1983,12 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                         effort_ref,
                     )?
                 }
-                ChatTemplateKind::Glm5 | ChatTemplateKind::Ernie55 | ChatTemplateKind::NemotronH => {
+                ChatTemplateKind::Glm5
+                | ChatTemplateKind::Ernie55
+                | ChatTemplateKind::NemotronH
+                | ChatTemplateKind::DeepseekV41
+                | ChatTemplateKind::Intellect4
+                | ChatTemplateKind::DeepseekV4Unsupported => {
                     return Err("this model does not support image inputs".into());
                 }
             };
@@ -2662,6 +2725,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         args,
         "--prefill-batch",
         if is_qwen4 { m3tis_models::qwen4_exp::PREFILL_BATCH }
+        else if detected_arch == Some(ModelArch::DeepseekV4) { 8 }
         else if detected_arch == Some(ModelArch::Ernie55) { m3tis_models::ernie55::PREFILL_BATCH }
         else { cat.map_or(2048, |c| c.default_prefill_batch) },
     );
@@ -2681,7 +2745,10 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     };
     let prefix_cache_max_gib: f64 = parse_flag(args, "--prefix-cache-max-gib", 8.0);
     let default_preset = cat.map_or(
-        if matches!(detected_arch, Some(ModelArch::Inkling2 | ModelArch::Ernie55)) {
+        if matches!(
+            detected_arch,
+            Some(ModelArch::Inkling2 | ModelArch::Ernie55 | ModelArch::DeepseekV4)
+        ) {
             "warp"
         } else {
             ""
@@ -2751,6 +2818,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         }
     }
     let load_opts = LoadOptions {
+        engram_dir: optional_path(args, "--engram-dir")?,
         weight_patch_path: optional_path(args, "--weight-patch")?,
         pack_dense_q4: !bf16_dense,
         pack_dense_q3: tuning.dense_q3 && !bf16_dense,
@@ -2822,7 +2890,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
             ls.prewarm_ram_loaded,
             ls.prewarm_secs,
             ls.dense_vram_mib,
-            if engine.arch() == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if engine.arch() == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if engine.arch() == ModelArch::MuseGlimmer { "fq4" } else if engine.arch() == ModelArch::NemotronH { "exl3/bf16" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
+            if engine.arch() == ModelArch::DeepseekV4 { "deepseek-v4" } else if engine.arch() == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if engine.arch() == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if engine.arch() == ModelArch::MuseGlimmer { "fq4" } else if engine.arch() == ModelArch::NemotronH { "exl3/bf16" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
             ls.drafter_vram_mib,
             ls.expert_vram_mib,
             ls.vram_slots,
@@ -2881,7 +2949,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         max_drafts
     };
     let eff_draft_conf = if has_flag(args, "--draft-conf")
-        || matches!(engine.arch(), ModelArch::Inkling2 | ModelArch::Ernie55)
+        || matches!(engine.arch(), ModelArch::Inkling2 | ModelArch::Ernie55 | ModelArch::DeepseekV4)
     {
         draft_conf
     } else if engine.arch().is_inkling2() {
@@ -3185,6 +3253,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     | ModelArch::Mistral5
                     | ModelArch::MuseGlimmer
                     | ModelArch::NemotronH
+                    | ModelArch::DeepseekV4
                     | ModelArch::Qwen35Dense
                     | ModelArch::Qwen35Moe
                     | ModelArch::Qwen4Exp
@@ -3200,7 +3269,10 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let resolved = registry::resolve_model_target_no_build(serve_args)
                 .map_err(|e| format!("model preflight failed: {e}"))?;
             let default_preset = resolved.catalog.map_or(
-                if matches!(arch, ModelArch::Inkling2 | ModelArch::Ernie55) {
+                if matches!(
+                    arch,
+                    ModelArch::Inkling2 | ModelArch::Ernie55 | ModelArch::DeepseekV4
+                ) {
                     "warp"
                 } else {
                     ""
@@ -3284,6 +3356,8 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 drafter.dir(Some(arch), &resolved.ckpt_dir, || resolved.auto_drafter)
             };
             let load_opts = LoadOptions {
+                engram_dir: optional_path(serve_args, "--engram-dir")
+                    .map_err(|e| format!("model preflight failed: {e}"))?,
                 weight_patch_path: optional_path(serve_args, "--weight-patch")
                     .map_err(|e| format!("model preflight failed: {e}"))?,
                 dense_exl3,

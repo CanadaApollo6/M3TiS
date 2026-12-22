@@ -22,6 +22,7 @@ pub struct BpeTokenizer {
     id_to_str: Vec<String>,
     is_special: Vec<bool>,
     merges: HashMap<(String, String), usize>,
+    added_first_bytes: [bool; 256],
     added_tokens: Vec<(String, i32, bool)>, // sorted longest-first for greedy matching
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
@@ -353,6 +354,7 @@ impl BpeTokenizer {
             id_to_str,
             is_special,
             merges: HashMap::new(),
+            added_first_bytes: added_first_bytes(&added_tokens),
             added_tokens,
             byte_to_char,
             char_to_byte,
@@ -581,6 +583,7 @@ impl BpeTokenizer {
             id_to_str,
             is_special,
             merges,
+            added_first_bytes: added_first_bytes(&added_tokens),
             added_tokens,
             byte_to_char,
             char_to_byte,
@@ -631,12 +634,11 @@ impl BpeTokenizer {
 
         while pos < bytes.len() {
             let mut matched: Option<(usize, i32)> = None;
-            // Fast check: all GLM-5.3 added tokens begin with '<', '[', or '/'
             let b0 = bytes[pos];
-            if b0 == b'<' || b0 == b'[' || b0 == b'/' {
+            if self.added_first_bytes[b0 as usize] {
                 let tail = &text[pos..];
                 for (tok_s, id, _) in &self.added_tokens {
-                    if tail.starts_with(tok_s.as_str()) {
+                    if !tok_s.is_empty() && tail.starts_with(tok_s.as_str()) {
                         matched = Some((tok_s.len(), *id));
                         break;
                     }
@@ -680,10 +682,10 @@ impl BpeTokenizer {
         while pos < bytes.len() {
             let mut matched: Option<(usize, i32)> = None;
             let b0 = bytes[pos];
-            if b0 == b'<' || b0 == b'[' || b0 == b'/' {
+            if self.added_first_bytes[b0 as usize] {
                 let tail = &text[pos..];
                 for (tok_s, id, _) in &self.added_tokens {
-                    if tail.starts_with(tok_s.as_str()) {
+                    if !tok_s.is_empty() && tail.starts_with(tok_s.as_str()) {
                         matched = Some((tok_s.len(), *id));
                         break;
                     }
@@ -2099,6 +2101,16 @@ impl<'a> JsonCursor<'a> {
     }
 }
 
+fn added_first_bytes(tokens: &[(String, i32, bool)]) -> [bool; 256] {
+    let mut table = [false; 256];
+    for (s, _, _) in tokens {
+        if let Some(&byte) = s.as_bytes().first() {
+            table[byte as usize] = true;
+        }
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2140,6 +2152,28 @@ mod tests {
         assert_eq!(dec.drain_valid_utf8(false), "");
         dec.pending.push(emoji_bytes[3]);
         assert_eq!(dec.drain_valid_utf8(false), "😀");
+    }
+
+    #[test]
+    fn unicode_added_tokens() {
+        let sample = r#"{"added_tokens":[{"id":7,"content":"雪山","special":true},{"id":8,"content":"雪","special":true}],"model":{"vocab":{"x":0},"merges":[]}}"#;
+        let tok = BpeTokenizer::from_json_bytes(sample.as_bytes()).unwrap();
+        assert_eq!(tok.encode("x雪山雪"), [0, 7, 8]);
+        assert_eq!(
+            tok.encode_with_offsets("x雪山雪"),
+            [(0, 0, 1), (7, 1, 7), (8, 7, 10)]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires /tmp/ds4_spec/reap128/tokenizer.json"]
+    fn unicode_added_tokens_reap128_dsml() {
+        let path = Path::new("/tmp/ds4_spec/reap128/tokenizer.json");
+        assert!(path.exists(), "missing {}", path.display());
+        let tok = BpeTokenizer::from_path(path).unwrap();
+        let text = "<｜DSML｜ calls>";
+        assert!(tok.encode(text).contains(&128825));
+        assert!(tok.encode_with_offsets(text).contains(&(128825, 1, 11)));
     }
 
     #[test]

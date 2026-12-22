@@ -267,3 +267,5 @@ mod tests {
         assert_eq!(propose_ngram_copy(&one_cont, 2, 4), None);
     }
 }
+
+pub mod deepseek_v4;

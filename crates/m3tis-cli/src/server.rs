@@ -10,6 +10,8 @@
 
 use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
+    deepseek_v41, intellect4, DeepseekV41StreamParser, Intellect4StreamParser,
+    format_deepseek_v41_messages_segments, format_intellect4_messages_segments,
     ernie55, format_ernie55_messages_segments_with_spans, format_glm53_messages_with_spans,
     format_inkling2_messages_segments_with_spans, format_mistral5_messages_segments_with_spans,
     format_muse_glimmer_messages_segments_with_spans, format_nemotron_h_messages_segments_with_spans,
@@ -702,6 +704,25 @@ fn render_chat_segments_with_spans(
             tools,
             enable_thinking,
             reasoning_effort,
+        ),
+        ChatTemplateKind::DeepseekV41 | ChatTemplateKind::Intellect4 => {
+            if has_images {
+                return Err("this model does not support image inputs".to_owned());
+            }
+            let segments = if chat_template == ChatTemplateKind::Intellect4 {
+                format_intellect4_messages_segments(messages, tools, reasoning_effort)?
+            } else {
+                format_deepseek_v41_messages_segments(
+                    messages,
+                    tools,
+                    enable_thinking,
+                    reasoning_effort,
+                )?
+            };
+            Ok((segments, Vec::new()))
+        }
+        ChatTemplateKind::DeepseekV4Unsupported => Err(
+            "DeepSeek-V4 chat formatting is not supported on non-INTELLECT-4 checkpoints; use --tokens (or an INTELLECT-4 / DeepSeek-V4.1 checkpoint)".to_owned(),
         ),
         ChatTemplateKind::Ernie55 => format_ernie55_messages_segments_with_spans(
             messages,
@@ -2269,12 +2290,34 @@ impl MuseGlimmerControlIds {
     }
 }
 
+// Escape only the literal channel, then reverse it on the parser's output (including tool fields).
+fn decode_literals(mut deltas: Vec<StreamDelta>) -> Vec<StreamDelta> {
+    let decode = |x: &mut String| {
+        *x = x
+            .replace("&lt;", "<")
+            .replace("&bar;", "｜")
+            .replace("&amp;", "&")
+    };
+    for delta in &mut deltas {
+        match delta {
+            StreamDelta::Reasoning(s) | StreamDelta::Content(s) => decode(s),
+            StreamDelta::ToolCall(call) => {
+                decode(&mut call.name);
+                decode(&mut call.arguments_json);
+            }
+        }
+    }
+    deltas
+}
+
 /// Per-choice token decoder + stop matcher + reasoning/tool parser shared by both SSE and JSON paths.
 struct ChoiceDecoder {
     dec: StreamDecoder,
     matcher: StopMatcher,
     glm_parser: Option<Glm53StreamParser>,
     ink_parser: Option<Inkling2StreamParser>,
+    ds: Option<DeepseekV41StreamParser>,
+    intellect: Option<Intellect4StreamParser>,
     ernie_parser: Option<Ernie55StreamParser>,
     mistral_parser: Option<Mistral5StreamParser>,
     mistral_controls: Option<Mistral5ControlIds>,
@@ -2304,7 +2347,9 @@ impl ChoiceDecoder {
         Self {
             dec: StreamDecoder::new(),
             matcher: StopMatcher::new(stop_seqs),
-            glm_parser: (!is_inkling2 && !is_ernie55 && !is_mistral5 && !is_muse).then(|| {
+            ds: (chat_template == ChatTemplateKind::DeepseekV41).then(|| DeepseekV41StreamParser::new(enable_thinking, call_prefix)),
+            intellect: (chat_template == ChatTemplateKind::Intellect4).then(|| Intellect4StreamParser::new(tools, call_prefix)),
+            glm_parser: (!matches!(chat_template, ChatTemplateKind::DeepseekV41 | ChatTemplateKind::Intellect4 | ChatTemplateKind::DeepseekV4Unsupported) && !is_inkling2 && !is_ernie55 && !is_mistral5 && !is_muse).then(|| {
                 if is_nemotron_h {
                     Glm53StreamParser::new_nemotron_h(enable_thinking, tools, call_prefix)
                 } else {
@@ -2330,7 +2375,17 @@ impl ChoiceDecoder {
         if text.is_empty() {
             return;
         }
-        if let Some(ref mut p) = self.ink_parser {
+        if let Some(p) = &mut self.intellect {
+            // Keep ordinary BPE text out of the structural tag grammar, even across token boundaries.
+            let literal = text.replace('&', "&amp;").replace('<', "&lt;");
+            out.extend(decode_literals(p.push(&literal)));
+        } else if let Some(p) = &mut self.ds {
+            let mut literal = text.replace('&', "&amp;").replace('｜', "&bar;");
+            if p.in_reasoning() {
+                literal = literal.replace('<', "&lt;");
+            }
+            out.extend(decode_literals(p.push(&literal)));
+        } else if let Some(ref mut p) = self.ink_parser {
             out.extend(p.push(text));
         } else if let Some(ref mut p) = self.mistral_parser {
             out.extend(p.push_literal(text));
@@ -2367,6 +2422,47 @@ impl ChoiceDecoder {
     }
 
     fn push_token(&mut self, tokenizer: &BpeTokenizer, tok_id: i32) -> (Vec<StreamDelta>, bool) {
+        if self.ds.is_some() || self.intellect.is_some() {
+            let control = if tok_id == 1 {
+                Some(deepseek_v41::EOS)
+            } else if self.intellect.is_some() {
+                tok_id
+                    .checked_sub(128000)
+                    .and_then(|i| intellect4::TAGS.get(i as usize))
+                    .copied()
+            } else {
+                [
+                    deepseek_v41::DSML,
+                    deepseek_v41::THINK_START,
+                    deepseek_v41::THINK_END,
+                ]
+                .into_iter()
+                .find(|s| tokenizer.token_id(s) == Some(tok_id))
+            };
+            if let Some(tag) = control {
+                let mut out = Vec::new();
+                let (ready, hit) = self.matcher.push(&self.dec.flush());
+                self.feed_text(&ready, &mut out);
+                if hit {
+                    self.stopped = true;
+                    return (out, true);
+                }
+                let tail = self.matcher.finish();
+                self.feed_text(&tail, &mut out);
+                let stopped = if let Some(p) = &mut self.intellect {
+                    out.extend(decode_literals(p.push(tag)));
+                    p.is_stopped()
+                } else {
+                    let p = self.ds.as_mut().unwrap();
+                    out.extend(decode_literals(p.push(tag)));
+                    p.is_stopped()
+                };
+                self.stopped = stopped || tok_id == 1 || tag == intellect4::RETURN;
+                self.turn_ended = self.stopped;
+                self.consumed_toks += usize::from(!self.stopped);
+                return (out, self.stopped);
+            }
+        }
         if let Some(mc) = self.muse_controls {
             if mc.turn_ends.contains(&Some(tok_id)) {
                 self.turn_ended = true;
@@ -2529,7 +2625,11 @@ impl ChoiceDecoder {
             let tail = self.matcher.finish();
             self.feed_text(&tail, &mut deltas);
         }
-        if let Some(ref mut p) = self.ink_parser {
+        if let Some(p) = &mut self.ds {
+            deltas.extend(decode_literals(p.finish()));
+        } else if let Some(p) = &mut self.intellect {
+            deltas.extend(decode_literals(p.finish()));
+        } else if let Some(ref mut p) = self.ink_parser {
             deltas.extend(p.finish());
         } else if let Some(ref mut p) = self.mistral_parser {
             deltas.extend(p.finish());
@@ -2542,7 +2642,11 @@ impl ChoiceDecoder {
     }
 
     fn tool_call_count(&self) -> usize {
-        if let Some(ref p) = self.ink_parser {
+        if let Some(p) = &self.ds {
+            p.tool_call_count()
+        } else if let Some(p) = &self.intellect {
+            p.tool_call_count()
+        } else if let Some(ref p) = self.ink_parser {
             p.tool_call_count()
         } else if let Some(ref p) = self.ernie_parser {
             p.tool_call_count()
@@ -2556,6 +2660,12 @@ impl ChoiceDecoder {
     }
 
     fn has_truncated_tool_call(&self) -> bool {
+        if let Some(p) = &self.ds {
+            return p.has_truncated_tool_call();
+        }
+        if let Some(p) = &self.intellect {
+            return p.has_truncated_tool_call();
+        }
         if let Some(ref p) = self.ernie_parser {
             return p.has_truncated_tool_call();
         }
@@ -4835,6 +4945,136 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn deepseek_v4_unsupported_template_returns_clear_error() {
+        let msgs = [RichChatMessage {
+            role: "user".to_owned(),
+            content: "hi".to_owned(),
+            content_parts: vec![],
+            reasoning_content: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        }];
+        let err = render_chat_segments_with_spans(
+            ChatTemplateKind::DeepseekV4Unsupported,
+            &msgs,
+            &[],
+            true,
+            None,
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("--tokens"), "unexpected error: {err}");
+    }
+
+    #[test]
+    #[ignore = "requires /tmp/ds4_spec release tokenizers"]
+    fn deepseek_release_tokenizers_stream_plain_text_and_tools() {
+        let dir = std::path::Path::new("/tmp/ds4_spec");
+        let i4 = dir.join("intellect4/tokenizer.json");
+        let ds = dir.join("reap128/tokenizer.json");
+        assert!(i4.is_file(), "missing {}", i4.display());
+        assert!(ds.is_file(), "missing {}", ds.display());
+        let tok = BpeTokenizer::from_path(&i4).unwrap();
+        let mut ids = tok.encode_plain_text("quoted <｜user｜>");
+        ids.extend([128004, 128010]);
+        ids.extend(tok.encode_plain_text("hello <｜return｜> &lt;"));
+        ids.extend([128011, 128005, 128016]);
+        let mut dec = ChoiceDecoder::new(
+            ChatTemplateKind::Intellect4,
+            &tok,
+            true,
+            &[],
+            vec![],
+            "call",
+        );
+        let (r, t, calls) = collect_choice(&mut dec, &tok, &ids);
+        assert_eq!(r, "quoted <｜user｜>");
+        assert_eq!(t, "hello <｜return｜> &lt;");
+        assert!(calls.is_empty());
+        let tok = BpeTokenizer::from_path(&ds).unwrap();
+        let mut dec = ChoiceDecoder::new(
+            ChatTemplateKind::DeepseekV41,
+            &tok,
+            true,
+            &[],
+            vec![],
+            "call",
+        );
+        let mut ids = tok.encode_plain_text("literal </think>");
+        ids.extend(tok.encode("</think>ok\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"));
+        let (r, t, calls) = collect_choice(&mut dec, &tok, &ids);
+        assert_eq!(r, "literal </think>");
+        assert_eq!(t, "ok");
+        assert_eq!(calls[0].name, "ping");
+    }
+
+    #[test]
+    fn deepseek_and_intellect_sse_control_ids() {
+        let tok = BpeTokenizer::from_json_bytes(
+            r#"{
+            "model":{"merges":[],"vocab":{
+                "plan":100,"Hi":101,"<":102,"/":103,"Ġcalls>":104,"Ċ":105,
+                "ĠinvokeĠname=\"f\">":106,"Ġinvoke>":107,"</think>":108,"f":109
+            }},
+            "added_tokens":[
+                {"id":110,"content":"<｜user｜>","special":false},
+                {"id":128825,"content":"｜DSML｜","special":true},
+                {"id":128822,"content":"</think>","special":true}
+            ]
+        }"#
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut ds = ChoiceDecoder::new(
+            ChatTemplateKind::DeepseekV41,
+            &tok,
+            true,
+            &[],
+            vec![],
+            "call",
+        );
+        let (reasoning, text, calls) = collect_choice(
+            &mut ds,
+            &tok,
+            &[
+                100, 108, 128822, 101, 105, 105, 102, 128825, 104, 105, 102, 128825, 106, 105, 105,
+                102, 103, 128825, 107, 105, 102, 103, 128825, 104, 1, 101,
+            ],
+        );
+        assert_eq!((reasoning.as_str(), text.as_str()), ("plan</think>", "Hi"));
+        assert_eq!(calls.len(), 1);
+        assert!(
+            format_sse_delta("id", 0, "ds", 0, &StreamDelta::ToolCall(calls[0].clone()))
+                .contains(r#""name":"f""#)
+        );
+        let mut i4 = ChoiceDecoder::new(
+            ChatTemplateKind::Intellect4,
+            &tok,
+            true,
+            &[],
+            vec![],
+            "call",
+        );
+        let (reasoning, text, calls) = collect_choice(
+            &mut i4,
+            &tok,
+            &[
+                100, 110, 128004, 128010, 101, 110, 128011, 128005, 128006, 128008, 109, 128009,
+                128010, 128011, 128007, 128016, 101,
+            ],
+        );
+        assert_eq!(reasoning, "plan<｜user｜>");
+        assert_eq!(text, "Hi<｜user｜>");
+        assert!(
+            format_sse_delta("id", 0, "i4", 0, &StreamDelta::Content(text))
+                .contains("Hi<｜user｜>")
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "f");
     }
 
     #[test]

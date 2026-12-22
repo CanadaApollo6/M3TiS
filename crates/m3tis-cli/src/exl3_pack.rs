@@ -16,7 +16,7 @@
 //! Flash-Next bundle ships them only in its pack) uses any compatible pack that opens.
 
 use m3tis_format::safetensors::{SafetensorsIndex, TensorLoc};
-use m3tis_format::{MAGIC_V1, MAGIC_V2, MAGIC_V3, MAGIC_V4, PackCatalog, PackVersion};
+use m3tis_format::{MAGIC_V1, MAGIC_V2, MAGIC_V3, MAGIC_V4, MAGIC_V5, PackCatalog, PackVersion};
 use m3tis_models::engine::{ModelArch, detect_model_arch};
 use m3tis_models::glm53::Glm53Config;
 use rustix::fs::statvfs;
@@ -163,6 +163,14 @@ fn expert_layer(name: &str, prefix: &str) -> Option<usize> {
     let (layer, rest) = rest.split_once('.')?;
     rest.starts_with("mlp.experts.")
         .then(|| layer.parse().ok())?
+}
+
+fn is_deepseek_expert(name: &str) -> bool {
+    name.starts_with("layers.")
+        && name.contains(".ffn.experts.")
+        && [".trellis", ".weight", ".scale", ".weight_scale"]
+            .iter()
+            .any(|s| name.ends_with(s))
 }
 
 /// The shards holding routed expert tensors, in index order.
@@ -402,6 +410,9 @@ impl Plan {
         if matches!(arch, Some(ModelArch::Ernie55)) {
             return Self::open_ernie(index, &listed, text, n_layers, experts);
         }
+        if arch == Some(ModelArch::DeepseekV4) {
+            return Self::open_deepseek(index, &cfg, n_layers, experts, force_indexed);
+        }
         let prefix = EXPERT_PREFIXES
             .into_iter()
             .find(|p| {
@@ -511,6 +522,128 @@ impl Plan {
             sources: expert_shards(&index, is_routed_trellis),
             index,
             layers: moe.len(),
+            experts,
+            tensors,
+            max_lens,
+            version,
+            mistral5_prune: None,
+        })
+    }
+
+    fn open_deepseek(
+        index: SafetensorsIndex,
+        config: &Value,
+        layers: usize,
+        experts: usize,
+        force_indexed: bool,
+    ) -> Result<Self> {
+        let cfg = m3tis_models::deepseek_v4::DeepseekV4Config::parse(&serde_json::to_vec(config)?)?;
+        let (h, i) = (cfg.h, cfg.inter);
+        if (layers, experts) != (cfg.layers, cfg.experts) {
+            return Err("DeepSeek backbone dimensions disagree".into());
+        }
+        let exl = index
+            .tensors
+            .contains_key("layers.0.ffn.experts.0.w1.trellis");
+        let mx8 = index
+            .tensors
+            .contains_key("layers.0.ffn.experts.0.w1.weight_scale");
+        use m3tis_models::deepseek_v4::config::ExpertKind;
+        if exl != (cfg.kind == ExpertKind::Exl3) || mx8 != (cfg.kind == ExpertKind::Mxfp8) {
+            return Err("DeepSeek expert tensors disagree with quantization_config".into());
+        }
+        let mut tensors = Vec::new();
+        let mut max_lens = [0; 3];
+        let mut widths = BTreeSet::new();
+        for l in 0..layers {
+            for e in 0..experts {
+                let mut projection = |p: usize| -> Result<Projection> {
+                    let base = format!("layers.{l}.ffn.experts.{e}.{}", ERNIE_PROJS[p]);
+                    let (n, k) = if p == 2 { (h, i) } else { (i, h) };
+                    let proj = if exl {
+                        let key = format!("{base}.trellis");
+                        let tr = index.get(&key)?;
+                        let shape = &tr.shape;
+                        if k % 128 != 0
+                            || n % 128 != 0
+                            || shape.len() != 3
+                            || shape[..2] != [k / 16, n / 16]
+                            || !(16..=128).contains(&shape[2])
+                            || shape[2] % 8 != 0
+                            || tr.nbytes != shape.iter().product::<usize>() * 2
+                            || !index.tensors.contains_key(&format!("{base}.mul1"))
+                            || index.tensors.contains_key(&format!("{base}.out_scales"))
+                        {
+                            return Err(format!("invalid MUL1 trellis {key}").into());
+                        }
+                        for (suffix, len) in [("suh", k), ("svh", n)] {
+                            let scale = index.get(&format!("{base}.{suffix}"))?;
+                            if scale.dtype != "F16"
+                                || scale.shape != [len]
+                                || scale.nbytes != len * 2
+                            {
+                                return Err(format!("invalid {base}.{suffix}").into());
+                            }
+                        }
+                        let k2 = (shape[2] / 8) as u8;
+                        widths.insert(k2);
+                        Projection {
+                            data: ShardSpan::new(key, tr),
+                            scales: None,
+                            k2,
+                        }
+                    } else {
+                        let key = format!("{base}.weight");
+                        let sk = format!("{base}.{}", if mx8 { "weight_scale" } else { "scale" });
+                        let w = index.get(&key)?;
+                        let sc = index.get(&sk)?;
+                        let cols = if mx8 { k } else { k / 2 };
+                        let valid = if mx8 {
+                            matches!(w.dtype.as_str(), "F8_E4M3" | "F8_E4M3FN") && sc.dtype == "U8"
+                        } else {
+                            matches!(w.dtype.as_str(), "I8" | "U8")
+                                && matches!(sc.dtype.as_str(), "F8_E8M0" | "U8")
+                        };
+                        if !valid
+                            || w.shape != [n, cols]
+                            || w.nbytes != n * cols
+                            || sc.shape != [n, k / 32]
+                            || sc.nbytes != n * k / 32
+                        {
+                            return Err(format!("invalid DeepSeek native expert {base}").into());
+                        }
+                        Projection {
+                            data: ShardSpan::new(key, w),
+                            scales: Some(ShardSpan::new(sk, sc)),
+                            k2: if mx8 { 16 } else { 8 },
+                        }
+                    };
+                    if proj.len() > u32::MAX as u64 - 4095 {
+                        return Err(format!("oversized {base}").into());
+                    }
+                    max_lens[p] = max_lens[p].max(proj.len());
+                    Ok(proj)
+                };
+                tensors.push([projection(0)?, projection(1)?, projection(2)?]);
+            }
+        }
+        let version = if !exl {
+            if mx8 {
+                PackVersion::V5Mxfp8
+            } else {
+                PackVersion::V4Mxfp4
+            }
+        } else if !force_indexed && widths == BTreeSet::from([6]) {
+            PackVersion::V1Uniform
+        } else if widths.iter().any(|k| k % 2 != 0) {
+            PackVersion::V3HalfBit
+        } else {
+            PackVersion::V2MixedZipf
+        };
+        Ok(Self {
+            sources: expert_shards(&index, is_deepseek_expert),
+            index,
+            layers,
             experts,
             tensors,
             max_lens,
@@ -780,6 +913,7 @@ impl Plan {
             PackVersion::V2MixedZipf => MAGIC_V2,
             PackVersion::V3HalfBit => MAGIC_V3,
             PackVersion::V4Mxfp4 => MAGIC_V4,
+            PackVersion::V5Mxfp8 => MAGIC_V5,
         }
     }
 
@@ -1770,7 +1904,7 @@ fn build_locked(
             "m3tis_pack_sources": SOURCES_VERSION,
             "pack": identity,
             "source_dir": canonical_dir(dir),
-            "force_indexed": force_indexed && plan.version != PackVersion::V4Mxfp4,
+            "force_indexed": force_indexed && !matches!(plan.version, PackVersion::V4Mxfp4 | PackVersion::V5Mxfp8),
             "prune_dead_exp": plan.mistral5_prune.as_ref().map(|p| p.prune_exp),
             "shards": stamps,
         });
@@ -1814,6 +1948,7 @@ fn loads_pack(dir: &Path) -> bool {
             | ModelArch::Glm5Next
             | ModelArch::Inkling2
             | ModelArch::Ernie55
+            | ModelArch::DeepseekV4
             | ModelArch::Mistral5)
     )
 }
@@ -1839,6 +1974,7 @@ impl Shards {
         let mxfp4 = matches!(arch, Some(ModelArch::Ernie55 | ModelArch::Mistral5));
         let routed: fn(&str) -> bool = match arch {
             Some(ModelArch::Ernie55) => is_ernie_expert,
+            Some(ModelArch::DeepseekV4) => is_deepseek_expert,
             Some(ModelArch::Mistral5) => is_mistral5_expert,
             _ => is_routed_trellis,
         };
@@ -1846,7 +1982,7 @@ impl Shards {
         // A partial download of a full checkpoint may have no routed experts in the shards it
         // has, but its index still lists them: it is not a slim bundle.
         let checkpoint = checkpoint_index(dir);
-        let mut incomplete = if mxfp4 {
+        let mut incomplete = if mxfp4 || arch == Some(ModelArch::DeepseekV4) {
             checkpoint
                 .as_ref()
                 .err()
@@ -1880,7 +2016,9 @@ impl Shards {
                 .unwrap_or_default(),
             routed: names.iter().any(|n| routed(n)),
             exl3: has_bundled_pack || names.iter().any(|n| n.ends_with(".trellis")),
-            mxfp4,
+            mxfp4: mxfp4
+                || (arch == Some(ModelArch::DeepseekV4)
+                    && !names.iter().any(|n| n.ends_with(".trellis"))),
             incomplete,
         }
     }
@@ -1934,12 +2072,21 @@ fn pack_state(
     sources: Option<&[PathBuf]>,
     mxfp4: bool,
 ) -> Result<PackState> {
-    let catalog = if mxfp4 {
+    let deepseek = detect_model_arch(dir).ok() == Some(ModelArch::DeepseekV4);
+    let catalog = if deepseek || mxfp4 {
         PackCatalog::open(pack)
     } else {
         PackCatalog::open_exl3(pack)
     };
     match catalog {
+        Ok(catalog) if deepseek => {
+            let cfg = m3tis_models::deepseek_v4::DeepseekV4Config::parse(&fs::read(
+                dir.join("config.json"),
+            )?)?;
+            if let Err(err) = cfg.check_pack(&catalog) {
+                return Ok(PackState::Broken(err.to_string()));
+            }
+        }
         Ok(catalog) if mxfp4 && catalog.version != PackVersion::V4Mxfp4 => {
             return Ok(PackState::Broken(
                 "ERNIE-5.5 requires a native MXFP4 (M3TISPK4) pack".into(),
@@ -2280,6 +2427,115 @@ mod tests {
             json!({"weight_map": weight_map}).to_string(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn deepseek_autopack_roundtrips_all_backbone_formats() {
+        use PackVersion::*;
+        for version in [V4Mxfp4, V5Mxfp8, V2MixedZipf] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let mut cfg: Value = serde_json::from_str(if version == V5Mxfp8 {
+                include_str!("../../m3tis-models/src/deepseek_v4/fixture_v4.json")
+            } else {
+                include_str!("../../m3tis-models/src/deepseek_v4/fixture.json")
+            })
+            .unwrap();
+            if version == V2MixedZipf {
+                cfg["quantization_config"] = json!({"quant_method":"exl3","codebook":"mul1"});
+            }
+            fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+            let layers = if version == V5Mxfp8 { 3 } else { 6 };
+            let mut data = Vec::new();
+            let mut header = serde_json::Map::new();
+            let mut map = serde_json::Map::new();
+            let mut add = |name: String, dtype: &str, shape: &[usize], size: usize, fill: u8| {
+                let len = size * shape.iter().product::<usize>();
+                header.insert(
+                    name.clone(),
+                    json!({"dtype":dtype,"shape":shape,"data_offsets":[data.len(),data.len()+len]}),
+                );
+                map.insert(name, json!("routed.safetensors"));
+                data.resize(data.len() + len, fill);
+            };
+            for l in 0..layers {
+                for e in 0..3 {
+                    for (p, w) in [1, 3, 2].into_iter().enumerate() {
+                        let base = format!("layers.{l}.ffn.experts.{e}.w{w}");
+                        let fill = ((l * 3 + e) * 3 + p) as u8;
+                        match version {
+                            V2MixedZipf => {
+                                add(
+                                    format!("{base}.trellis"),
+                                    "I16",
+                                    &[8, 8, if w == 2 { 64 } else { 48 }],
+                                    2,
+                                    fill,
+                                );
+                                add(format!("{base}.mul1"), "I32", &[], 4, 0);
+                                add(format!("{base}.suh"), "F16", &[128], 2, 0);
+                                add(format!("{base}.svh"), "F16", &[128], 2, 0);
+                            }
+                            V5Mxfp8 => {
+                                add(format!("{base}.weight"), "F8_E4M3", &[128, 128], 1, fill);
+                                add(
+                                    format!("{base}.weight_scale"),
+                                    "U8",
+                                    &[128, 4],
+                                    1,
+                                    128 + fill,
+                                );
+                            }
+                            _ => {
+                                add(format!("{base}.weight"), "I8", &[128, 64], 1, fill);
+                                add(format!("{base}.scale"), "F8_E8M0", &[128, 4], 1, 128 + fill);
+                            }
+                        }
+                    }
+                }
+            }
+            add(
+                "mtp.0.ffn.experts.0.w1.weight".into(),
+                "I8",
+                &[128, 64],
+                1,
+                127,
+            );
+            let header = serde_json::to_vec(&header).unwrap();
+            let mut out = File::create(dir.join("routed.safetensors")).unwrap();
+            out.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            out.write_all(&header).unwrap();
+            out.write_all(&data).unwrap();
+            drop(out);
+            fs::write(dir.join(INDEX_NAME), json!({"weight_map":map}).to_string()).unwrap();
+            let pack = ensure_pack(dir).unwrap().unwrap();
+            assert_eq!(check_pack(dir).unwrap().as_ref(), Some(&pack));
+            let cat = PackCatalog::open(&pack).unwrap();
+            assert_eq!(cat.version, version);
+            assert_eq!(cat.layers, layers);
+            let bytes = fs::read(&pack).unwrap();
+            for (key, entry) in cat.entries.iter().enumerate() {
+                for (p, c) in entry.components.iter().enumerate() {
+                    let offset = c.offset as usize;
+                    let fill = (key * 3 + p) as u8;
+                    let k2 = match version {
+                        V5Mxfp8 => 16,
+                        V4Mxfp4 => 8,
+                        _ if p == 2 => 8,
+                        _ => 6,
+                    };
+                    assert_eq!(c.k2, k2);
+                    let weights = 1024 * k2 as usize;
+                    assert!(bytes[offset..offset + weights].iter().all(|&b| b == fill));
+                    if version != V2MixedZipf {
+                        assert_eq!(c.len, weights + 512);
+                        assert_eq!(bytes[offset + weights..offset + c.len], [fill + 128; 512]);
+                    } else {
+                        assert_eq!(c.len, weights);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

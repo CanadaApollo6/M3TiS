@@ -49,6 +49,7 @@ pub enum ModelArch {
     Mistral5,
     MuseGlimmer,
     NemotronH,
+    DeepseekV4,
 }
 
 impl ModelArch {
@@ -67,6 +68,7 @@ impl ModelArch {
             ModelArch::Mistral5 => "mistral5",
             ModelArch::MuseGlimmer => "muse_glimmer",
             ModelArch::NemotronH => "nemotron_h",
+            ModelArch::DeepseekV4 => "deepseek_v4",
         }
     }
 
@@ -91,6 +93,7 @@ impl ModelArch {
             ModelArch::Mistral5 => ChatTemplateKind::Mistral5,
             ModelArch::MuseGlimmer => ChatTemplateKind::MuseGlimmer,
             ModelArch::NemotronH => ChatTemplateKind::NemotronH,
+            ModelArch::DeepseekV4 => ChatTemplateKind::DeepseekV41,
         }
     }
 }
@@ -116,6 +119,12 @@ pub enum ChatTemplateKind {
     MuseGlimmer,
     /// NVIDIA Nemotron-H / Cascade 3 ChatML `<|im_start|>/<|im_end|>` with XML `<tools>`/`<tool_call>` and `<think>`.
     NemotronH,
+    /// DeepSeek-V4.1 (`<｜System｜>/<｜User｜>/<｜Assistant｜>`, DSML v4.1 calls, numeric effort).
+    DeepseekV41,
+    /// PrimeIntellect INTELLECT-4 (`<｜environment｜>/<｜system｜>/<｜user｜>/<｜tool｜>/<｜arg｜>/<｜return｜>`).
+    Intellect4,
+    /// Plain DeepSeek-V4 checkpoint without INTELLECT-4 tags; chat formatting unsupported (use `--tokens`).
+    DeepseekV4Unsupported,
 }
 
 /// Live server health snapshot returned by `GET /health`.
@@ -916,11 +925,19 @@ pub fn detect_model_arch_from_json(json_text: &str) -> Result<ModelArch, Box<dyn
             "inkling2_loop" | "inkling2_loop_text" => return Ok(ModelArch::Inkling2Loop),
             "ernie5_5_moe" => return Ok(ModelArch::Ernie55),
             "muse_glimmer" | "muse_glimmer_text" => return Ok(ModelArch::MuseGlimmer),
+            "deepseek_v4" | "deepseek_v41" | "deepseek_v41_text" => {
+                return Ok(ModelArch::DeepseekV4);
+            }
             "nemotron_h" => return Ok(ModelArch::NemotronH),
             _ => {}
         }
     }
 
+    if json_text.contains("\"DeepseekV4ForCausalLM\"")
+        || json_text.contains("\"DeepseekV41ForCausalLM\"")
+    {
+        return Ok(ModelArch::DeepseekV4);
+    }
     if json_text.contains("\"NemotronHForCausalLM\"") {
         return Ok(ModelArch::NemotronH);
     }
@@ -1177,6 +1194,9 @@ pub fn preflight_engine_cpu(
                 validate_ark_gdn_kernel_limits(&ad.config)?;
             }
         }
+        ModelArch::DeepseekV4 => {
+            crate::deepseek_v4::DeepseekV4Engine::preflight_cpu(ckpt_dir, pack_path, opts, &st)?
+        }
         ModelArch::Ernie55 => {
             crate::ernie55::Ernie55Engine::preflight_cpu(ckpt_dir, pack_path)?;
         }
@@ -1345,6 +1365,7 @@ pub fn open_engine(
     match arch {
         ModelArch::Glm5Next => Ok(Box::new(Glm53Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Qwen3 => Ok(Box::new(crate::dense_rope::DenseRopeEngine::load(ctx, ckpt_dir, opts)?)),
+        ModelArch::DeepseekV4 => Ok(Box::new(crate::deepseek_v4::DeepseekV4Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Ernie55 => Ok(Box::new(crate::ernie55::Ernie55Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Mistral5 => Ok(Box::new(crate::mistral5::Mistral5Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::MuseGlimmer => Ok(Box::new(crate::muse_glimmer::MuseGlimmerEngine::load(ctx, ckpt_dir, opts)?)),

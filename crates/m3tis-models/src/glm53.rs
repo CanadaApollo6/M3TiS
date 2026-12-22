@@ -284,6 +284,8 @@ pub struct Glm53LoadOptions {
     pub prefix_cache_slots: usize,
     /// Optional persistent NVMe directory for cross-restart `M3TISPFX1` prefix snapshots (`None` = RAM-only).
     pub prefix_cache_dir: Option<PathBuf>,
+    /// External DeepSeek-V4.1 Engram table shards.
+    pub engram_dir: Option<PathBuf>,
     /// Maximum disk quota (GiB) for `prefix_cache_dir` before LRU eviction (default `8.0` GiB).
     pub prefix_cache_max_gib: f64,
     /// Boot-time VRAM Pre-Warming: stream top Zipf experts from `.m3tis` into VRAM at load (~2s) to eliminate cold start.
@@ -331,6 +333,7 @@ impl Default for Glm53LoadOptions {
             pack_drafter_q3: false,
             prefix_cache_slots: 4,
             prefix_cache_dir: None,
+            engram_dir: None,
             prefix_cache_max_gib: 8.0,
             prewarm_vram: false,
             prewarm_cold: true,

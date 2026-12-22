@@ -320,6 +320,90 @@ pub const CATALOG: &[CatalogEntry] = &[
         pack_build_bytes: 0,
     },
     CatalogEntry {
+        id: "deepseek-v4.1-flash-reap128",
+        aliases: &["deepseek-v4.1-flash-reap128"],
+        directory_aliases: &["DeepSeek-V4.1-Flash-1214-REAP128-Coding-EXL3-3.28bpw"],
+        adopted_dirs: &[],
+        display_name: "DeepSeek-V4.1-Flash-1214-REAP128-Coding-EXL3-3.28bpw",
+        hf_repo: "cglab-org/DeepSeek-V4.1-Flash-1214-REAP128-Coding-EXL3-3.28bpw",
+        hf_revision: Some("65aaf69632135863bac573049e0032d9f227cdb4"),
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "warp",
+        default_max_ctx: 8192,
+        default_prefill_batch: 8,
+        default_kv_int8: false,
+        default_ram_gib: 32.0,
+        default_thinking: true,
+        supports_vision: false,
+        max_output_tokens: 8192,
+        max_ctx_ceiling: Some(1_048_576),
+        pack_build_bytes: 73_421_623_296,
+    },
+    CatalogEntry {
+        id: "deepseek-v4.1-flash",
+        aliases: &["deepseek-v4.1-flash"],
+        directory_aliases: &["DeepSeek-V4.1-Flash-1214"],
+        adopted_dirs: &[],
+        display_name: "DeepSeek-V4.1-Flash-1214",
+        hf_repo: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        hf_revision: Some("1589ebaad349c28fa53ee02584ff0b48c1728522"),
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "warp",
+        default_max_ctx: 8192,
+        default_prefill_batch: 8,
+        default_kv_int8: false,
+        default_ram_gib: 32.0,
+        default_thinking: true,
+        supports_vision: false,
+        max_output_tokens: 8192,
+        max_ctx_ceiling: Some(1_048_576),
+        pack_build_bytes: 288_778_817_536,
+    },
+    CatalogEntry {
+        id: "deepseek-v4.1-flash-uncensored",
+        aliases: &["deepseek-v4.1-flash-uncensored"],
+        directory_aliases: &["DeepSeek-V4.1-Flash-1214-OBLITERATED"],
+        adopted_dirs: &[],
+        display_name: "DeepSeek-V4.1-Flash-1214-OBLITERATED",
+        hf_repo: "OBLITERATUS/DeepSeek-V4.1-Flash-1214-OBLITERATED",
+        hf_revision: Some("1f79f5bc11d20afb449fc2fb4840cd3cf804e46c"),
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "warp",
+        default_max_ctx: 8192,
+        default_prefill_batch: 8,
+        default_kv_int8: false,
+        default_ram_gib: 32.0,
+        default_thinking: true,
+        supports_vision: false,
+        max_output_tokens: 8192,
+        max_ctx_ceiling: Some(1_048_576),
+        pack_build_bytes: 288_778_817_536,
+    },
+    CatalogEntry {
+        id: "intellect-4",
+        aliases: &["intellect-4"],
+        directory_aliases: &["INTELLECT-4"],
+        adopted_dirs: &[],
+        display_name: "INTELLECT-4",
+        hf_repo: "PrimeIntellect/INTELLECT-4",
+        hf_revision: Some("443d0b7be99c37a3fd7a7bbdce1fb29ccb8c3a57"),
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "warp",
+        default_max_ctx: 8192,
+        default_prefill_batch: 8,
+        default_kv_int8: false,
+        default_ram_gib: 32.0,
+        default_thinking: true,
+        supports_vision: false,
+        max_output_tokens: 8192,
+        max_ctx_ceiling: Some(1_048_576),
+        pack_build_bytes: 285_683_142_656,
+    },
+    CatalogEntry {
         id: "ernie-5.5-flash",
         aliases: &["ernie-5.5-flash", "ernie-5.5", "ernie55", "ernie"],
         directory_aliases: &["ERNIE-5.5-Flash-Preview"],
@@ -1078,12 +1162,15 @@ pub fn discover_pack_in_dir(ckpt_dir: &Path) -> Result<PathBuf, Box<dyn Error>> 
                 detect_model_arch(ckpt_dir),
                 Ok(ModelArch::Ernie55 | ModelArch::Mistral5)
             );
+            let ds = if detect_model_arch(ckpt_dir).ok() == Some(ModelArch::DeepseekV4) {
+                Some(m3tis_models::deepseek_v4::DeepseekV4Config::parse(&std::fs::read(ckpt_dir.join("config.json"))?)?)
+            } else { None };
             let preferred: Vec<PathBuf> = packs
                 .iter()
                 .filter(|p| {
                     m3tis_format::PackCatalog::open(p)
                         .ok()
-                        .is_some_and(|c| if mxfp4 {
+                        .is_some_and(|c| if let Some(cfg) = &ds { cfg.check_pack(&c).is_ok() } else if mxfp4 {
                             c.version == PackVersion::V4Mxfp4
                         } else {
                             matches!(c.version, PackVersion::V2MixedZipf | PackVersion::V3HalfBit)
@@ -1471,7 +1558,17 @@ mod tests {
                     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
                 });
                 assert!(
-                    trusted_org || (repo.starts_with("leventct/") && pinned_sha),
+                    trusted_org
+                        || ([
+                            "leventct/",
+                            "cglab-org/",
+                            "OBLITERATUS/",
+                            "deepseek-ai/",
+                            "PrimeIntellect/"
+                        ]
+                        .iter()
+                        .any(|org| repo.starts_with(org))
+                            && pinned_sha),
                     "{repo} (rev={rev:?})"
                 );
             }

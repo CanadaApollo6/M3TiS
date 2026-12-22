@@ -1681,8 +1681,11 @@ impl TieredExpertPool {
         let hot_strides = catalog.max_strides;
         let hot_per_exp: usize = hot_strides.iter().sum();
 
-        let is_mxfp4 = catalog.version == m3tis_format::PackVersion::V4Mxfp4;
-        let (is_cold, cold_strides) = if is_mxfp4 {
+        let is_native_mx = matches!(
+            catalog.version,
+            m3tis_format::PackVersion::V4Mxfp4 | m3tis_format::PackVersion::V5Mxfp8
+        );
+        let (is_cold, cold_strides) = if is_native_mx {
             classify_cold_experts_mxfp4(
                 catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)),
                 hot_strides,
@@ -1721,7 +1724,7 @@ impl TieredExpertPool {
         };
         // Layer LRU reserves one whole layer. Native MXFP4 also keeps its
         // streaming buffers within the requested pinned host budget.
-        let staging_bytes = if catalog.version == m3tis_format::PackVersion::V4Mxfp4 {
+        let staging_bytes = if is_native_mx {
             ahead_slots * hot_per_exp + pf_stage_bytes
         } else if layer_lru {
             ahead_slots * hot_per_exp
@@ -1744,7 +1747,7 @@ impl TieredExpertPool {
                 hot_by_layer[l] += 1;
             }
         }
-        let budget_mode = if is_mxfp4 && matches!(slot_mode, SlotMode::LayerWide) {
+        let budget_mode = if is_native_mx && matches!(slot_mode, SlotMode::LayerWide) {
             SlotMode::ProportionalMxfp4
         } else {
             slot_mode

@@ -21,7 +21,7 @@ use std::time::Instant;
 
 const CALIBRATE_USAGE: &str = "\
 usage: m3tis reap calibrate <model|checkpoint_dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>
-       [--max-tokens 32768] [--chunk 2048] [--ram-gib 12.0] [--vram-gib <f>]
+       [--engram-dir <PATH>] [--max-tokens 32768] [--chunk 2048] [--ram-gib 12.0] [--vram-gib <f>]
        [--prewarm] [--prewarm-ram] [--dense-exl3 | --no-dense-exl3]
        [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--force]";
 
@@ -299,6 +299,7 @@ fn print_profile_summary(profile: &ReapProfile, metric: ReapMetric) {
 
 #[derive(Debug)]
 struct CalibrateArgs {
+    engram_dir: Option<PathBuf>,
     model_args: Vec<String>,
     corpus_paths: Vec<PathBuf>,
     out_path: PathBuf,
@@ -312,6 +313,7 @@ struct CalibrateArgs {
 }
 
 fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>> {
+    let mut engram_dir = None;
     let mut model_args = Vec::new();
     let mut corpus_paths = Vec::new();
     let mut out_path: Option<PathBuf> = None;
@@ -352,6 +354,14 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
                 chunk_tokens = v
                     .parse()
                     .map_err(|_| format!("invalid --chunk '{v}'\n{CALIBRATE_USAGE}"))?;
+            }
+            "--engram-dir" => {
+                engram_dir = Some(PathBuf::from(next_val(
+                    args,
+                    &mut i,
+                    "--engram-dir",
+                    CALIBRATE_USAGE,
+                )?))
             }
             "--ram-gib" => {
                 let v = next_val(args, &mut i, "--ram-gib", CALIBRATE_USAGE)?;
@@ -412,6 +422,7 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
     }
 
     Ok(CalibrateArgs {
+        engram_dir,
         model_args,
         corpus_paths,
         out_path,
@@ -465,8 +476,19 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
         return Err("calibration corpus produced 0 tokens".into());
     }
 
-    let chunks: Vec<&[i32]> = all_tokens.chunks(parsed.chunk_tokens).collect();
-    let max_ctx = parsed.chunk_tokens.max(256) + 32;
+    let max_ctx = if m3tis_models::engine::detect_model_arch(&ckpt_dir)?
+        == m3tis_models::engine::ModelArch::DeepseekV4
+    {
+        let cfg = m3tis_models::deepseek_v4::DeepseekV4Config::parse(&fs::read(
+            ckpt_dir.join("config.json"),
+        )?)?;
+        parsed.chunk_tokens.min(cfg.max_positions)
+    } else {
+        parsed.chunk_tokens.max(256) + 32
+    };
+    let chunks: Vec<&[i32]> = all_tokens
+        .chunks(parsed.chunk_tokens.min(max_ctx))
+        .collect();
     let prefill_batch = parsed.chunk_tokens.max(256);
 
     println!(
@@ -479,6 +501,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
     );
 
     let load_opts = LoadOptions {
+        engram_dir: parsed.engram_dir,
         dense_exl3,
         weight_cache_dir,
         weight_cache_max_gib,

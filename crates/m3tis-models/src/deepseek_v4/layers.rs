@@ -1,0 +1,1119 @@
+use super::{config::ExpertKind, state::PartialGroup, weights::*, *};
+use crate::nemotron_h::weights::upload_slice;
+use m3tis_cuda::{
+    deepseek_v4_ops::{ExpertKind as Mx, *},
+    exl3::Codebook,
+    exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight},
+    glm_ops::GlmOpsKernels,
+    linear::LinearKernels,
+    nvfp4_moe::Nvfp4MoeKernels,
+};
+pub(super) struct Kernels {
+    pub ops: DeepseekV4Ops,
+    pub linear: LinearKernels,
+    pub glm: GlmOpsKernels,
+    reduce: Nvfp4MoeKernels,
+    exl: Option<(Exl3DenseKernels, Exl3DenseScratch)>,
+}
+impl Kernels {
+    pub fn load(ctx: &Arc<CudaContext>, c: &DeepseekV4Config, rows: usize) -> Result<Self> {
+        let exl = if c.kind == ExpertKind::Exl3 {
+            let k = [
+                c.h,
+                c.inter,
+                c.q_rank,
+                c.heads * 512 / c.groups,
+                c.groups * c.o_rank,
+                c.engram
+                    .as_ref()
+                    .map_or(0, |e| e.head_dim * e.n_hash_cols()),
+            ]
+            .into_iter()
+            .max()
+            .unwrap();
+            Some((
+                Exl3DenseKernels::load(ctx)?,
+                // Keep prefill on the same split-K path as verification and decode.
+                Exl3DenseScratch::alloc(ctx, rows.min(8), k)?,
+            ))
+        } else {
+            None
+        };
+        Ok(Self {
+            ops: DeepseekV4Ops::load(ctx)?,
+            linear: LinearKernels::load(ctx)?,
+            glm: GlmOpsKernels::load(ctx)?,
+            reduce: Nvfp4MoeKernels::load(ctx)?,
+            exl,
+        })
+    }
+}
+pub(super) struct Scratch {
+    pos: DeviceBuf,
+    tokens: DeviceBuf,
+    h: DeviceBuf,
+    res: DeviceBuf,
+    x: DeviceBuf,
+    pre: DeviceBuf,
+    next: DeviceBuf,
+    post: DeviceBuf,
+    comb: DeviceBuf,
+    qr: DeviceBuf,
+    qn: DeviceBuf,
+    q: DeviceBuf,
+    kv: DeviceBuf,
+    win: DeviceBuf,
+    history: DeviceBuf,
+    o: DeviceBuf,
+    oa: DeviceBuf,
+    y: DeviceBuf,
+    pool_k: DeviceBuf,
+    pool_s: DeviceBuf,
+    latent: DeviceBuf,
+    ik: DeviceBuf,
+    ikn: DeviceBuf,
+    iq: DeviceBuf,
+    iw: DeviceBuf,
+    scores: DeviceBuf,
+    indices: DeviceBuf,
+    mask: DeviceBuf,
+    ew: DeviceBuf,
+    es: DeviceBuf,
+    embed: DeviceBuf,
+    ekv: DeviceBuf,
+    logits: DeviceBuf,
+    ids: DeviceBuf,
+    weights: DeviceBuf,
+    slots: DeviceBuf,
+    gate: DeviceBuf,
+    up: DeviceBuf,
+    mid: DeviceBuf,
+    shared: DeviceBuf,
+    combined: DeviceBuf,
+    slot_order: DeviceBuf,
+    shared_offset: usize,
+    qat: DeviceBuf,
+    route: DeviceBuf,
+    stage: [DeviceBuf; 3],
+    pub exl: Option<Exl3Weight>,
+    maps: Vec<Option<DeviceBuf>>,
+}
+impl Scratch {
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        s: &Stream,
+        c: &DeepseekV4Config,
+        rows: usize,
+        max: usize,
+        pool: &TieredExpertPool,
+    ) -> Result<Self> {
+        let alloc = |n: usize| ctx.alloc_device(n.max(4));
+        let b = |n: usize| alloc(rows * n * 2);
+        let f = |n: usize| alloc(rows * n * 4);
+        let h = c.h;
+        let i = c.inter;
+        let a = c.heads * 512;
+        let e = c
+            .engram
+            .as_ref()
+            .map_or(0, |e| e.head_dim * e.n_hash_cols());
+        let strides = pool.catalog.max_strides;
+        let mut maps = vec![];
+        for l in 0..c.layers {
+            let ids: Vec<i32> = (l * c.experts..(l + 1) * c.experts)
+                .map(|key| pool.vram_cache.peek(key).map_or(-1, |v| v as i32))
+                .collect();
+            maps.push(
+                if c.kind != ExpertKind::Exl3
+                    && ids.iter().filter(|&&id| id >= 0).count() == pool.catalog.layer_live_count(l)
+                {
+                    Some(upload_slice(ctx, s, &ids)?)
+                } else {
+                    None
+                },
+            )
+        }
+        let exl = if c.kind == ExpertKind::Exl3 {
+            Some(Exl3Weight {
+                trellis: alloc(*strides.iter().max().unwrap())?,
+                suh: alloc(h.max(i) * 2)?,
+                svh: alloc(h.max(i) * 2)?,
+                k: h,
+                n: i,
+                k2: 0,
+                cb: Codebook::Mul1,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            pos: f(1)?,
+            tokens: f(1)?,
+            h: b(h * 4)?,
+            res: b(h * 4)?,
+            x: b(h)?,
+            pre: f(4)?,
+            next: f(4)?,
+            post: f(4)?,
+            comb: f(16)?,
+            qr: b(c.q_rank)?,
+            qn: b(c.q_rank)?,
+            q: b(a)?,
+            kv: b(512)?,
+            win: b(512)?,
+            history: alloc(c.window * 1024)?,
+            o: b(a)?,
+            oa: b(c.groups * c.o_rank)?,
+            y: b(h)?,
+            pool_k: f(1024)?,
+            pool_s: f(1024)?,
+            latent: b(512)?,
+            ik: b(128)?,
+            ikn: b(128)?,
+            iq: b(128 * c.index_heads)?,
+            iw: b(c.index_heads)?,
+            scores: f(max)?,
+            indices: f(c.index_topk)?,
+            mask: alloc(rows * max)?,
+            ew: alloc(rows * e)?,
+            es: alloc(rows * e / 32)?,
+            embed: b(e)?,
+            ekv: b(h * 5)?,
+            logits: f(c.experts)?,
+            ids: f(c.topk)?,
+            weights: f(c.topk)?,
+            slots: f(c.topk)?,
+            gate: b(i)?,
+            up: b(i)?,
+            mid: b(i * c.topk)?,
+            shared: b(h)?,
+            combined: b(h * (c.topk + 1))?,
+            shared_offset: rows * c.topk * h * 2,
+            slot_order: upload_slice(
+                ctx,
+                s,
+                &(0..rows)
+                    .flat_map(|r| {
+                        (r * c.topk..(r + 1) * c.topk).chain(std::iter::once(rows * c.topk + r))
+                    })
+                    .map(|p| p as i32)
+                    .collect::<Vec<_>>(),
+            )?,
+            qat: b([h, i * c.topk, c.q_rank, e, c.o_rank * c.groups]
+                .into_iter()
+                .max()
+                .unwrap())?,
+            route: b(h)?,
+            stage: [
+                alloc(
+                    strides[0]
+                        * if c.kind == ExpertKind::Exl3 {
+                            1
+                        } else {
+                            c.topk
+                        },
+                )?,
+                alloc(
+                    strides[1]
+                        * if c.kind == ExpertKind::Exl3 {
+                            1
+                        } else {
+                            c.topk
+                        },
+                )?,
+                alloc(
+                    strides[2]
+                        * if c.kind == ExpertKind::Exl3 {
+                            1
+                        } else {
+                            c.topk
+                        },
+                )?,
+            ],
+            maps,
+            exl,
+        })
+    }
+}
+struct Block<'a> {
+    s: &'a Stream,
+    c: &'a DeepseekV4Config,
+    k: &'a Kernels,
+    b: &'a Scratch,
+    rows: usize,
+}
+fn view<T: Copy>(b: &DeviceBuf) -> Result<Tensor<'_, T>> {
+    Ok(Tensor::new(b)?)
+}
+impl Block<'_> {
+    fn qat(&self, x: &DeviceBuf, n: usize, d: usize) -> Result<()> {
+        let block = self.c.block[1];
+        if d % block == 0 {
+            self.k.ops.act_quant_fp8_inplace(
+                self.s,
+                view(x)?,
+                n as u32,
+                d as u32,
+                d as u32,
+                block as u32,
+            )?
+        }
+        Ok(())
+    }
+    fn project(
+        &self,
+        w: &DenseWeight,
+        x: &DeviceBuf,
+        y: &DeviceBuf,
+        n: usize,
+        f32_out: bool,
+    ) -> Result<()> {
+        let s = self.s;
+        match w {
+            DenseWeight::Fp8 { k, n: out, .. } => {
+                if f32_out {
+                    return Err("FP8 requires BF16 output".into());
+                }
+                s.dtod_async(self.b.qat.ptr(), x.ptr(), n * k * 2)?;
+                self.qat(&self.b.qat, n, *k)?;
+                // The native FP8 GEMV kernel accepts up to eight rows per launch.
+                for start in (0..n).step_by(8) {
+                    let rows = (n - start).min(8);
+                    self.k.ops.linear_fp8(
+                        s,
+                        Bf16::new(&self.b.qat)?.slice(start * k, rows * k)?,
+                        w.matrix()?,
+                        Bf16::new(y)?.slice(start * out, rows * out)?,
+                        rows as u32,
+                    )?;
+                }
+            }
+            DenseWeight::Bf16(buf, out, k) => self.k.linear.linear_bf16(
+                s,
+                x.ptr(),
+                *k,
+                buf.ptr(),
+                y.ptr(),
+                *out,
+                n,
+                *out,
+                *k,
+                f32_out,
+            )?,
+            DenseWeight::Q4(w) => {
+                self.k
+                    .linear
+                    .linear_q4(s, x.ptr(), w.k, w, y.ptr(), w.n, n, f32_out)?
+            }
+            DenseWeight::Exl3(w) => {
+                let (kernels, sc) = self.k.exl.as_ref().ok_or("missing EXL3 kernels")?;
+                kernels.linear_exl3(s, sc, x.ptr(), w.k, w, y.ptr(), w.n, n, f32_out)?
+            }
+        }
+        Ok(())
+    }
+    fn pre(&self, m: &Mix, norm: &DeviceBuf, ffn: bool) -> Result<()> {
+        let b = self.b;
+        let c = self.c;
+        let n = self.rows as u32;
+        let (res, cur, prev) = if ffn {
+            (&b.res, &b.pre, &b.next)
+        } else {
+            (&b.h, &b.next, &b.pre)
+        };
+        self.k.ops.mhc_mixes(
+            self.s,
+            view(res)?,
+            view(&m.projection)?,
+            view(&m.scale)?,
+            view(&m.base)?,
+            view(cur)?,
+            view(&b.post)?,
+            view(&b.comb)?,
+            n,
+            c.h as u32,
+            c.eps,
+            c.hc_eps,
+            c.iters,
+        )?;
+        self.k.ops.mhc_pre_norm(
+            self.s,
+            view(res)?,
+            view(if c.variant == Variant::V41 { prev } else { cur })?,
+            Some(view(norm)?),
+            view(&b.x)?,
+            n,
+            c.h as u32,
+            c.eps,
+        )?;
+        Ok(())
+    }
+    fn post(&self, ffn: bool) -> Result<()> {
+        let b = self.b;
+        let (res, out) = if ffn { (&b.res, &b.h) } else { (&b.h, &b.res) };
+        self.k.ops.mhc_post(
+            self.s,
+            view(res)?,
+            view(&b.y)?,
+            view(&b.post)?,
+            view(&b.comb)?,
+            view(out)?,
+            self.rows as u32,
+            self.c.h as u32,
+        )?;
+        Ok(())
+    }
+    fn compress(
+        &self,
+        m: &Compressor,
+        p: Option<&PartialGroup>,
+        r: usize,
+        d: usize,
+        out: &DeviceBuf,
+    ) -> Result<()> {
+        let b = self.b;
+        let s = self.s;
+        let n = self.rows;
+        if let Some(gate) = &m.gate {
+            let p = p.ok_or("missing compressor state")?;
+            self.project(&m.kv, &b.x, &b.pool_k, n, true)?;
+            self.project(gate, &b.x, &b.pool_s, n, true)?;
+            self.k.ops.compress_pool(
+                s,
+                Compression {
+                    kv: view(&b.pool_k)?,
+                    score: view(&b.pool_s)?,
+                    ape: m.ape.as_ref().map(view).transpose()?,
+                    kv_state: view(&p.kv)?,
+                    score_state: view(&p.score)?,
+                    ratio: r as u32,
+                },
+                view(&b.pos)?,
+                view(&m.norm)?,
+                view(out)?,
+                n as u32,
+                d as u32,
+                self.c.eps,
+            )?
+        } else {
+            self.project(&m.kv, &b.x, &b.pool_k, n, false)?;
+            self.k.ops.compress_direct(
+                s,
+                view(&b.pool_k)?,
+                view(&m.norm)?,
+                view(out)?,
+                n as u32,
+                self.c.eps,
+            )?
+        }
+        Ok(())
+    }
+    fn attention(&self, l: usize, w: &Layer, state: &State) -> Result<()> {
+        let s = self.s;
+        let b = self.b;
+        let c = self.c;
+        let ops = &self.k.ops;
+        let n = self.rows;
+        let rows = n as u32;
+        let v41 = c.variant == Variant::V41;
+        let r = c.ratios[l];
+        let st = &state.layers[l];
+        let src = &state.layers[c.kv_owner[l]];
+        let pos = view(&b.pos)?;
+        let cs = view(if r == 0 {
+            &state.rope
+        } else {
+            &state.compressed_rope
+        })?;
+        self.project(&w.qa, &b.x, &b.qr, n, false)?;
+        self.k.glm.rmsnorm_bf16(
+            s,
+            b.qr.ptr(),
+            c.q_rank,
+            w.qnorm.ptr(),
+            b.qn.ptr(),
+            c.q_rank,
+            n,
+            c.q_rank,
+            c.eps,
+        )?;
+        self.project(&w.qb, &b.qn, &b.q, n, false)?;
+        ops.q_prep(
+            s,
+            view(&b.q)?,
+            pos,
+            cs,
+            rows,
+            c.heads as u32,
+            (!v41).then_some(c.eps),
+        )?;
+        self.project(&w.kv, &b.x, &b.kv, n, false)?;
+        let history = (n > 1).then(|| view(&b.history)).transpose()?;
+        let linear = (n > 1).then(|| view(&b.win)).transpose()?;
+        ops.win_kv_insert(
+            s,
+            view(&b.kv)?,
+            view(&w.kvnorm)?,
+            pos,
+            cs,
+            view(&st.ring)?,
+            linear,
+            history,
+            rows,
+            c.eps,
+            v41,
+        )?;
+        let window = match (history, linear) {
+            (Some(history), Some(linear)) => Window::Chunk { history, linear },
+            _ => Window::Ring(view(&st.ring)?),
+        };
+        let compressed = if r > 0 {
+            let cache = view(src.compressed.as_ref().ok_or("missing compressed cache")?)?;
+            if let Some(m) = &w.compressor {
+                if v41 && r > 1 && !n.is_multiple_of(r) {
+                    // A partial group may not emit the last latent. The fixed-shape
+                    // index projection runs before idx_prep_k discards this row.
+                    s.memset_d32_async(b.latent.at(n.div_ceil(r) * 1024 - 1024), 0, 256)?;
+                }
+                self.compress(m, st.pool.as_ref(), r, 512, &b.latent)?;
+                ops.compress_store_kv(
+                    s,
+                    view(&b.latent)?,
+                    pos,
+                    cs,
+                    cache,
+                    rows,
+                    r as u32,
+                    if v41 {
+                        CacheMode::V41Kv
+                    } else {
+                        CacheMode::V4Kv
+                    },
+                )?;
+            }
+            let width = (state.max_ctx / r).max(1) as u32;
+            if let Some(i) = &w.indexer {
+                let keys = view(src.keys.as_ref().ok_or("missing index cache")?)?;
+                match &i.keys {
+                    IndexKeys::Latent(wk, kn) => {
+                        let count = n.div_ceil(r);
+                        self.project(wk, &b.latent, &b.ik, count, false)?;
+                        self.k.glm.rmsnorm_bf16(
+                            s,
+                            b.ik.ptr(),
+                            128,
+                            kn.ptr(),
+                            b.ikn.ptr(),
+                            128,
+                            count,
+                            128,
+                            c.eps,
+                        )?;
+                        ops.idx_prep_k(s, view(&b.ikn)?, pos, cs, keys, rows, r as u32, false)?
+                    }
+                    IndexKeys::Overlap(m) => {
+                        self.compress(m, st.index_pool.as_ref(), r, 128, &b.ikn)?;
+                        ops.idx_prep_k(s, view(&b.ikn)?, pos, cs, keys, rows, r as u32, true)?
+                    }
+                    IndexKeys::Shared => (),
+                }
+                self.project(&i.q, &b.qn, &b.iq, n, false)?;
+                ops.idx_prep_q(s, view(&b.iq)?, pos, cs, rows, c.index_heads as u32, !v41)?;
+                self.project(&i.weights, &b.x, &b.iw, n, false)?;
+                let mask = c
+                    .candidate
+                    .is_some_and(|i| l > i)
+                    .then(|| view(&b.mask))
+                    .transpose()?;
+                ops.idx_score(
+                    s,
+                    view(&b.iq)?,
+                    keys,
+                    view(&b.iw)?,
+                    pos,
+                    mask,
+                    view(&b.scores)?,
+                    rows,
+                    c.index_heads as u32,
+                    width,
+                    r as u32,
+                )?;
+                if c.candidate == Some(l) {
+                    ops.select_candidate_blocks(
+                        s,
+                        view(&b.scores)?,
+                        pos,
+                        view(&b.mask)?,
+                        rows,
+                        width,
+                        r as u32,
+                        c.candidate_blocks as u32,
+                    )?
+                }
+                ops.idx_topk(
+                    s,
+                    view(&b.scores)?,
+                    pos,
+                    view(&b.indices)?,
+                    rows,
+                    width,
+                    r as u32,
+                    c.index_topk as u32,
+                    0,
+                )?;
+            }
+            Some(Compressed {
+                cache,
+                ratio: r as u32,
+                indices: if r != 128 {
+                    Some((view(&b.indices)?, c.index_topk as u32, 0))
+                } else {
+                    None
+                },
+            })
+        } else {
+            None
+        };
+        ops.sparse_attend(
+            s,
+            view(&b.q)?,
+            window,
+            c.window as u32,
+            compressed,
+            view(&w.sink)?,
+            pos,
+            view(&b.o)?,
+            rows,
+            c.heads as u32,
+        )?;
+        ops.inv_rope_o(s, view(&b.o)?, pos, cs, rows, c.heads as u32, v41)?;
+        let gi = c.heads * 512 / c.groups;
+        match &w.oa {
+            GroupedWoA::Bf16(buf) => ops.grouped_wo_a_bf16(
+                s,
+                view(&b.o)?,
+                view(buf)?,
+                view(&b.oa)?,
+                rows,
+                c.groups as u32,
+                gi as u32,
+                c.o_rank as u32,
+            )?,
+            GroupedWoA::Exl3Slices(slices) => {
+                let (exl, sc) = self.k.exl.as_ref().ok_or("missing EXL3 kernels")?;
+                for (g, w) in slices.iter().enumerate() {
+                    exl.linear_exl3(
+                        s,
+                        sc,
+                        b.o.at(g * gi * 2),
+                        gi * c.groups,
+                        w,
+                        b.oa.at(g * c.o_rank * 2),
+                        c.groups * c.o_rank,
+                        n,
+                        false,
+                    )?
+                }
+            }
+        }
+        self.project(&w.ob, &b.oa, &b.y, n, false)
+    }
+    fn before_experts(&self, l: usize, w: &Layer, state: &State) -> Result<()> {
+        let b = self.b;
+        let c = self.c;
+        let n = self.rows;
+        let s = self.s;
+        let ops = &self.k.ops;
+        if let Some(e) = &w.engram {
+            let cols = c.engram.as_ref().unwrap().n_hash_cols();
+            ops.engram_dequant_rows(
+                s,
+                view(&b.ew)?,
+                view(&b.es)?,
+                view(&b.embed)?,
+                n as u32,
+                cols as u32,
+            )?;
+            self.project(&e.wkv, &b.embed, &b.ekv, n, false)?;
+            ops.engram_gate_add(
+                s,
+                view(&b.h)?,
+                view(&b.ekv)?,
+                view(&e.qk)?,
+                None,
+                n as u32,
+                c.h as u32,
+                c.eps,
+            )?;
+        }
+        self.pre(&w.attn, &w.attn_norm, false)?;
+        self.attention(l, w, state)?;
+        self.post(false)?;
+        self.pre(&w.ffn, &w.ffn_norm, true)?;
+        self.project(&w.router, &b.x, &b.logits, n, true)?;
+        let mode = if let Some(t) = &w.tid {
+            Routing::Hash {
+                tid2eid: view(t)?,
+                token_ids: view(&b.tokens)?,
+            }
+        } else {
+            Routing::Score {
+                bias: w.bias.as_ref().map(view).transpose()?,
+                vision: None,
+            }
+        };
+        ops.router_sqrtsoftplus(
+            s,
+            view(&b.logits)?,
+            mode,
+            view(&b.ids)?,
+            view(&b.weights)?,
+            n as u32,
+            c.experts as u32,
+            c.topk as u32,
+            1.,
+            c.route_scale,
+            c.variant == Variant::V4 || c.topk > 1,
+            if c.variant == Variant::V41 { 1e-20 } else { 0. },
+        )?;
+        self.project(&w.shared[0], &b.x, &b.gate, n, false)?;
+        self.project(&w.shared[1], &b.x, &b.up, n, false)?;
+        ops.swiglu_clamped_bf16(
+            s,
+            view(&b.gate)?,
+            view(&b.up)?,
+            None,
+            view(&b.mid)?,
+            n as u32,
+            c.inter as u32,
+            c.limit,
+        )?;
+        self.project(&w.shared[2], &b.mid, &b.shared, n, false)?;
+        if c.kind != ExpertKind::Exl3 {
+            self.qat(&b.x, n, c.h)?
+        }
+        Ok(())
+    }
+    fn finish(&self) -> Result<()> {
+        // The upstream MoE accumulates per-expert BF16 outputs and the shared
+        // branch in FP32. Rounding the partial routed sum changes the next mix.
+        let b = self.b;
+        self.s.dtod_async(
+            b.combined.at(b.shared_offset),
+            b.shared.ptr(),
+            self.rows * self.c.h * 2,
+        )?;
+        self.k.reduce.reduce_sorted_slots_bf16(
+            self.s,
+            b.combined.ptr(),
+            b.slot_order.ptr(),
+            b.y.ptr(),
+            self.rows,
+            self.c.topk + 1,
+            self.c.h,
+        )?;
+        self.post(true)
+    }
+}
+
+impl Block<'_> {
+    fn mx(
+        &self,
+        slabs: [&DeviceBuf; 3],
+        strides: [usize; 3],
+        row: usize,
+        rows: usize,
+        k: usize,
+        route: usize,
+        weighted: bool,
+        calibrate: bool,
+    ) -> Result<()> {
+        let c = self.c;
+        let b = self.b;
+        let s = self.s;
+        let ops = &self.k.ops;
+        let kind = if c.kind == ExpertKind::Mxfp4 {
+            Mx::Mxfp4
+        } else {
+            Mx::Mxfp8
+        };
+        let (i, h) = (c.inter, c.h);
+        let matrix = |p: usize, n: usize, k: usize| {
+            ExpertMatrix::new(Bytes::new(slabs[p])?, kind, n as u32, k as u32, strides[p])
+        };
+        let gate = matrix(0, i, h)?;
+        let up = matrix(1, i, h)?;
+        let down = matrix(2, h, i)?;
+        let x = Bf16::new(&b.x)?.slice(row * h, rows * h)?;
+        let slots =
+            I32::new(&b.slots)?.slice(if calibrate { route % c.topk } else { 0 }, rows * k)?;
+        let weights = weighted
+            .then(|| F32::new(&b.weights)?.slice(route, rows * k))
+            .transpose()?;
+        let mid = view(&b.mid)?;
+        let out = if calibrate {
+            view(&b.route)?
+        } else {
+            Bf16::new(&b.combined)?.slice(row * k * h, rows * k * h)?
+        };
+        let gate_op = if kind == Mx::Mxfp4 {
+            DeepseekV4Ops::mxfp4_moe_gate_up_swiglu
+        } else {
+            DeepseekV4Ops::mxfp8_moe_gate_up_swiglu
+        };
+        let down_op = if kind == Mx::Mxfp4 {
+            DeepseekV4Ops::mxfp4_moe_down_reduce
+        } else {
+            DeepseekV4Ops::mxfp8_moe_down_reduce
+        };
+        gate_op(
+            ops,
+            s,
+            x,
+            gate,
+            up,
+            slots,
+            weights,
+            mid,
+            rows as u32,
+            k as u32,
+            c.limit,
+        )?;
+        self.qat(&b.mid, rows * k, i)?;
+        down_op(ops, s, mid, down, slots, None, out, (rows * k) as u32, 1)?;
+        Ok(())
+    }
+    fn resident(&self, l: usize, pool: &TieredExpertPool) -> Result<()> {
+        let b = self.b;
+        let c = self.c;
+        self.k.ops.map_expert_slots(
+            self.s,
+            view(&b.ids)?,
+            view(b.maps[l].as_ref().unwrap())?,
+            view(&b.slots)?,
+            (self.rows * c.topk) as u32,
+            c.experts as u32,
+        )?;
+        self.mx(
+            std::array::from_fn(|p| pool.vram_slab(p)),
+            pool.catalog.max_strides,
+            0,
+            self.rows,
+            c.topk,
+            0,
+            true,
+            false,
+        )?;
+        self.finish()
+    }
+    fn streamed(
+        &self,
+        l: usize,
+        w: &Layer,
+        pool: &mut TieredExpertPool,
+        mut exl: Option<&mut Exl3Weight>,
+        mut reap: Option<&mut ReapProfile>,
+    ) -> Result<()> {
+        let b = self.b;
+        let s = self.s;
+        let c = self.c;
+        let k = c.topk;
+        let h = c.h;
+        let ids = download::<i32>(s, &b.ids, self.rows * k)?;
+        let weights = if reap.is_some() {
+            download::<f32>(s, &b.weights, self.rows * k)?
+        } else {
+            vec![]
+        };
+        let base = l * c.experts;
+        for (row, picks) in ids.chunks_exact(k).enumerate() {
+            let mut slots = vec![];
+            for (j, &id) in picks.iter().enumerate() {
+                if id as usize >= c.experts {
+                    return Err("invalid expert route".into());
+                }
+                let key = base + id as usize;
+                pool.expert_hits[key] += 1;
+                if pool.vram_cache.peek(key).is_none() && pool.ram_cache.peek(key).is_none() {
+                    pool.demand(s, base, c.experts, &[key])?;
+                } else if pool.vram_cache.peek(key).is_some() {
+                    pool.stats.vram_hits += 1;
+                    pool.vram_cache.touch_hit(key)
+                } else {
+                    pool.stats.vram_misses += 1;
+                    pool.stats.ram_hits += 1;
+                    pool.ram_cache.touch_hit(key)
+                }
+                let entry = &pool.catalog.entries[key];
+                let slot = pool.vram_cache.peek(key);
+                let ram = pool.ram_expert_ptrs(key);
+                if slot.is_none() {
+                    pool.stats.htod_bytes +=
+                        entry.components.iter().map(|p| p.len as u64).sum::<u64>()
+                }
+                let copy = |p: usize, dst: u64| -> Result<()> {
+                    let len = entry.components[p].len;
+                    if let Some(slot) = slot {
+                        let hot = pool.vram_hot_slots();
+                        let off = slot.min(hot) * pool.hot_stride(p)
+                            + slot.saturating_sub(hot) * pool.cold_stride(p);
+                        s.dtod_async(dst, pool.vram_slab(p).at(off), len)?;
+                    } else {
+                        let src = ram.ok_or("missing expert after demand")?.0[p];
+                        // Pinned entry stays leased until this stream is drained, before a later demand.
+                        unsafe { s.htod_async(dst, src.cast(), len)? }
+                    }
+                    Ok(())
+                };
+                if let Some(tmp) = exl.as_deref_mut() {
+                    let (ex, sc) = self.k.exl.as_ref().unwrap();
+                    let mut proj = |p: usize, x, y| -> Result<()> {
+                        let (a, z) = w.scales[id as usize][p]
+                            .as_ref()
+                            .ok_or("missing MUL1 scales")?;
+                        tmp.k = a.len() / 2;
+                        tmp.n = z.len() / 2;
+                        tmp.k2 = entry.components[p].k2 as i32;
+                        copy(p, tmp.trellis.ptr())?;
+                        s.dtod_async(tmp.suh.ptr(), a.ptr(), a.len())?;
+                        s.dtod_async(tmp.svh.ptr(), z.ptr(), z.len())?;
+                        ex.linear_exl3(s, sc, x, tmp.k, tmp, y, tmp.n, 1, false)?;
+                        Ok(())
+                    };
+                    proj(0, b.x.at(row * h * 2), b.gate.ptr())?;
+                    proj(1, b.x.at(row * h * 2), b.up.ptr())?;
+                    let mut run = |weight| -> Result<()> {
+                        self.k.ops.swiglu_clamped_bf16(
+                            s,
+                            view(&b.gate)?,
+                            view(&b.up)?,
+                            weight,
+                            view(&b.mid)?,
+                            1,
+                            c.inter as u32,
+                            c.limit,
+                        )?;
+                        proj(2, b.mid.ptr(), b.route.ptr())
+                    };
+                    if let Some(profile) = reap.as_deref_mut() {
+                        run(None)?;
+                        self.observe(profile, key, weights[row * k + j])?;
+                    }
+                    run(Some(F32::new(&b.weights)?.slice(row * k + j, 1)?))?;
+                    s.dtod_async(b.combined.at((row * k + j) * h * 2), b.route.ptr(), h * 2)?;
+                } else {
+                    for p in 0..3 {
+                        copy(p, b.stage[p].at(j * pool.catalog.max_strides[p]))?
+                    }
+                    slots.push(j as i32);
+                }
+                // An eviction must never race a staging copy, including reads from pinned RAM.
+                s.synchronize()?;
+                pool.mark_compute_done(s)?;
+            }
+            if exl.is_none() {
+                upload(s, &b.slots, &slots)?;
+                let slabs = std::array::from_fn(|p| &b.stage[p]);
+                if let Some(profile) = reap.as_deref_mut() {
+                    for (j, &id) in picks.iter().enumerate() {
+                        self.mx(
+                            slabs,
+                            pool.catalog.max_strides,
+                            row,
+                            1,
+                            1,
+                            row * k + j,
+                            false,
+                            true,
+                        )?;
+                        self.observe(profile, base + id as usize, weights[row * k + j])?;
+                    }
+                }
+                self.mx(
+                    slabs,
+                    pool.catalog.max_strides,
+                    row,
+                    1,
+                    k,
+                    row * k,
+                    true,
+                    false,
+                )?;
+            }
+        }
+        self.finish()
+    }
+    fn observe(&self, profile: &mut ReapProfile, key: usize, weight: f32) -> Result<()> {
+        let mut sq = 0.;
+        let mut max = f32::NEG_INFINITY;
+        for bits in download::<u16>(self.s, &self.b.route, self.c.h)? {
+            let x = f32::from_bits((bits as u32) << 16);
+            sq += x * x;
+            max = max.max(x)
+        }
+        profile.observe(key, weight, sq.sqrt(), max);
+        Ok(())
+    }
+}
+
+impl DeepseekV4Engine {
+    pub(super) fn ingest(&mut self, tokens: &[i32]) -> Result<()> {
+        if self.state.pos + tokens.len() > self.state.max_ctx {
+            return Err("DeepSeek context full".into());
+        }
+        for chunk in tokens.chunks(self.chunk_rows) {
+            let mut tmp = self.scratch.exl.take();
+            let result = self.chunk(chunk, tmp.as_mut(), None);
+            self.scratch.exl = tmp;
+            result?;
+            self.state.pos += chunk.len();
+            self.state.prefix_tokens.extend_from_slice(chunk);
+            if let Some(profile) = &mut self.reap_profile {
+                profile.add_tokens(chunk.len() as u64)
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn verify_lookup(&mut self, batch: &[i32]) -> Result<usize> {
+        if batch.len() < 2
+            || batch.len() > self.chunk_rows
+            || self.state.pos + batch.len() > self.max_ctx()
+        {
+            return Err("invalid DeepSeek draft length".into());
+        }
+        self.state.checkpoint(&self.stream, &self.cfg, false)?;
+        let hash = self.state.hash.as_ref().map(|h| h.snapshot_tail());
+        let mut tmp = self.scratch.exl.take();
+        let mut predictions = Vec::with_capacity(batch.len() - 1);
+        let result = self.chunk(batch, tmp.as_mut(), Some(&mut predictions));
+        self.scratch.exl = tmp;
+        result?;
+        let matched = predictions
+            .iter()
+            .zip(&batch[1..])
+            .take_while(|(a, b)| a == b && !self.cfg.eos_tokens.contains(a))
+            .count();
+        if matched + 1 == batch.len() {
+            self.state.pos += batch.len();
+            self.state.prefix_tokens.extend_from_slice(batch);
+        } else {
+            self.state.checkpoint(&self.stream, &self.cfg, true)?;
+            if let (Some(h), Some(tail)) = (&mut self.state.hash, hash) {
+                h.restore_tail(&tail).map_err(|e| e.to_string())?;
+            }
+            self.ingest(&batch[..=matched])?;
+        }
+        Ok(matched)
+    }
+    fn chunk(
+        &mut self,
+        chunk: &[i32],
+        mut tmp: Option<&mut Exl3Weight>,
+        mut predictions: Option<&mut Vec<i32>>,
+    ) -> Result<()> {
+        let b = &self.scratch;
+        let s = &self.stream;
+        let c = &self.cfg;
+        let n = chunk.len();
+        let h = c.h;
+        let pos = self.state.pos;
+        let mut embeddings = vec![];
+        self.weights.embed.gather_into(chunk, &mut embeddings)?;
+        let repeated: Vec<u16> = embeddings
+            .chunks_exact(h)
+            .flat_map(|r| r.iter().copied().cycle().take(4 * h))
+            .collect();
+        upload(s, &b.h, &repeated)?;
+        upload(s, &b.tokens, chunk)?;
+        upload(
+            s,
+            &b.pos,
+            &(pos as i32..(pos + n) as i32).collect::<Vec<_>>(),
+        )?;
+        if c.variant == Variant::V41 {
+            upload(s, &b.pre, &vec![[1f32, 0., 0., 0.]; n])?
+        }
+        let engram = if let (Some(hash), Some(store)) = (&mut self.state.hash, &self.weights.store)
+        {
+            let ids = hash.push(chunk, None).map_err(|e| e.to_string())?;
+            store.fetch_all_layers(&ids, n).map_err(|e| e.to_string())?
+        } else {
+            vec![]
+        };
+        let block = Block {
+            s,
+            c,
+            k: &self.kernels,
+            b,
+            rows: n,
+        };
+        for (l, w) in self.weights.layers.iter().enumerate() {
+            if let Some(e) = &w.engram {
+                upload(s, &b.ew, &engram[e.layer].weights)?;
+                upload(s, &b.es, &engram[e.layer].scales)?
+            }
+            let resident = b.maps[l].is_some() && self.reap_profile.is_none() && self.all_resident;
+            let graph = (self.graphs_enabled && n == 1 && self.reap_profile.is_none())
+                .then(|| &mut self.graphs[l]);
+            decode_graph::launch(graph, s, || {
+                block.before_experts(l, w, &self.state)?;
+                if resident {
+                    block.resident(l, &self.pool)?
+                }
+                Ok(())
+            })?;
+            if !resident {
+                block.streamed(
+                    l,
+                    w,
+                    &mut self.pool,
+                    tmp.as_deref_mut(),
+                    self.reap_profile.as_mut(),
+                )?
+            } else {
+                for id in download::<i32>(s, &b.ids, n * c.topk)? {
+                    self.pool.expert_hits[l * c.experts + id as usize] += 1
+                }
+                self.pool.stats.vram_hits += (n * c.topk) as u64;
+            }
+        }
+        let first = if predictions.is_some() { 0 } else { n - 1 };
+        for row in first..n {
+            let res = Bf16::new(&b.h)?.slice(row * 4 * h, 4 * h)?;
+            if let Some(head) = &self.weights.hc {
+                self.kernels.ops.hc_head_norm(
+                    s,
+                    res,
+                    view(&head.projection)?,
+                    view(&head.scale)?,
+                    view(&head.base)?,
+                    view(&self.weights.norm)?,
+                    view(&b.x)?,
+                    1,
+                    h as u32,
+                    c.eps,
+                    c.hc_eps,
+                )?
+            } else {
+                self.kernels.ops.mhc_pre_norm(
+                    s,
+                    res,
+                    F32::new(&b.pre)?.slice(row * 4, 4)?,
+                    Some(view(&self.weights.norm)?),
+                    view(&b.x)?,
+                    1,
+                    h as u32,
+                    c.eps,
+                )?
+            }
+            block.project(&self.weights.head, &b.x, &self.state.last_logits, 1, true)?;
+            if row + 1 < n
+                && let Some(out) = predictions.as_mut()
+            {
+                out.push(argmax(&download(s, &self.state.last_logits, c.vocab)?));
+            }
+        }
+        s.synchronize()?;
+        Ok(())
+    }
+}

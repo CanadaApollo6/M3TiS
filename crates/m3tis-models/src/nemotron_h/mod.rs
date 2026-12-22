@@ -73,7 +73,7 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn sample_logits_host(
+pub(crate) fn sample_logits_host(
     logits: &[f32],
     temperature: f32,
     top_p: f32,

@@ -292,7 +292,7 @@ fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-fn read_tensor_as_f32(st: &SafetensorsIndex, name: &str) -> Result<Vec<f32>> {
+pub(crate) fn read_tensor_as_f32(st: &SafetensorsIndex, name: &str) -> Result<Vec<f32>> {
     let loc = st.get(name)?;
     let raw = st.read_vec(name)?;
     let out = match loc.dtype.as_str() {
@@ -313,7 +313,7 @@ fn read_tensor_as_f32(st: &SafetensorsIndex, name: &str) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-fn read_tensor_as_bf16(st: &SafetensorsIndex, name: &str) -> Result<Vec<u16>> {
+pub(crate) fn read_tensor_as_bf16(st: &SafetensorsIndex, name: &str) -> Result<Vec<u16>> {
     let loc = st.get(name)?;
     let raw = st.read_vec(name)?;
     let out = match loc.dtype.as_str() {
@@ -346,7 +346,7 @@ fn read_tensor_as_f16(st: &SafetensorsIndex, name: &str) -> Result<Vec<u16>> {
         .collect())
 }
 
-fn upload_slice<T: Copy>(ctx: &Arc<CudaContext>, stream: &Stream, data: &[T]) -> Result<DeviceBuf> {
+pub(crate) fn upload_slice<T: Copy>(ctx: &Arc<CudaContext>, stream: &Stream, data: &[T]) -> Result<DeviceBuf> {
     let bytes = std::mem::size_of_val(data);
     let buf = ctx.alloc_device(bytes)?;
     if bytes > 0 {
@@ -373,7 +373,7 @@ fn has_exl3_tensor(st: &SafetensorsIndex, base: &str) -> bool {
     st.tensors.contains_key(&format!("{base}.trellis"))
 }
 
-fn validate_exl3_mul1(
+pub(crate) fn validate_exl3_mul1(
     st: &SafetensorsIndex,
     base: &str,
     expect_k: usize,
@@ -432,7 +432,7 @@ fn validate_exl3_mul1(
     Ok((n, k, k2))
 }
 
-fn load_exl3_dense(
+pub(crate) fn load_exl3_dense(
     ctx: &Arc<CudaContext>,
     stream: &Stream,
     st: &SafetensorsIndex,

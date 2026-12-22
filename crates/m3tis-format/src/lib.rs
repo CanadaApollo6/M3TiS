@@ -1,4 +1,4 @@
-//! `.m3tis` 4K-aligned contiguous expert container format (v1 through v4).
+//! `.m3tis` 4K-aligned contiguous expert container format (v1 through v5).
 //!
 //! Design invariants:
 //! - Every component offset and aligned stride is a multiple of `SECTOR_BYTES` (4096) so Linux
@@ -9,6 +9,7 @@
 //! - v3 (`M3TISPK3`) uses the v2 layout and stores half-bit widths in the three TOC width bytes.
 //! - v4 (`M3TISPK4`) uses the v3 layout for native MXFP4. Each projection contains packed weights
 //!   followed immediately by E8M0 scales, with padding after the scales.
+//! - v5 (`M3TISPK5`) stores native MXFP8 using the same layout with a width of 16 half bits.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -34,6 +35,7 @@ pub const MAGIC_V1: &[u8; 8] = b"M3TISPK1";
 pub const MAGIC_V2: &[u8; 8] = b"M3TISPK2";
 pub const MAGIC_V3: &[u8; 8] = b"M3TISPK3";
 pub const MAGIC_V4: &[u8; 8] = b"M3TISPK4";
+pub const MAGIC_V5: &[u8; 8] = b"M3TISPK5";
 /// Indexed header flag (bytes `56..60`): pack contains 0-byte pruned expert tombstones.
 pub const PACK_FLAG_HAS_PRUNED: u32 = 1 << 0;
 /// Indexed header flag (bytes `56..60`): header bytes `64..144` carry unpruned source provenance.
@@ -65,6 +67,7 @@ pub enum PackVersion {
     V2MixedZipf,
     V3HalfBit,
     V4Mxfp4,
+    V5Mxfp8,
 }
 
 /// Physical location of one 4K-aligned projection in a `.m3tis` file.
@@ -210,12 +213,14 @@ impl PackCatalog {
             Self::parse_indexed(&mut f, &hdr, file_bytes, PackVersion::V2MixedZipf)
         } else if &hdr[0..8] == MAGIC_V3 {
             Self::parse_indexed(&mut f, &hdr, file_bytes, PackVersion::V3HalfBit)
+        } else if &hdr[0..8] == MAGIC_V5 {
+            Self::parse_indexed(&mut f, &hdr, file_bytes, PackVersion::V5Mxfp8)
         } else if &hdr[0..8] == MAGIC_V4 {
             Self::parse_indexed(&mut f, &hdr, file_bytes, PackVersion::V4Mxfp4)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "unrecognized .m3tis magic (expected M3TISPK1, M3TISPK2, M3TISPK3 or M3TISPK4)",
+                "unrecognized .m3tis magic (expected M3TISPK1, M3TISPK2, M3TISPK3, M3TISPK4 or M3TISPK5)",
             ))
         }
     }
@@ -229,10 +234,10 @@ impl PackCatalog {
 
     /// Check the encoding of a catalog already opened by a format-agnostic reader.
     pub fn require_exl3(&self) -> io::Result<()> {
-        if self.version == PackVersion::V4Mxfp4 {
+        if matches!(self.version, PackVersion::V4Mxfp4 | PackVersion::V5Mxfp8) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "M3TISPK4 contains native MXFP4 experts. This loader requires an EXL3 pack.",
+                "M3TISPK4/5 contains native MXFP4/MXFP8 experts. This loader requires an EXL3 pack.",
             ));
         }
         Ok(())
@@ -325,7 +330,7 @@ impl PackCatalog {
     ///   - `[32..56]` max_strides `[u64; 3]` (each 4K-aligned)
     /// - TOC: `total` fixed 64-byte records (`offset[3]: u64`, `len[3]: u32`, `aligned[3]: u32`,
     ///   `zipf_rank: u32`, `widths: [u8; 3]`, `pad: [u8; 9]`). The layer and expert are implicit
-    ///   in the layer-major record order. Widths use whole bits for v2 and half bits for v3 and v4.
+    ///   in the layer-major record order. Widths use whole bits for v2 and half bits for v3 through v5.
     fn parse_indexed(f: &mut File, hdr: &[u8; SECTOR_BYTES], file_bytes: u64, version: PackVersion) -> io::Result<Self> {
         let layers = read_u32_le(hdr, 8) as usize;
         let experts_per_layer = read_u32_le(hdr, 12) as usize;
@@ -387,23 +392,30 @@ impl PackCatalog {
         let invalid_toc =
             || io::Error::new(io::ErrorKind::InvalidData, "invalid indexed TOC bounds");
         let toc_end = toc_offset.checked_add(toc_bytes).ok_or_else(invalid_toc)?;
-        let mxfp4 = version == PackVersion::V4Mxfp4;
+        let native_mx = matches!(version, PackVersion::V4Mxfp4 | PackVersion::V5Mxfp8);
+        let mx_width = if version == PackVersion::V5Mxfp8 {
+            16
+        } else {
+            8
+        };
         if total == 0
             || total.checked_mul(REC_BYTES).map(|n| n as u64) != Some(toc_bytes)
             || toc_end > file_bytes
-            || max_strides.iter().any(|&s| s == 0 || !is_4k_aligned(s as u64))
-            || (mxfp4 && (toc_offset < SECTOR_BYTES as u64 || !is_4k_aligned(toc_offset)))
+            || max_strides
+                .iter()
+                .any(|&s| s == 0 || !is_4k_aligned(s as u64))
+            || (native_mx && (toc_offset < SECTOR_BYTES as u64 || !is_4k_aligned(toc_offset)))
         {
             return Err(invalid_toc());
         }
-        if mxfp4
+        if native_mx
             && (layers > u16::MAX as usize + 1
                 || experts_per_layer > u16::MAX as usize + 1
                 || max_strides.iter().any(|&s| s > u32::MAX as usize))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid MXFP4 geometry or strides",
+                "invalid MX geometry or strides",
             ));
         }
         f.seek(SeekFrom::Start(toc_offset))?;
@@ -442,8 +454,8 @@ impl PackCatalog {
                     || len > aligned_len
                     || aligned_len > max_strides[p]
                     || end > file_bytes
-                    || (mxfp4
-                        && (k2 != 8
+                    || (native_mx
+                        && (k2 != mx_width
                             || offset < SECTOR_BYTES as u64
                             || (offset < toc_end && end > toc_offset)))
                 {
@@ -506,7 +518,7 @@ impl PackCatalog {
     /// 4K-aligned `.m3tis` pack at `dst_path`, encoding pruned experts as 0-byte tombstones
     /// (`PACK_FLAG_HAS_PRUNED`).
     ///
-    /// Preserves `M3TISPK2`, `M3TISPK3`, and `M3TISPK4` versions verbatim (upgrading `M3TISPK1`
+    /// Preserves `M3TISPK2` through `M3TISPK5` verbatim (upgrading `M3TISPK1`
     /// uniform inputs to `M3TISPK2` while preserving exact component widths).
     pub fn write_pruned_copy(
         src_path: &Path,
@@ -569,6 +581,7 @@ impl PackCatalog {
             PackVersion::V1Uniform | PackVersion::V2MixedZipf => (MAGIC_V2, true),
             PackVersion::V3HalfBit => (MAGIC_V3, false),
             PackVersion::V4Mxfp4 => (MAGIC_V4, false),
+            PackVersion::V5Mxfp8 => (MAGIC_V5, false),
         };
 
         const REC_BYTES: usize = 64;
@@ -932,6 +945,28 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("native MXFP4"));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn roundtrip_v5_mxfp8_pruned() {
+        let path = std::env::temp_dir().join(format!("m3tis_v5_{}.m3tis", std::process::id()));
+        let dst = path.with_extension("pruned");
+        let mut bytes = v4_fixture();
+        bytes[..8].copy_from_slice(MAGIC_V5);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(PackCatalog::open(&path).is_err());
+        for rec in bytes[13 * SECTOR_BYTES..].chunks_exact_mut(64).take(4) {
+            rec[52..55].fill(16);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert!(PackCatalog::open_exl3(&path).is_err());
+        PackCatalog::write_pruned_copy(&path, &dst, &[true, false, false, true], None).unwrap();
+        let cat = PackCatalog::open(&dst).unwrap();
+        assert_eq!(cat.version, PackVersion::V5Mxfp8);
+        assert_eq!(cat.live_mask_u8(), [1, 0, 0, 1]);
+        assert_eq!(cat.entries[3].components[2].k2, 16);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(dst).unwrap();
     }
 
     #[test]
