@@ -10,6 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 
 pub mod ark_gdn;
+pub mod deepseek_v4_ops;
 pub mod dflash2;
 pub mod dflash_gen;
 pub mod dice;
