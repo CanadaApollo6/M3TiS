@@ -15,6 +15,7 @@ pub mod inkling2_dspark;
 mod inkling2_exl3;
 pub mod mistral5;
 pub mod muse_glimmer;
+pub mod nemotron_h;
 pub mod ngram_index;
 mod pack_identity;
 pub mod prefix_disk;

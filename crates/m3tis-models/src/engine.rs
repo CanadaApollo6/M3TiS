@@ -48,6 +48,7 @@ pub enum ModelArch {
     Ernie55,
     Mistral5,
     MuseGlimmer,
+    NemotronH,
 }
 
 impl ModelArch {
@@ -65,6 +66,7 @@ impl ModelArch {
             ModelArch::Ernie55 => "ernie5_5_moe",
             ModelArch::Mistral5 => "mistral5",
             ModelArch::MuseGlimmer => "muse_glimmer",
+            ModelArch::NemotronH => "nemotron_h",
         }
     }
 
@@ -88,6 +90,7 @@ impl ModelArch {
             ModelArch::Ernie55 => ChatTemplateKind::Ernie55,
             ModelArch::Mistral5 => ChatTemplateKind::Mistral5,
             ModelArch::MuseGlimmer => ChatTemplateKind::MuseGlimmer,
+            ModelArch::NemotronH => ChatTemplateKind::NemotronH,
         }
     }
 }
@@ -111,6 +114,8 @@ pub enum ChatTemplateKind {
     Mistral5,
     /// Meta Muse-Glimmer-1.5 `<|begin_of_text|><|start|>role<|message|>...<|eot|>/<|eom|>` with `<atem:function_calls>`.
     MuseGlimmer,
+    /// NVIDIA Nemotron-H / Cascade 3 ChatML `<|im_start|>/<|im_end|>` with XML `<tools>`/`<tool_call>` and `<think>`.
+    NemotronH,
 }
 
 /// Live server health snapshot returned by `GET /health`.
@@ -911,8 +916,13 @@ pub fn detect_model_arch_from_json(json_text: &str) -> Result<ModelArch, Box<dyn
             "inkling2_loop" | "inkling2_loop_text" => return Ok(ModelArch::Inkling2Loop),
             "ernie5_5_moe" => return Ok(ModelArch::Ernie55),
             "muse_glimmer" | "muse_glimmer_text" => return Ok(ModelArch::MuseGlimmer),
+            "nemotron_h" => return Ok(ModelArch::NemotronH),
             _ => {}
         }
+    }
+
+    if json_text.contains("\"NemotronHForCausalLM\"") {
+        return Ok(ModelArch::NemotronH);
     }
 
     Err(format!(
@@ -1176,6 +1186,9 @@ pub fn preflight_engine_cpu(
         ModelArch::MuseGlimmer => {
             crate::muse_glimmer::MuseGlimmerEngine::preflight_cpu(ckpt_dir)?;
         }
+        ModelArch::NemotronH => {
+            crate::nemotron_h::NemotronHEngine::preflight_cpu(ckpt_dir)?;
+        }
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             let cfg = crate::qwen35_moe::Qwen35MoeConfig::from_checkpoint(ckpt_dir, &st)?;
             if !cfg.is_dense {
@@ -1335,6 +1348,7 @@ pub fn open_engine(
         ModelArch::Ernie55 => Ok(Box::new(crate::ernie55::Ernie55Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::Mistral5 => Ok(Box::new(crate::mistral5::Mistral5Engine::load(ctx, ckpt_dir, pack_path, opts)?)),
         ModelArch::MuseGlimmer => Ok(Box::new(crate::muse_glimmer::MuseGlimmerEngine::load(ctx, ckpt_dir, opts)?)),
+        ModelArch::NemotronH => Ok(Box::new(crate::nemotron_h::NemotronHEngine::load(ctx, ckpt_dir, opts)?)),
         ModelArch::Qwen35Dense | ModelArch::Qwen35Moe => {
             Ok(Box::new(Qwen35MoeEngine::load(ctx, ckpt_dir, pack_path, opts)?))
         }

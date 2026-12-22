@@ -382,6 +382,28 @@ pub const CATALOG: &[CatalogEntry] = &[
         max_ctx_ceiling: Some(1_048_576),
         pack_build_bytes: 221_610_000_000,
     },
+    CatalogEntry {
+        id: "cascade-3-30b",
+        aliases: &["cascade-3-30b", "nemotron-cascade-3", "cascade-3"],
+        directory_aliases: &["Nemotron-Labs-Cascade-3-30B-A3B-EXL3-4.50bpw-SC-H8"],
+        adopted_dirs: &[],
+        display_name: "Nemotron-Labs Cascade 3 (30B-A3B Hybrid Mamba-2 + NoPE GQA + MoE EXL3)",
+        // Pinned to exact verified commit until mirrored under `CanadaApollo6/` after license check.
+        hf_repo: "leventct/Nemotron-Labs-Cascade-3-30B-A3B-EXL3-4.50bpw-SC-H8",
+        hf_revision: Some("e776cfd4361a83563554633360e9875053786152"),
+        drafter_hf_repo: None,
+        default_lora_hf_repo: None,
+        default_preset: "exact",
+        default_max_ctx: 65_536,
+        default_prefill_batch: 64,
+        default_kv_int8: false,
+        default_ram_gib: 0.0,
+        default_thinking: true,
+        supports_vision: false,
+        max_output_tokens: 16_384,
+        max_ctx_ceiling: Some(1_048_576),
+        pack_build_bytes: 0,
+    },
 ];
 
 /// Split `hf:owner/repo@rev` or `owner/repo@rev` into `(repo, Option<revision>)`.
@@ -1002,7 +1024,8 @@ fn resolve_target(
                         Ok(m3tis_models::engine::ModelArch::Inkling2Loop
                             | m3tis_models::engine::ModelArch::Qwen35Dense
                             | m3tis_models::engine::ModelArch::Qwen3
-                            | m3tis_models::engine::ModelArch::MuseGlimmer)
+                            | m3tis_models::engine::ModelArch::MuseGlimmer
+                            | m3tis_models::engine::ModelArch::NemotronH)
                     ) {
                         PathBuf::new()
                     } else {
@@ -1433,19 +1456,23 @@ mod tests {
         assert_eq!(flash.hf_revision, None);
         assert_eq!(flash.drafter_hf_repo, Some("CanadaApollo6/Qwen3.8-Flash-Next-DFlash2"));
         for entry in CATALOG {
-            for repo in [
-                Some(entry.hf_repo),
-                entry.drafter_hf_repo,
-                entry.default_lora_hf_repo,
+            for (repo, rev) in [
+                (Some(entry.hf_repo), entry.hf_revision),
+                (entry.drafter_hf_repo, None),
+                (entry.default_lora_hf_repo, None),
             ]
             .into_iter()
-            .flatten()
+            .filter_map(|(r, rev)| r.map(|r| (r, rev)))
             {
+                let trusted_org = repo.starts_with("CanadaApollo6/")
+                    || repo.starts_with("mistralai/")
+                    || repo.starts_with("meta-models/");
+                let pinned_sha = rev.is_some_and(|s| {
+                    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                });
                 assert!(
-                    repo.starts_with("CanadaApollo6/")
-                        || repo.starts_with("mistralai/")
-                        || repo.starts_with("meta-models/"),
-                    "{repo}"
+                    trusted_org || (repo.starts_with("leventct/") && pinned_sha),
+                    "{repo} (rev={rev:?})"
                 );
             }
         }
@@ -1697,6 +1724,11 @@ mod tests {
             Some("meta-models/Muse-Glimmer-1.5-30B-INT4-assistant")
         );
         assert_eq!(lookup_catalog("glimmer").map(|c| c.id), Some("muse-glimmer-1.5-30b"));
+        let c3 = lookup_catalog("cascade-3-30b").expect("cascade-3-30b catalog entry");
+        assert_eq!(c3.hf_repo, "leventct/Nemotron-Labs-Cascade-3-30B-A3B-EXL3-4.50bpw-SC-H8");
+        assert_eq!(c3.default_ram_gib, 0.0);
+        assert_eq!(lookup_catalog("nemotron-cascade-3").map(|c| c.id), Some("cascade-3-30b"));
+        assert_eq!(lookup_catalog("cascade-3").map(|c| c.id), Some("cascade-3-30b"));
         assert!(mg.supports_vision);
     }
 }

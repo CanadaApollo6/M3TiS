@@ -23,6 +23,7 @@ pub mod inkling2_ops;
 pub mod linear;
 pub mod mistral5_ops;
 pub mod muse_glimmer;
+pub mod nemotron_h_ops;
 pub mod nvfp4_moe;
 pub mod qwen35_ops;
 pub mod qwen4_exp_ops;
@@ -128,6 +129,8 @@ struct DriverApi {
     cuEventDestroy_v2: unsafe extern "C" fn(CuEvent) -> CuResult,
     cuEventRecord: unsafe extern "C" fn(CuEvent, CuStream) -> CuResult,
     cuEventSynchronize: unsafe extern "C" fn(CuEvent) -> CuResult,
+    #[cfg(test)]
+    cuEventElapsedTime: unsafe extern "C" fn(*mut f32, CuEvent, CuEvent) -> CuResult,
     cuModuleLoadData: unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult,
     cuModuleUnload: unsafe extern "C" fn(CuModule) -> CuResult,
     cuModuleGetFunction:
@@ -208,6 +211,8 @@ impl DriverApi {
                 cuEventDestroy_v2: load_sym(lib, "cuEventDestroy_v2")?,
                 cuEventRecord: load_sym(lib, "cuEventRecord")?,
                 cuEventSynchronize: load_sym(lib, "cuEventSynchronize")?,
+                #[cfg(test)]
+                cuEventElapsedTime: load_sym(lib, "cuEventElapsedTime")?,
                 cuModuleLoadData: load_sym(lib, "cuModuleLoadData")?,
                 cuModuleUnload: load_sym(lib, "cuModuleUnload")?,
                 cuModuleGetFunction: load_sym(lib, "cuModuleGetFunction")?,

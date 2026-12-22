@@ -206,6 +206,13 @@ pub enum MoePart {
     Combine(CuDevicePtr),
 }
 
+#[derive(Clone, Copy)]
+enum ExpertPath {
+    Gated,
+    GatedReap(CuDevicePtr, CuDevicePtr),
+    Relu2 { logical_inter: usize },
+}
+
 pub struct Exl3MoeKernels {
     _module: CudaModule,
     group: CudaFunction,
@@ -220,6 +227,7 @@ pub struct Exl3MoeKernels {
     compact_mul1: CudaFunction,
     grouped_mul1_plain: CudaFunction,
     gateup_epilogue: CudaFunction,
+    relu2_mask: CudaFunction,
     down_combine: CudaFunction,
     down_combine_reap: CudaFunction,
     pf_rot_in: CudaFunction,
@@ -252,6 +260,7 @@ impl Exl3MoeKernels {
             compact_mul1: module.function("m3tis_exl3_compact_mul1")?,
             grouped_mul1_plain: module.function("m3tis_exl3_grouped_mul1_plain")?,
             gateup_epilogue: module.function("m3tis_exl3_gateup_epilogue")?,
+            relu2_mask: module.function("m3tis_exl3_relu2_mask")?,
             down_combine: module.function("m3tis_exl3_down_combine")?,
             down_combine_reap: module.function("m3tis_exl3_down_combine_reap")?,
             pf_rot_in: module.function("m3tis_exl3_pf_rot_in")?,
@@ -430,6 +439,62 @@ impl Exl3MoeKernels {
         )
     }
 
+    /// Resident MUL1 up -> unclamped ReLU² -> down. Uses the up and down
+    /// fields only (gate pointers may be null). `inter` includes any padding.
+    /// Set `logical_inter` to None for full width. Picks must be distinct
+    /// resident ids per row. Weights `[rows,slots]` and output `[rows,dims]` are FP32.
+    /// All storage, including the device pointer tables, must live through replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_moe_relu2_resident(
+        &self,
+        stream: &Stream,
+        v: &Exl3ExpertsView,
+        sc: &Exl3MoeScratch,
+        x: CuDevicePtr,
+        x_stride: usize,
+        x_dtype: InputDType,
+        picks: CuDevicePtr,
+        weights: CuDevicePtr,
+        out: CuDevicePtr,
+        rows: usize,
+        slots: usize,
+        logical_inter: Option<usize>,
+    ) -> Result<()> {
+        let logical_inter = logical_inter.unwrap_or(v.inter);
+        assert_eq!(v.codebook, Codebook::Mul1);
+        assert!((1..=128).contains(&rows) && (1..=v.experts.min(16)).contains(&slots));
+        assert!(v.experts <= i32::MAX as usize && (1..=v.inter).contains(&logical_inter));
+        assert!((1..=128 * 65535).contains(&v.dims) && (1..=128 * 65535).contains(&v.inter));
+        assert!((v.dims..=i32::MAX as usize).contains(&x_stride));
+        assert!(
+            [x, picks, weights, out, v.ut_ptrs, v.dt_ptrs, v.k2_u, v.k2_d, v.suh_u, v.svh_u, v.suh_d, v.svh_d]
+                .iter()
+                .all(|&p| p != 0)
+        );
+        let pairs = rows * slots;
+        assert!(sc.xg.len() >= pairs * v.dims * 2 && sc.xd.len() >= pairs * v.inter * 2);
+        self.run_moe_ext_inner(
+            stream,
+            v,
+            sc,
+            x,
+            x_stride,
+            x_dtype,
+            picks,
+            weights,
+            out,
+            rows,
+            slots,
+            true,
+            pairs,
+            false,
+            false,
+            rows,
+            MoePart::All,
+            ExpertPath::Relu2 { logical_inter },
+        )
+    }
+
     /// Extended routed EXL3 MoE launcher with tight `max_unique` grid sizing (cuts Wave 2 CTA grid 18x-36x!)
     /// and optional in-place `accum_out` (`out += acc`, eliminating separate `add_f32_inplace` launch!).
     #[allow(clippy::too_many_arguments)]
@@ -468,7 +533,7 @@ impl Exl3MoeKernels {
             false,
             rows,
             MoePart::All,
-            None,
+            ExpertPath::Gated,
         )
     }
 
@@ -528,7 +593,7 @@ impl Exl3MoeKernels {
             false,
             rows,
             MoePart::All,
-            Some((reap_sq, reap_max_ord)),
+            ExpertPath::GatedReap(reap_sq, reap_max_ord),
         )
     }
 
@@ -570,7 +635,7 @@ impl Exl3MoeKernels {
             true,
             rows,
             MoePart::All,
-            None,
+            ExpertPath::Gated,
         )
     }
 
@@ -584,7 +649,7 @@ impl Exl3MoeKernels {
         max_unique: usize, accum_out: bool, part: MoePart,
     ) -> Result<()> {
         self.run_moe_ext_inner(stream, v, sc, x_ptr, x_stride, x_dtype, mapped_picks, wts_ptr, out_ptr,
-            rows, slots, use_ahead, max_unique, accum_out, false, rows, part, None)
+            rows, slots, use_ahead, max_unique, accum_out, false, rows, part, ExpertPath::Gated)
     }
 
     pub fn run_moe_ext_pregrouped_part(&self, stream: &Stream, v: &Exl3ExpertsView, sc: &Exl3MoeScratch,
@@ -592,7 +657,7 @@ impl Exl3MoeKernels {
             wts_ptr: CuDevicePtr, out_ptr: CuDevicePtr, rows: usize, slots: usize, use_ahead: bool,
             max_unique: usize, accum_out: bool, part: MoePart) -> Result<()> {
         self.run_moe_ext_inner(stream, v, sc, x_ptr, x_stride, x_dtype, mapped_picks, wts_ptr, out_ptr,
-            rows, slots, use_ahead, max_unique, accum_out, true, rows, part, None)
+            rows, slots, use_ahead, max_unique, accum_out, true, rows, part, ExpertPath::Gated)
     }
 
     /// Run compact 16-row work items. Each uid is a physical expert slot and its
@@ -603,7 +668,7 @@ impl Exl3MoeKernels {
             rows: usize, slots: usize, tiles: usize) -> Result<()> {
         assert!(rows >= 16 && tiles > 0 && tiles * 16 * 4 <= sc.members.len());
         self.run_moe_ext_inner(stream, v, sc, x, v.dims, InputDType::F32, mapped_picks,
-            weights, out, rows, slots, true, tiles, false, true, 16, MoePart::All, None)
+            weights, out, rows, slots, true, tiles, false, true, 16, MoePart::All, ExpertPath::Gated)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -626,7 +691,7 @@ impl Exl3MoeKernels {
         skip_group: bool,
         maxm: usize,
         part: MoePart,
-        reap_ptrs: Option<(CuDevicePtr, CuDevicePtr)>,
+        path: ExpertPath,
     ) -> Result<()> {
         assert!(rows > 0 && rows <= sc.max_rows);
         assert!(slots > 0 && slots <= sc.max_slots);
@@ -664,13 +729,16 @@ impl Exl3MoeKernels {
             unsafe { self.group.launch((1, 1, 1), (block_x, 1, 1), shmem, stream, &mut args)? };
         }
 
-        // 2. Hadamard input rotation for gate (z=0) and up (z=1)
+        // 2. Matrix zero is the sole up projection for ReLU², or the gate
+        // for a gated expert. Both paths use the same grouped GEMMs.
+        let single = matches!(path, ExpertPath::Relu2 { .. });
+        let mats = if single { 1 } else { 2 };
         if compute {
             let mut xa = x_ptr;
             let mut xs = x_stride as i32;
             let mut xd = x_dtype as i32;
             let mut pa = mapped_picks;
-            let mut su0 = v.suh_g;
+            let mut su0 = if single { v.suh_u } else { v.suh_g };
             let mut su1 = v.suh_u;
             let mut o0 = sc.xg.ptr();
             let mut o1 = sc.xu.ptr();
@@ -692,7 +760,7 @@ impl Exl3MoeKernels {
             ];
             unsafe {
                 self.rot_in.launch(
-                    (p as u32, (v.dims / 128) as u32, 2),
+                    (p as u32, (v.dims / 128) as u32, mats as u32),
                     (32, 1, 1),
                     0,
                     stream,
@@ -735,15 +803,15 @@ impl Exl3MoeKernels {
             if column_first { (columns, groups, depth as u32) } else { (groups, columns, depth as u32) }
         };
 
-        // 3. Grouped EXL3 MCG GEMM for Gate + Up (mats = 2)
+        // 3. Grouped projection GEMM
         let sk_gu = Self::pick_sk(v.dims, rows, nexp_max, sc.max_sk);
-        assert!(2 * sk_gu * p * v.inter <= sc.z.len() / 4, "Exl3MoeScratch.z overflow (gate+up)");
+        assert!(mats * sk_gu * p * v.inter <= sc.z.len() / 4, "Exl3MoeScratch.z overflow (gate+up)");
         if compute {
             let mut x0 = sc.xg.ptr();
             let mut x1 = sc.xu.ptr();
-            let mut tp0 = v.gt_ptrs;
+            let mut tp0 = if single { v.ut_ptrs } else { v.gt_ptrs };
             let mut tp1 = v.ut_ptrs;
-            let mut k20 = v.k2_g;
+            let mut k20 = if single { v.k2_u } else { v.k2_g };
             let mut k21 = v.k2_u;
             let mut uids = sc.uids.ptr();
             let mut ucnt = sc.ucount.ptr();
@@ -775,7 +843,7 @@ impl Exl3MoeKernels {
             ];
             unsafe {
                 grouped_fn.launch(
-                    grid(v.inter, 2 * sk_gu * mt),
+                    grid(v.inter, mats * sk_gu * mt),
                     (128, 1, 1),
                     0,
                     stream,
@@ -784,8 +852,23 @@ impl Exl3MoeKernels {
             }
         }
 
-        // 4. Fused Gate+Up Epilogue: split-K sum -> FWHT128 -> *svh -> SwiGLU -> *suh_d -> FWHT128 -> Xd
-        if compute {
+        // 4. Finish the projection, activate, and rotate for the down GEMM.
+        if let ExpertPath::Relu2 { logical_inter } = path {
+            let (mut z, mut picks, mut sv, mut su, mut xd) =
+                (sc.z.ptr(), mapped_picks, v.svh_u, v.suh_d, sc.xd.ptr());
+            let (mut pairs, mut n, mut sk, mut experts, mut logical) =
+                (p as i32, v.inter as i32, sk_gu as i32, v.experts as i32, logical_inter as i32);
+            let mut args = [
+                (&raw mut z).cast(), (&raw mut picks).cast(), (&raw mut sv).cast(),
+                (&raw mut su).cast(), (&raw mut xd).cast(), (&raw mut pairs).cast(),
+                (&raw mut n).cast(), (&raw mut sk).cast(), (&raw mut experts).cast(),
+                (&raw mut logical).cast(),
+            ];
+            unsafe {
+                self.relu2_mask.launch((p as u32, (v.inter / 128) as u32, 1),
+                    (32, 1, 1), 0, stream, &mut args)?;
+            }
+        } else if compute {
             let mut z = sc.z.ptr();
             let mut pa = mapped_picks;
             let mut svg = v.svh_g;
@@ -825,7 +908,7 @@ impl Exl3MoeKernels {
             }
         }
 
-        // 5. Grouped EXL3 MCG GEMM for Down (mats = 1)
+        // 5. Grouped down projection (one matrix).
         let sk_d = Self::pick_sk(v.inter, rows, nexp_max, sc.max_sk);
         assert!(sk_d * p * v.dims <= sc.z.len() / 4, "Exl3MoeScratch.z overflow (down)");
         if compute {
@@ -888,7 +971,7 @@ impl Exl3MoeKernels {
             let mut exp_i = v.experts as i32;
             let mut slots_i = slots as i32;
             let mut acc_i: i32 = if accum_out { 1 } else { 0 };
-            if let Some((mut rsq, mut rord)) = reap_ptrs {
+            if let ExpertPath::GatedReap(mut rsq, mut rord) = path {
                 let mut args: [*mut c_void; 14] = [
                     &mut z as *mut _ as *mut c_void,
                     &mut pa as *mut _ as *mut c_void,
@@ -1862,6 +1945,177 @@ mod tests {
                     "row {r}: {actual} vs {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gpu_exl3_relu2_resident_fp64() {
+        use crate::nemotron_h_ops::test_device::{read, timing, upload};
+        use m3tis_format::exl3_ref::{decode_exl3_tile_16x16, f16_to_f32, fwht128_scaled};
+
+        // Decode the exact MUL1 values once. Keep both basis changes, matvecs,
+        // activation and the final weighted sum in f64 throughout the reference.
+        let decode = |bytes: &[u8], k2: usize| -> Vec<[f32; 256]> {
+            bytes
+                .chunks_exact(16 * k2)
+                .map(|tile| {
+                    let words: Vec<_> =
+                        tile.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+                    decode_exl3_tile_16x16(&words, k2, Exl3Codebook::Mul1)
+                })
+                .collect()
+        };
+        let matvec = |x: &[f64], tiles: &[[f32; 256]], su: &[u16], sv: &[u16]| {
+            let mut h: Vec<_> = x.iter().zip(su).map(|(&x, &w)| x * f16_to_f32(w) as f64).collect();
+            fwht128_scaled(&mut h);
+            let mut y = vec![0f64; sv.len()];
+            for (ki, stripe) in tiles.chunks_exact(sv.len() / 16).enumerate() {
+                for (tile, dst) in stripe.iter().zip(y.chunks_exact_mut(16)) {
+                    for (r, line) in tile.chunks_exact(16).enumerate() {
+                        for (v, &a) in dst.iter_mut().zip(line) {
+                            *v += h[ki * 16 + r] * a as f64;
+                        }
+                    }
+                }
+            }
+            fwht128_scaled(&mut y);
+            for (v, &w) in y.iter_mut().zip(sv) {
+                *v *= f16_to_f32(w) as f64;
+            }
+            y
+        };
+
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.stream().unwrap();
+        let kernels = Exl3MoeKernels::load(&ctx).unwrap();
+        let (dims, inter, slots) = (256, 1920, 3);
+        let up = [7i32, 8, 10];
+        let down = [10i32, 7, 8];
+        let mut devices = Vec::new();
+        let mut matrices = Vec::new();
+        for (i, k2) in up.into_iter().chain(down).enumerate() {
+            let (k, n) = if i < slots { (dims, inter) } else { (inter, dims) };
+            let t = gen_trellis(430 + i as u64 * 13, k / 16, n / 16, k2 as usize);
+            devices.push(upload(&ctx, &s, &t));
+            matrices.push(decode(&t, k2 as usize));
+        }
+        let tables = upload(&ctx, &s, &devices.iter().map(DeviceBuf::ptr).collect::<Vec<_>>());
+        let ku = upload(&ctx, &s, &up);
+        let kd = upload(&ctx, &s, &down);
+        let scales = |n, offset| (0..slots * n).map(|i| make_f16_scale(i + offset)).collect::<Vec<_>>();
+        let su = scales(dims, 1);
+        let sv = scales(inter, 2);
+        let du = scales(inter, 0);
+        let dv = scales(dims, 2);
+        let suh_u = upload(&ctx, &s, &su);
+        let svh_u = upload(&ctx, &s, &sv);
+        let suh_d = upload(&ctx, &s, &du);
+        let svh_d = upload(&ctx, &s, &dv);
+        let v = Exl3ExpertsView {
+            gt_ptrs: 0,
+            ut_ptrs: tables.ptr(),
+            dt_ptrs: tables.at(slots * 8),
+            k2_g: 0,
+            k2_u: ku.ptr(),
+            k2_d: kd.ptr(),
+            suh_g: 0,
+            svh_g: 0,
+            suh_u: suh_u.ptr(),
+            svh_u: svh_u.ptr(),
+            suh_d: suh_d.ptr(),
+            svh_d: svh_d.ptr(),
+            experts: slots,
+            dims,
+            inter,
+            swiglu_limit: 0.1,
+            up_limit: 0.1,
+            act_mode: 0,
+            codebook: Codebook::Mul1,
+        };
+        let sc = Exl3MoeScratch::alloc(&ctx, 128, slots, dims, inter, 4).unwrap();
+        for (rows, logical) in [(1, Some(1856)), (4, Some(1856)), (8, None), (32, Some(1856)), (128, Some(1856))] {
+            let stride = dims + 16;
+            let input: Vec<_> =
+                (0..rows * stride).map(|i| f32_to_bf16(((i * 71 + 43) % 317) as f32 / 80. - 2.)).collect();
+            let picks: Vec<_> = (0..rows * slots).map(|i| ((i + i / slots) % slots) as i32).collect();
+            let weights: Vec<_> = [0.45f32, 0.87, 1.18].into_iter().cycle().take(rows * slots).collect();
+            let x = upload(&ctx, &s, &input);
+            let ids = upload(&ctx, &s, &picks);
+            let wt = upload(&ctx, &s, &weights);
+            let out = ctx.alloc_device(rows * dims * 4).unwrap();
+            let run = || {
+                kernels
+                    .run_moe_relu2_resident(
+                        &s,
+                        &v,
+                        &sc,
+                        x.ptr(),
+                        stride,
+                        InputDType::Bf16,
+                        ids.ptr(),
+                        wt.ptr(),
+                        out.ptr(),
+                        rows,
+                        slots,
+                        logical,
+                    )
+                    .unwrap()
+            };
+            run();
+            let got = read::<f32>(&s, &out);
+            if rows <= 8 {
+                s.begin_capture().unwrap();
+                run();
+                let graph = s.end_capture_instantiate().unwrap();
+                s.memset_d32_async(out.ptr(), 0x7fc00000, rows * dims).unwrap();
+                graph.launch(&s).unwrap();
+                assert_eq!(read::<f32>(&s, &out), got);
+                // Replay with new device picks and compare with an uncaptured launch.
+                let mut shifted = picks.clone();
+                for id in &mut shifted {
+                    *id = (*id + 1) % slots as i32;
+                }
+                let alt = upload(&ctx, &s, &shifted);
+                s.dtod_async(ids.ptr(), alt.ptr(), ids.len()).unwrap();
+                graph.launch(&s).unwrap();
+                let replay = read::<f32>(&s, &out);
+                run();
+                assert_ne!(got, replay);
+                assert_eq!(read::<f32>(&s, &out), replay);
+            }
+            let mut expected = vec![0.; rows * dims];
+            for r in 0..rows {
+                let x: Vec<_> = input[r * stride..r * stride + dims]
+                    .iter()
+                    .map(|&u| f32::from_bits((u as u32) << 16) as f64)
+                    .collect();
+                for j in r * slots..(r + 1) * slots {
+                    let e = picks[j] as usize;
+                    let h = e * dims..(e + 1) * dims;
+                    let m = e * inter..(e + 1) * inter;
+                    let mut y = matvec(&x, &matrices[e], &su[h.clone()], &sv[m.clone()]);
+                    for (col, u) in y.iter_mut().enumerate() {
+                        *u = if col < logical.unwrap_or(inter) { u.max(0.).powi(2) } else { 0. };
+                    }
+                    let z = matvec(&y, &matrices[slots + e], &du[m], &dv[h]);
+                    for (i, v) in z.into_iter().enumerate() {
+                        expected[r * dims + i] += v * weights[j] as f64;
+                    }
+                }
+            }
+            let (mut aa, mut ab, mut bb, mut err) = (0., 0., 0., 0.);
+            for (&a, &b) in got.iter().zip(&expected) {
+                let a = a as f64;
+                aa += a * a;
+                ab += a * b;
+                bb += b * b;
+                err += (a - b).powi(2);
+            }
+            let cos = ab / (aa * bb).sqrt();
+            let rel = (err / bb).sqrt();
+            println!("EXL3 ReLU2 rows={rows} k2={up:?} logical={logical:?} cos={cos:.9} rel_l2={rel:.8}");
+            assert!(cos >= 0.99995 && rel < 0.005);
+            timing(&s, &format!("EXL3 ReLU2 256x1920 rows={rows}"), 8, run);
         }
     }
 

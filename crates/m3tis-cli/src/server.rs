@@ -12,7 +12,8 @@ use m3tis_cache::PoolStats;
 use m3tis_format::chat::{
     ernie55, format_ernie55_messages_segments_with_spans, format_glm53_messages_with_spans,
     format_inkling2_messages_segments_with_spans, format_mistral5_messages_segments_with_spans,
-    format_muse_glimmer_messages_segments_with_spans, format_qwen35_messages_segments_with_spans,
+    format_muse_glimmer_messages_segments_with_spans, format_nemotron_h_messages_segments_with_spans,
+    format_qwen35_messages_segments_with_spans,
     format_qwen38_messages_segments_with_spans, format_qwen4_messages_segments_with_spans,
     parse_ernie55_tools, parse_openai_message_content, parse_openai_tools,
     parse_openai_tools_ernie55, parse_tool_call_args_kv, ControlTag, Ernie55StreamParser,
@@ -721,6 +722,9 @@ fn render_chat_segments_with_spans(
             enable_thinking,
             reasoning_effort,
         ),
+        ChatTemplateKind::NemotronH => {
+            format_nemotron_h_messages_segments_with_spans(messages, tools, enable_thinking)
+        }
     }
 }
 
@@ -2170,6 +2174,14 @@ impl ControlIds {
     fn for_template(template: ChatTemplateKind, tokenizer: &BpeTokenizer) -> Option<Self> {
         let (marker, turn_ends): (fn(ControlTag) -> &'static str, _) = match template {
             ChatTemplateKind::ChatMlQwen4 => (ControlTag::as_str, [None; 3]),
+            ChatTemplateKind::NemotronH => (
+                ControlTag::as_str,
+                [
+                    tokenizer.token_id("<|im_end|>").or(Some(11)),
+                    tokenizer.token_id("</s>").or(Some(2)),
+                    None,
+                ],
+            ),
             ChatTemplateKind::Ernie55 => (
                 Ernie55StreamParser::marker,
                 [ernie55::END, ernie55::MASK, ernie55::START].map(|m| tokenizer.token_id(m)),
@@ -2288,11 +2300,17 @@ impl ChoiceDecoder {
         let is_ernie55 = chat_template == ChatTemplateKind::Ernie55;
         let is_mistral5 = chat_template == ChatTemplateKind::Mistral5;
         let is_muse = chat_template == ChatTemplateKind::MuseGlimmer;
+        let is_nemotron_h = chat_template == ChatTemplateKind::NemotronH;
         Self {
             dec: StreamDecoder::new(),
             matcher: StopMatcher::new(stop_seqs),
-            glm_parser: (!is_inkling2 && !is_ernie55 && !is_mistral5 && !is_muse)
-                .then(|| Glm53StreamParser::new(enable_thinking, tools, call_prefix)),
+            glm_parser: (!is_inkling2 && !is_ernie55 && !is_mistral5 && !is_muse).then(|| {
+                if is_nemotron_h {
+                    Glm53StreamParser::new_nemotron_h(enable_thinking, tools, call_prefix)
+                } else {
+                    Glm53StreamParser::new(enable_thinking, tools, call_prefix)
+                }
+            }),
             ink_parser: is_inkling2.then(|| Inkling2StreamParser::new(call_prefix)),
             ernie_parser: is_ernie55
                 .then(|| Ernie55StreamParser::new(enable_thinking, tools, call_prefix)),
@@ -4560,6 +4578,89 @@ mod tests {
         }
         assert_eq!(reasoning, "plan");
         assert_eq!(content, "The text <think> is literal.");
+
+        // 1b. NemotronH ChoiceDecoder handles <think>, XML <tool_call> with Python True/False/None
+        //     arguments, suppresses structural \n before/between/after tool calls, and stops on [2, 11].
+        let dir2 = std::env::temp_dir().join(format!("m3tis_nh_dec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let nh_tok_json = r#"{
+            "model": {
+                "vocab": {
+                    "plan": 0,
+                    "\n<function=get_weather>\n<parameter=city>\nTrue\n</parameter>\n<parameter=flag>\nTrue\n</parameter>\n<parameter=opt>\nNone\n</parameter>\n<parameter=neg>\nFalse\n</parameter>\n</function>\n": 1,
+                    "\n": 3,
+                    "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n": 4
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 2, "content": "</s>", "special": true},
+                {"id": 10, "content": "<|im_start|>", "special": true},
+                {"id": 11, "content": "<|im_end|>", "special": true},
+                {"id": 12, "content": "<think>", "special": false},
+                {"id": 13, "content": "</think>", "special": false},
+                {"id": 14, "content": "<tool_call>", "special": false},
+                {"id": 15, "content": "</tool_call>", "special": false}
+            ]
+        }"#;
+        std::fs::write(dir2.join("tokenizer.json"), nh_tok_json).unwrap();
+        let nh_tok = BpeTokenizer::from_path(&dir2).unwrap();
+        let _ = std::fs::remove_dir_all(&dir2);
+        let nh_tools = parse_openai_tools(Some(
+            &parse_json(
+                br#"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"flag":{"type":"boolean"},"opt":{"type":["integer","null"]},"neg":{"type":"boolean"}}}}}]"#,
+            )
+            .unwrap(),
+        ));
+        let mut nh_dec = ChoiceDecoder::new(
+            ChatTemplateKind::NemotronH,
+            &nh_tok,
+            true,
+            &nh_tools,
+            Vec::new(),
+            "call_nh",
+        );
+        let mut nh_r = String::new();
+        let mut nh_calls = Vec::new();
+        // Includes structural "\n" (id 3) before, between, and after tool calls — none may leak as Content!
+        for tid in [0, 13, 3, 14, 1, 15, 3, 14, 4, 15, 3] {
+            let (deltas, hit_stop) = nh_dec.push_token(&nh_tok, tid);
+            assert!(!hit_stop);
+            for d in deltas {
+                match d {
+                    StreamDelta::Reasoning(s) => nh_r.push_str(&s),
+                    StreamDelta::ToolCall(tc) => nh_calls.push(tc),
+                    StreamDelta::Content(s) => panic!("unexpected content: {s:?}"),
+                }
+            }
+        }
+        let (end_deltas, stopped_11) = nh_dec.push_token(&nh_tok, 11);
+        assert!(stopped_11 && nh_dec.turn_ended);
+        assert!(end_deltas.is_empty());
+        for d in nh_dec.finish() {
+            if let StreamDelta::Content(s) = d {
+                panic!("unexpected trailing content after tool calls: {s:?}");
+            }
+        }
+        assert_eq!(nh_r, "plan");
+        assert_eq!(nh_calls.len(), 2);
+        assert_eq!(nh_calls[0].name, "get_weather");
+        assert_eq!(
+            nh_calls[0].arguments_json,
+            r#"{"city":"True","flag":true,"opt":null,"neg":false}"#
+        );
+        assert_eq!(nh_calls[1].arguments_json, r#"{"city":"Paris"}"#);
+        let mut nh_dec2 = ChoiceDecoder::new(
+            ChatTemplateKind::NemotronH,
+            &nh_tok,
+            true,
+            &[],
+            Vec::new(),
+            "call_nh",
+        );
+        let (_, stopped_2) = nh_dec2.push_token(&nh_tok, 2);
+        assert!(stopped_2 && nh_dec2.turn_ended);
 
         // 2. Starting in Content (`enable_thinking=false`): ordinary BPE tokens spelling
         //    `"The text <think> is literal."` stay completely in content.

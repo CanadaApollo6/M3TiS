@@ -1827,3 +1827,41 @@ __global__ void m3tis_exl3_down_combine_cols(
 }
 
 } // extern "C"
+
+// Single-up expert. Mask in the original channel basis, before the down
+// rotation mixes padded channels with real ones in the last FWHT block.
+extern "C" __global__ void m3tis_exl3_relu2_mask(
+    const float* __restrict__ z,
+    const int32_t* __restrict__ pick,
+    const half* __restrict__ svh_u,
+    const half* __restrict__ suh_d,
+    half* __restrict__ xd,
+    int32_t P, int32_t N, int32_t sk, int32_t experts, int32_t logical_inter
+) {
+    const int p = blockIdx.x;
+    const int e = pick[p];
+    if (e < 0 || e >= experts) return;
+    const int lane = threadIdx.x;
+    const int col = blockIdx.y * 128 + 4 * lane;
+    float v[4] = {};
+    for (int s = 0; s < sk; ++s) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            v[j] += z[((size_t)s * P + p) * N + col + j];
+    }
+    m3tis_exl3::fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (col + j < logical_inter) {
+            const size_t i = (size_t)e * N + col + j;
+            float u = fmaxf(0.f, v[j] * m3tis_exl3::HAD_SCALE * __half2float(svh_u[i]));
+            v[j] = u * u * __half2float(suh_d[i]);
+        } else {
+            v[j] = 0.f;
+        }
+    }
+    m3tis_exl3::fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        xd[(size_t)p * N + col + j] = __float2half_rn(v[j] * m3tis_exl3::HAD_SCALE);
+}

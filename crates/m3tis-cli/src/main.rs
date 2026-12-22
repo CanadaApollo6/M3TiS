@@ -26,9 +26,10 @@ use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig};
 use m3tis_cuda::{CudaContext, RouterRemapKernels};
 use m3tis_format::chat::{
-    format_inkling2_messages, format_inkling2_messages_segments, format_qwen35_messages,
-    format_qwen35_messages_segments, format_qwen38_messages, format_qwen38_messages_segments,
-    format_qwen4_messages_segments, ChatContentPart, RichChatMessage,
+    format_inkling2_messages, format_inkling2_messages_segments, format_nemotron_h_messages_segments,
+    format_qwen35_messages, format_qwen35_messages_segments, format_qwen38_messages,
+    format_qwen38_messages_segments, format_qwen4_messages_segments, ChatContentPart,
+    RichChatMessage,
 };
 use m3tis_format::exl3_ref::{f32_to_bf16, reference_exl3_expert_mlp};
 use m3tis_format::image::{decode_image_file, DecodedImage};
@@ -1427,6 +1428,20 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 None,
             )?;
             server::tokenize_prompt_segments(tok, &segs, &[], 0).0
+        } else if arch.default_chat_template() == ChatTemplateKind::NemotronH {
+            let segs = format_nemotron_h_messages_segments(
+                &[RichChatMessage {
+                    role: "user".to_string(),
+                    content: prompt_text.clone(),
+                    content_parts: vec![],
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }],
+                &[],
+                thinking,
+            )?;
+            server::tokenize_prompt_segments(tok, &segs, &[], 0).0
         } else {
             let formatted = match arch.default_chat_template() {
                 ChatTemplateKind::Glm5 => tok.format_glm53_chat(
@@ -1475,7 +1490,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                     thinking,
                     None,
                 ),
-                ChatTemplateKind::ChatMlQwen4 => unreachable!(),
+                ChatTemplateKind::ChatMlQwen4 | ChatTemplateKind::NemotronH => unreachable!(),
                 ChatTemplateKind::Ernie55 => {
                     use m3tis_format::chat::{format_ernie55_messages_segments, PromptSegment};
                     let segs = format_ernie55_messages_segments(
@@ -1629,7 +1644,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let warm_runs: usize = parse_flag(args, "--warm-runs", 1).max(1);
     let default_ram = match arch {
         ModelArch::Qwen4Exp => m3tis_models::qwen4_exp::default_ram_gib(),
-        ModelArch::Qwen4Moe | ModelArch::Inkling2 | ModelArch::MuseGlimmer => 0.0,
+        ModelArch::Qwen4Moe | ModelArch::Inkling2 | ModelArch::MuseGlimmer | ModelArch::NemotronH => 0.0,
         ModelArch::Ernie55 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
         ModelArch::Mistral5 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
         _ => 10.0,
@@ -1763,7 +1778,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ctx.name,
         free0 as f64 / (1u64 << 30) as f64,
         tot0 as f64 / (1u64 << 30) as f64,
-        if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if arch == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if arch == ModelArch::MuseGlimmer { "fq4" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
+        if arch == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if arch == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if arch == ModelArch::MuseGlimmer { "fq4" } else if arch == ModelArch::NemotronH { "exl3/bf16" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q3_moe { "q3-moe" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
         load_opts.pack_head_q4,
         if builtin_mtp { "MTP" } else if load_opts.solospec_dir.is_some() { "SoloSpec" } else if arch == ModelArch::Ernie55 && !no_drafter { "DSpark auto" } else if arch == ModelArch::Mistral5 && !no_drafter { "MTP auto" } else if arch == ModelArch::MuseGlimmer && !no_drafter && load_opts.drafter_dir.is_none() { "DFlash2 auto" } else if load_opts.drafter_dir.is_some() { "external" } else { "off" },
         if load_opts.drafter_dir.is_some() && load_opts.pack_drafter_q3 { "(q3)" } else { "" },
@@ -1910,7 +1925,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                         effort_ref,
                     )?
                 }
-                ChatTemplateKind::Glm5 | ChatTemplateKind::Ernie55 => {
+                ChatTemplateKind::Glm5 | ChatTemplateKind::Ernie55 | ChatTemplateKind::NemotronH => {
                     return Err("this model does not support image inputs".into());
                 }
             };
@@ -2807,7 +2822,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
             ls.prewarm_ram_loaded,
             ls.prewarm_secs,
             ls.dense_vram_mib,
-            if engine.arch() == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if engine.arch() == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if engine.arch() == ModelArch::MuseGlimmer { "fq4" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
+            if engine.arch() == ModelArch::Ernie55 { m3tis_models::ernie55::dense_format(&load_opts) } else if engine.arch() == ModelArch::Mistral5 { m3tis_models::mistral5::dense_format(&load_opts) } else if engine.arch() == ModelArch::MuseGlimmer { "fq4" } else if engine.arch() == ModelArch::NemotronH { "exl3/bf16" } else if load_opts.pack_dense_q3 { "q3" } else if load_opts.pack_dense_q4 { "q4" } else { "bf16" },
             ls.drafter_vram_mib,
             ls.expert_vram_mib,
             ls.vram_slots,
@@ -3169,6 +3184,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     | ModelArch::Ernie55
                     | ModelArch::Mistral5
                     | ModelArch::MuseGlimmer
+                    | ModelArch::NemotronH
                     | ModelArch::Qwen35Dense
                     | ModelArch::Qwen35Moe
                     | ModelArch::Qwen4Exp
