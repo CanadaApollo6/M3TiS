@@ -559,6 +559,13 @@ pub trait InferenceEngine {
         )
         .into())
     }
+    /// Capture per-layer latent inputs and routing decisions during prefill.
+    fn set_reap_trace_dir(&mut self, dir: Option<&Path>) -> Result<(), Box<dyn Error>> {
+        if dir.is_some() {
+            return Err(format!("REAP traces are unsupported on '{}'", self.arch().as_str()).into());
+        }
+        Ok(())
+    }
     /// Take the accumulated REAP calibration profile if calibration was enabled.
     fn take_reap_profile(&mut self) -> Option<m3tis_format::reap::ReapProfile> {
         None

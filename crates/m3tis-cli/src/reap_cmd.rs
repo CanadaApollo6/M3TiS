@@ -3,7 +3,10 @@
 //! Subcommands:
 //! - `m3tis reap calibrate <model|dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>`
 //! - `m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.25> [opts]`
+//! - `m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <fraction removed>`
 //! - `m3tis reap info <reap.bin> [--ratio <0.25> ...]`
+
+mod neurons;
 
 use crate::{parse_dense_exl3_mode, parse_weight_cache_opts, registry};
 use m3tis_cache::EvictionPolicy;
@@ -21,7 +24,7 @@ use std::time::Instant;
 
 const CALIBRATE_USAGE: &str = "\
 usage: m3tis reap calibrate <model|checkpoint_dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>
-       [--engram-dir <PATH>] [--max-tokens 32768] [--chunk 2048] [--ram-gib 12.0] [--vram-gib <f>]
+       [--traces-dir <dir>] [--engram-dir <PATH>] [--max-tokens 32768] [--chunk 2048] [--ram-gib 12.0] [--vram-gib <f>]
        [--prewarm] [--prewarm-ram] [--dense-exl3 | --no-dense-exl3]
        [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--force]";
 
@@ -42,20 +45,22 @@ usage: m3tis reap info <reap.bin> [--ratio <0.0..1.0>]
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     match args.first().map(String::as_str) {
         Some("calibrate") => cmd_calibrate(&args[1..]),
+        Some("prune-neurons") => neurons::run(&args[1..]),
         Some("prune") => cmd_prune(&args[1..]),
         Some("info") => cmd_info(&args[1..]),
         Some("--help" | "-h" | "help") | None => {
             eprintln!("REAP (Router-weighted Expert Activation Pruning) commands:");
             eprintln!("  {CALIBRATE_USAGE}");
             eprintln!("  {PRUNE_USAGE}");
+            eprintln!("  {}", neurons::USAGE);
             eprintln!("  {INFO_USAGE}");
             if args.is_empty() {
-                return Err("missing reap subcommand (expected calibrate, prune, or info)".into());
+                return Err("missing reap subcommand (expected calibrate, prune, prune-neurons, or info)".into());
             }
             Ok(())
         }
         Some(other) => Err(format!(
-            "unknown reap subcommand '{other}' (expected calibrate, prune, or info)"
+            "unknown reap subcommand '{other}' (expected calibrate, prune, prune-neurons, or info)"
         )
         .into()),
     }
@@ -169,6 +174,7 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
 }
 
 struct OwnedTempPath {
+    file: fs::File,
     path: PathBuf,
     armed: bool,
 }
@@ -186,9 +192,9 @@ impl OwnedTempPath {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         for attempt in 0u64..4096 {
-            let cand = parent.join(format!(".{name}.tmp.{pid}.{attempt}"));
+            let cand = parent.join(format!(".{name}.{pid}.{attempt}.partial"));
             match fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
-                Ok(_f) => return Ok(Self { path: cand, armed: true }),
+                Ok(file) => return Ok(Self { file, path: cand, armed: true }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     return Err(format!("failed to create temp file {}: {e}", cand.display()).into())
@@ -202,22 +208,24 @@ impl OwnedTempPath {
         &self.path
     }
 
-    fn persist(mut self, dst: &Path, force: bool) -> Result<(), Box<dyn Error>> {
-        if force {
-            fs::rename(&self.path, dst)?;
-        } else {
-            fs::hard_link(&self.path, dst).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    format!(
-                        "output {} already exists (pass --force to overwrite)",
-                        dst.display()
-                    )
-                } else {
-                    format!("failed to publish {}: {e}", dst.display())
-                }
-            })?;
-            let _ = fs::remove_file(&self.path);
+    fn still_owned(&self) -> bool {
+        match (self.file.metadata(), fs::symlink_metadata(&self.path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
         }
+    }
+
+    fn persist(mut self, dst: &Path, force: bool) -> Result<(), Box<dyn Error>> {
+        if !self.still_owned() {
+            return Err("temporary REAP output was replaced during processing".into());
+        }
+        crate::exl3_pack::publish(&self.path, dst, force).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("output {} already exists (pass --force to overwrite)", dst.display())
+            } else {
+                format!("failed to publish {}: {e}", dst.display())
+            }
+        })?;
         self.armed = false;
         Ok(())
     }
@@ -225,7 +233,7 @@ impl OwnedTempPath {
 
 impl Drop for OwnedTempPath {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed && self.still_owned() {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -299,6 +307,7 @@ fn print_profile_summary(profile: &ReapProfile, metric: ReapMetric) {
 
 #[derive(Debug)]
 struct CalibrateArgs {
+    traces_dir: Option<PathBuf>,
     engram_dir: Option<PathBuf>,
     model_args: Vec<String>,
     corpus_paths: Vec<PathBuf>,
@@ -313,6 +322,7 @@ struct CalibrateArgs {
 }
 
 fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>> {
+    let mut traces_dir = None;
     let mut engram_dir = None;
     let mut model_args = Vec::new();
     let mut corpus_paths = Vec::new();
@@ -329,6 +339,13 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
     while i < args.len() {
         let a = args[i].as_str();
         match a {
+            "--traces-dir" => {
+                let p = next_val(args, &mut i, a, CALIBRATE_USAGE)?;
+                if p.trim().is_empty() {
+                    return Err("empty path for --traces-dir".into());
+                }
+                traces_dir = Some(PathBuf::from(p));
+            }
             "--corpus" => {
                 let p = next_val(args, &mut i, "--corpus", CALIBRATE_USAGE)?;
                 if p.trim().is_empty() {
@@ -422,6 +439,7 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
     }
 
     Ok(CalibrateArgs {
+        traces_dir,
         engram_dir,
         model_args,
         corpus_paths,
@@ -434,6 +452,54 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
         prewarm_ram,
         force,
     })
+}
+
+fn prepare_trace_dir(
+    dir: &Path,
+    pack: &Path,
+    corpus: &[PathBuf],
+    profile: &Path,
+    force: bool,
+) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(dir)?;
+    let is_trace = |path: &Path| path.file_name().is_some_and(|name| {
+        let bytes = name.as_encoded_bytes();
+        bytes.starts_with(b"layer_")
+            && bytes.ends_with(b".bin")
+            && bytes.len() > b"layer_.bin".len()
+            && bytes[b"layer_".len()..bytes.len() - b".bin".len()]
+                .iter()
+                .all(u8::is_ascii_digit)
+    });
+    let parent = profile.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if paths_refer_to_same_file(dir, profile)
+        || (is_trace(profile) && paths_refer_to_same_file(parent, dir))
+    {
+        return Err("REAP profile would overlap the trace output".into());
+    }
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !is_trace(&path) {
+            continue;
+        }
+        if !force {
+            return Err(format!("trace {} already exists (pass --force to replace traces)", path.display()).into());
+        }
+        if !entry.file_type()?.is_file() || paths_refer_to_same_file(&path, pack)
+            || paths_refer_to_same_file(&path, profile)
+            || corpus.iter().any(|p| paths_refer_to_same_file(&path, p))
+        {
+            return Err(format!("refusing to remove non-file or aliased trace {}", path.display()).into());
+        }
+        stale.push(path);
+    }
+    for path in stale {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -460,6 +526,18 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
         .into());
     }
 
+    let arch = m3tis_models::engine::detect_model_arch(&ckpt_dir)?;
+    if let Some(dir) = &parsed.traces_dir {
+        if arch != m3tis_models::engine::ModelArch::Mistral5 {
+            return Err(format!(
+                "--traces-dir is currently supported only for Mistral 5 checkpoints (found {})",
+                arch.as_str()
+            )
+            .into());
+        }
+        prepare_trace_dir(dir, &pack_path, &parsed.corpus_paths, &parsed.out_path, parsed.force)?;
+    }
+
     let tokenizer = BpeTokenizer::from_path(&ckpt_dir)?;
     let mut all_tokens: Vec<i32> = Vec::new();
     for path in &parsed.corpus_paths {
@@ -476,9 +554,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
         return Err("calibration corpus produced 0 tokens".into());
     }
 
-    let max_ctx = if m3tis_models::engine::detect_model_arch(&ckpt_dir)?
-        == m3tis_models::engine::ModelArch::DeepseekV4
-    {
+    let max_ctx = if arch == m3tis_models::engine::ModelArch::DeepseekV4 {
         let cfg = m3tis_models::deepseek_v4::DeepseekV4Config::parse(&fs::read(
             ckpt_dir.join("config.json"),
         )?)?;
@@ -536,9 +612,12 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
     );
 
     engine.set_reap_calibration(true)?;
+    if let Some(dir) = &parsed.traces_dir {
+        engine.set_reap_trace_dir(Some(dir))?;
+    }
     let t_cal = Instant::now();
     let mut done_tokens = 0usize;
-    for (ci, chunk) in chunks.iter().enumerate() {
+    let calibration: Result<(), Box<dyn Error>> = chunks.iter().enumerate().try_for_each(|(ci, chunk)| {
         let req = GenerateRequest {
             prompt_tokens: chunk,
             max_tokens: 0,
@@ -565,7 +644,10 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
             all_tokens.len(),
             done_tokens as f64 / dt,
         );
-    }
+        Ok(())
+    });
+    engine.set_reap_trace_dir(None)?;
+    calibration?;
 
     let profile = engine
         .take_reap_profile()
@@ -1073,13 +1155,17 @@ mod tests {
         assert_eq!(fs::metadata(&reap_bin).unwrap().len(), prof_len_before);
 
         // S7: pre-existing colliding temp file is never deleted by OwnedTempPath.
-        let decoys = dir.0.join(format!(".fresh_out.m3tis.tmp.{}.0", std::process::id()));
+        let decoys = dir.0.join(format!(".fresh_out.m3tis.{}.0.partial", std::process::id()));
         fs::write(&decoys, b"keep-me").unwrap();
         let fresh_out = dir.0.join("fresh_out.m3tis");
         {
             let tmp = OwnedTempPath::create_sibling(&fresh_out).unwrap();
             assert_ne!(tmp.path(), decoys);
-            // Drop without persist -> cleans only the newly created .1 file, never decoy .0!
+            let replaced = tmp.path().to_owned();
+            fs::remove_file(&replaced).unwrap();
+            fs::write(&replaced, b"other-run").unwrap();
+            assert!(tmp.persist(&fresh_out, true).is_err());
+            assert_eq!(fs::read(&replaced).unwrap(), b"other-run");
         }
         assert_eq!(fs::read(&decoys).unwrap(), b"keep-me");
 

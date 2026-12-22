@@ -72,6 +72,10 @@ fn main() {
         std::process::exit(2);
     }
     let res = match args.get(1).map_or("pick", String::as_str) {
+        "--help" | "-h" => {
+            print_usage();
+            Ok(())
+        }
         "tool" => m3tis_acp::run_tool_cli(&args[2..]),
         "acp" => cmd_acp(&args[2..]),
         "pick" => launcher::run(args.get(2..).unwrap_or(&[])),
@@ -151,7 +155,9 @@ fn print_usage() {
     eprintln!("      [--spec 4] [--lookahead 1] [--residency-bias 0.0] [--nvme-budget 0] [--nvme-mass 0.0] [--nvme-prune-prob 0.0]");
     eprintln!("      [--max-drafts 7] [--draft-conf 0.7] [--batch 1..=8] [--temp 0.0] [--suffixes \"a|b\"] [--warm-runs 1] [--save-zipf <path>]");
     eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30] [--dense-prefix 0] [--protect-address-layers | --no-protect-address-layers] [--force]");
-    eprintln!("  m3tis reap <calibrate|prune|info> ...  (Cerebras REAP calibration-based structural MoE expert pruning)");
+    eprintln!("  m3tis reap <calibrate|prune|prune-neurons|info> ...  (REAP expert pruning and Mistral 5 REAP++ neuron pruning)");
+    eprintln!("  m3tis reap calibrate <model> --corpus <file> --out <profile> [--traces-dir <dir>]");
+    eprintln!("  m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <fraction removed>");
 }
 
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {

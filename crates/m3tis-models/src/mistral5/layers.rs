@@ -713,7 +713,8 @@ impl Mistral5Engine {
             let skip_final_ffn = skip_unused_final_ffn
                 && !compute_logits
                 && layer_idx + 1 == n_layers
-                && self.reap_profile.is_none();
+                && self.reap_profile.is_none()
+                && self.reap_traces.is_none();
             // Attention norm: normed_attn = rmsnorm(mtp_res, attn_norm)
             {
                 let mtp_w = self.weights.mtp.as_ref().unwrap();
@@ -3002,6 +3003,7 @@ impl Mistral5Engine {
             base,
             rows,
             tags,
+            weights,
             latent_in,
             latent_out,
             expert_mid,
@@ -3059,6 +3061,7 @@ impl Mistral5Engine {
             base,
             rows,
             tags,
+            weights,
             bufs.latent_in.ptr(),
             bufs.latent_out.ptr(),
             expert_mid,
@@ -3076,6 +3079,7 @@ impl Mistral5Engine {
         base: usize,
         rows: usize,
         tags: &[i32],
+        weights: &[f32],
         latent_in: CuDevicePtr,
         latent_out: CuDevicePtr,
         expert_mid: CuDevicePtr,
@@ -3086,6 +3090,23 @@ impl Mistral5Engine {
     ) -> Result<()> {
         let topk = self.cfg.num_experts_per_tok;
         let lat = self.cfg.expert_latent_dim;
+
+        if let Some(traces) = &mut self.reap_traces {
+            let layer = base / self.cfg.num_experts;
+            let mut x = vec![0u16; rows * lat];
+            unsafe {
+                self.stream.dtoh_async(x.as_mut_ptr().cast(), latent_in, x.len() * 2)?;
+            }
+            self.stream.synchronize()?;
+            let file = match traces.files.entry(layer) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let path = traces.dir.join(format!("layer_{layer:02}.bin"));
+                    e.insert(std::fs::File::create_new(path)?)
+                }
+            };
+            m3tis_format::reap::write_trace_frame(file, layer, lat, topk, &x, tags, weights)?;
+        }
 
         let n_routes = plan.tokens.len();
         let reap_active = self.reap_profile.is_some() && n_routes > 0;

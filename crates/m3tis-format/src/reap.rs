@@ -827,3 +827,269 @@ mod tests {
         assert_eq!(plan64.per_layer_live[63], 16, "skipped L63 stays intact");
     }
 }
+
+/// Greedy global allocation. Returns actual neuron counts, indexed by layer and expert.
+/// The scale is the sum of squared full outputs for the layer (1 disables RelNorm).
+pub fn allocate_ragged_widths(
+    err_curves: &[Vec<Vec<f64>>],
+    layer_scales: &[f64],
+    widths: &[usize],
+    min_width: usize,
+    target_mean_width: f64,
+) -> Result<Vec<Vec<usize>>, String> {
+    use std::cmp::{Ordering, Reverse};
+    use std::collections::BinaryHeap;
+
+    #[derive(PartialEq, PartialOrd)]
+    struct Rate(f64);
+    impl Eq for Rate {}
+    impl Ord for Rate {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.partial_cmp(other).unwrap() // finite by construction
+        }
+    }
+
+    if widths.iter().any(|w| *w == 0 || w % 32 != 0)
+        || widths.windows(2).any(|w| w[0] >= w[1])
+        || !target_mean_width.is_finite()
+        || target_mean_width < 0.0
+    {
+        return Err(
+            "expected increasing positive widths divisible by 32 and a finite nonnegative target"
+                .into(),
+        );
+    }
+    let start = widths
+        .binary_search(&min_width)
+        .map_err(|_| "min_width missing from widths")?;
+    let experts = err_curves.first().map_or(0, Vec::len);
+    if experts == 0
+        || err_curves.len() != layer_scales.len()
+        || layer_scales.iter().any(|s| !s.is_finite() || *s < 0.0)
+        || err_curves.iter().any(|layer| {
+            layer.len() != experts
+                || layer.iter().any(|curve| {
+                    curve.len() != widths.len() || curve.iter().any(|v| !v.is_finite() || *v < 0.0)
+                })
+        })
+    {
+        return Err("invalid error curve dimensions, errors or layer scales".into());
+    }
+    let count = err_curves
+        .len()
+        .checked_mul(experts)
+        .ok_or("expert count overflow")?;
+    let floor = count
+        .checked_mul(min_width)
+        .ok_or("width budget overflow")?;
+    let mut budget =
+        ((count as f64 * target_mean_width).round_ties_even() as usize).saturating_sub(floor);
+    let mut chosen = vec![vec![start; experts]; err_curves.len()];
+    let mut heap = BinaryHeap::new();
+    let candidate = |l: usize, e: usize, i: usize| -> Result<_, String> {
+        let scale = layer_scales[l].max(1e-12);
+        let curve = &err_curves[l][e];
+        let mut best = None;
+        for j in i + 1..widths.len() {
+            let rate = (curve[i] / scale - curve[j] / scale) / (widths[j] - widths[i]) as f64;
+            if !rate.is_finite() {
+                return Err("non-finite normalized marginal gain".into());
+            }
+            best = best.max(Some((Rate(rate), Reverse((l, e, j)))));
+        }
+        Ok(best)
+    };
+    for l in 0..err_curves.len() {
+        for e in 0..experts {
+            if let Some(step) = candidate(l, e, start)? {
+                heap.push(step);
+            }
+        }
+    }
+    while budget > 0 {
+        let Some((_, Reverse((l, e, mut j)))) = heap.pop() else {
+            break;
+        };
+        let i = chosen[l][e];
+        if widths[j] - widths[i] > budget {
+            j = i + 1; // reference takes the immediate step if the lookahead cannot fit
+        }
+        let cost = widths[j] - widths[i];
+        if cost <= budget {
+            budget -= cost;
+            chosen[l][e] = j;
+            if let Some(step) = candidate(l, e, j)? {
+                heap.push(step);
+            }
+        }
+    }
+    for i in chosen.iter_mut().flatten() {
+        *i = widths[*i];
+    }
+    Ok(chosen)
+}
+
+/// Consecutive frames for one pack layer, concatenated in prefill order.
+#[derive(Debug, Default, PartialEq)]
+pub struct ReapTrace {
+    pub lat: usize,
+    pub topk: usize,
+    pub latent_in: Vec<u16>,
+    pub tags: Vec<i32>,
+    pub weights: Vec<f32>,
+}
+
+fn invalid_trace(reason: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("invalid REAP trace: {reason}"),
+    )
+}
+
+pub fn write_trace_frame(
+    out: &mut impl Write,
+    pack_layer: usize,
+    lat: usize,
+    topk: usize,
+    latent_in: &[u16],
+    tags: &[i32],
+    weights: &[f32],
+) -> io::Result<()> {
+    if lat == 0
+        || topk == 0
+        || latent_in.is_empty()
+        || latent_in.len() % lat != 0
+        || (latent_in.len() / lat).checked_mul(topk) != Some(tags.len())
+        || weights.len() != tags.len()
+    {
+        return Err(invalid_trace("frame dimensions"));
+    }
+    let dims = [latent_in.len() / lat, lat, topk, pack_layer];
+    if dims.iter().any(|&v| v > u32::MAX as usize) {
+        return Err(invalid_trace("header overflow"));
+    }
+    let mut w = BufWriter::new(out);
+    for v in dims {
+        w.write_all(&(v as u32).to_le_bytes())?;
+    }
+    for v in latent_in {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    for v in tags {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    for v in weights {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    w.flush()
+}
+
+impl ReapTrace {
+    pub fn read(mut bytes: &[u8], pack_layer: usize) -> io::Result<Self> {
+        let mut trace = Self::default();
+        while !bytes.is_empty() {
+            let (header, payload) = bytes
+                .split_at_checked(16)
+                .ok_or_else(|| invalid_trace("short header"))?;
+            let dim = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap()) as usize;
+            let (rows, lat, topk) = (dim(0), dim(4), dim(8));
+            if rows == 0
+                || lat == 0
+                || topk == 0
+                || dim(12) != pack_layer
+                || (trace.lat != 0 && (lat, topk) != (trace.lat, trace.topk))
+            {
+                return Err(invalid_trace("inconsistent dimensions or pack layer"));
+            }
+            trace.lat = lat;
+            trace.topk = topk;
+            let size = |n: usize, stride: usize| {
+                rows.checked_mul(n)
+                    .and_then(|v| v.checked_mul(stride))
+                    .ok_or_else(|| invalid_trace("frame length overflow"))
+            };
+            let short = || invalid_trace("short payload");
+            let (x, rest) = payload.split_at_checked(size(lat, 2)?).ok_or_else(short)?;
+            let (tags, rest) = rest.split_at_checked(size(topk, 4)?).ok_or_else(short)?;
+            let (weights, rest) = rest.split_at_checked(tags.len()).ok_or_else(short)?;
+            trace.latent_in.extend(
+                x.chunks_exact(2)
+                    .map(|b| u16::from_le_bytes(b.try_into().unwrap())),
+            );
+            trace.tags.extend(
+                tags.chunks_exact(4)
+                    .map(|b| i32::from_le_bytes(b.try_into().unwrap())),
+            );
+            trace.weights.extend(
+                weights
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap())),
+            );
+            bytes = rest;
+        }
+        if trace.lat == 0 {
+            return Err(invalid_trace("empty file"));
+        }
+        Ok(trace)
+    }
+}
+
+#[cfg(test)]
+mod ragged_tests {
+    use super::*;
+
+    #[test]
+    fn global_relnorm_lookahead_budget_and_ties() {
+        let curves = [vec![vec![20., 19., 0.]], vec![vec![6., 0., 0.]]];
+        let alloc = |scales: &[f64], target| {
+            allocate_ragged_widths(&curves, scales, &[32, 64, 96], 32, target).unwrap()
+        };
+        assert_eq!(alloc(&[1., 1.], 64.), [vec![96], vec![32]]);
+        assert_eq!(alloc(&[20., 6.], 64.), [vec![64], vec![64]]);
+        assert_eq!(alloc(&[1., 1.], 48.), [vec![64], vec![32]]);
+        let tied = vec![vec![vec![3., 2., 1.]; 2]; 2];
+        for _ in 0..4 {
+            let result = allocate_ragged_widths(&tied, &[1., 1.], &[32, 64, 96], 32, 56.).unwrap();
+            assert_eq!(result, [vec![96, 64], vec![32, 32]]);
+            assert_eq!(result.iter().flatten().sum::<usize>(), 224);
+        }
+        for widths in [[32, 32, 64], [32, 65, 96], [32, 96, 64], [64, 96, 128]] {
+            assert!(allocate_ragged_widths(&curves, &[1., 1.], &widths, 32, 64.).is_err());
+        }
+    }
+
+    #[test]
+    fn trace_frames_roundtrip_and_reject_corruption() {
+        let mut bytes = vec![];
+        for _ in 0..2 {
+            write_trace_frame(
+                &mut bytes,
+                3,
+                2,
+                1,
+                &[0x3f80, 0, 2, 3],
+                &[4, -1],
+                &[0.5, 0.],
+            )
+            .unwrap();
+        }
+        let t = ReapTrace::read(&bytes, 3).unwrap();
+        assert_eq!(t.latent_in, [0x3f80, 0, 2, 3].repeat(2));
+        assert_eq!(t.tags, [4, -1, 4, -1]);
+        assert_eq!(t.weights, [0.5, 0., 0.5, 0.]);
+        let frame = bytes.len() / 2;
+        for n in 0..bytes.len() {
+            if n != frame {
+                assert!(ReapTrace::read(&bytes[..n], 3).is_err());
+            }
+        }
+        for i in [4, 8, 12] {
+            let mut bad = bytes.clone();
+            bad[frame + i] += 1;
+            assert!(ReapTrace::read(&bad, 3).is_err());
+        }
+        bytes[..8].fill(255);
+        assert!(ReapTrace::read(&bytes, 3).is_err());
+        assert!(write_trace_frame(&mut vec![], 0, 1, 2, &[0], &[1], &[0.]).is_err());
+    }
+}

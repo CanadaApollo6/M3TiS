@@ -24,6 +24,7 @@ pub mod image;
 pub mod json;
 pub mod lora;
 pub mod moe_guardrail;
+pub mod mxfp4;
 pub mod reap;
 pub mod safetensors;
 pub mod tokenizer;
