@@ -1326,7 +1326,13 @@ fn ranked_experts(catalog: &PackCatalog, is_cold: &[bool], pin_first: bool) -> [
     }
     for group in &mut groups {
         group.sort_unstable_by_key(|&k| {
-            (pin_first && k >= epl, catalog.entries[k].zipf_rank, (k % epl) as u32, (k / epl) as u32)
+            (
+                pin_first && k >= epl,
+                catalog.entries[k].zipf_rank,
+                std::cmp::Reverse(catalog.entries[k].total_disk_bytes()),
+                (k % epl) as u32,
+                (k / epl) as u32,
+            )
         });
     }
     groups
@@ -5643,6 +5649,45 @@ mod tests {
     }
 
     #[test]
+    fn ragged_zero_zipf_pins_largest_experts_first_to_shrink_ram_slab() {
+        // On ragged REAP++ packs without Zipf ranks, pinning the widest (highest-saliency)
+        // experts into VRAM minimizes remaining RAM slab bytes; explicit zipf_rank still wins.
+        let unit = 4096usize;
+        let sizes = (0..100).map(|i| {
+            if i < 40 {
+                [unit, unit, 2 * unit]
+            } else if i < 60 {
+                [2 * unit, 2 * unit, 4 * unit]
+            } else {
+                [8 * unit, 8 * unit, 16 * unit]
+            }
+        });
+        let catalog = synthetic_mx(sizes, 100);
+        let cold = vec![false; 100];
+        let slots = ExpertSlotBudget {
+            vram: (72, 0), // 72 - 32 = 40 pinned hot VRAM slots == all 40 wide experts
+            ram: (0, 0),
+            pin_first: false,
+            keep_hot_in_ram: false,
+        };
+        // Remaining 40 narrow (160*unit) + 20 mid (160*unit) + 1 upload slot for wide (32*unit)
+        // = 352*unit total (far below expert-major pinning which would leave wide experts in RAM).
+        let layout =
+            RamLayout::plan(&catalog, &cold, [0; 3], &slots, 360 * unit, SlotMode::LayerWide)
+                .unwrap();
+        assert_eq!(layout.residency, RamResidency::Resident { pins: [40, 0] });
+        assert_eq!(layout.slab_bytes(), (40 * 4 + 20 * 8 + 32) * unit);
+
+        // Explicit zipf_rank takes priority over size when present.
+        let mut ranked_cat = catalog;
+        for (i, e) in ranked_cat.entries.iter_mut().enumerate() {
+            e.zipf_rank = i as u32;
+        }
+        let ranked = ranked_experts(&ranked_cat, &cold, false);
+        assert_eq!(&ranked[0][..5], &[0, 1, 2, 3, 4]);
+    }
+
+    #[test]
     fn packed_ram_flat_tickets_and_fixed_buffers_cover_exactly_one_slot() {
         let mut catalog = synthetic_mx((1..=12).cycle().take(120)
             .map(|w| [w * 4, w * 4, w * 8]).chain([[0; 3]]), 12);
@@ -5694,8 +5739,8 @@ mod tests {
 
     #[test]
     fn multi_bucket_ram_cache_regimes_1_2_3_and_zero_writeback() {
-        // Equal ranks exercise the expert-major tie break. Entire widths 1 and
-        // 7 are pinned, plus the first 32 experts of width 2.
+        // Equal ranks pin the largest (widest) experts on each side first: entire
+        // widths 12 (hot) and 6 (cold), plus the first 32 experts of width 5.
         let unit = 3 * 4096;
         let catalog = synthetic_mx((1..=12).cycle().take(768).map(|w| [w * 4096; 3]), 12);
         let (cold, small) = classify_cold_experts_mxfp4(
@@ -5706,7 +5751,7 @@ mod tests {
             vram: (96, 160), ram: (0, 0), pin_first: false, keep_hot_in_ram: false,
         };
         let full = 64 * 78 * unit;
-        let exclusive = full - (63 * (7 + 1) + 32 * 2) * unit;
+        let exclusive = full - (63 * (12 + 6) + 32 * 5) * unit;
         let layout = |budget, mode| RamLayout::plan(&catalog, &cold, small, &slots, budget, mode);
         let mode = SlotMode::ProportionalMxfp4;
         for (budget, pins) in [(full, [0, 0]), (exclusive, [64, 96])] {
@@ -5761,7 +5806,7 @@ mod tests {
             assert_eq!(vram.free_or_evictable_capacity(), plan.dynamic.len());
             if budget == exclusive {
                 for k in 0..768 {
-                    assert_eq!(vram.is_pinned(k), matches!(k % 12, 0 | 6) || (k % 12 == 1 && k / 12 < 32));
+                    assert_eq!(vram.is_pinned(k), matches!(k % 12, 5 | 11) || (k % 12 == 4 && k / 12 < 32));
                 }
                 for (is_cold, limit) in [(false, 32), (true, 64)] {
                     let mut keys = plan.pins.clone();
