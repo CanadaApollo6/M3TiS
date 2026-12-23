@@ -1,7 +1,7 @@
 //! Prune a uniform number of whole Hadamard blocks, streaming one expert at a time.
 use super::{TRACE_TOKENS, neurons, next_val, paths_refer_to_same_file};
 use crate::exl3_pack::publish;
-use m3tis_cuda::{CudaContext, Stream, exl3::Codebook, exl3_requant::Exl3RequantKernels};
+use m3tis_cuda::{CudaContext, DeviceBuf, Stream, exl3::Codebook, exl3_requant::Exl3RequantKernels};
 use m3tis_format::{
     Exl3BlockMap, ExpertEntry, PackCatalog, PackVersion, SECTOR_BYTES, align_4k,
     exl3_ref::{
@@ -392,6 +392,7 @@ fn refit_beats_slice(
     d: usize,
     mask: u32,
 ) -> bool {
+    const CHUNK_M: usize = 128;
     let k = mask.count_ones() as usize * 128;
     let mut delta = Vec::with_capacity(k * d);
     let mut kept_idx = 0usize;
@@ -402,27 +403,44 @@ fn refit_beats_slice(
             kept_idx += 1;
         }
     }
-    let mut z_kept = Vec::with_capacity(k);
-    let mut r_slice = vec![0f32; d];
-    let mut corr = vec![0f32; d];
+    let blocks = h / 128;
+    let mut z_block = Vec::with_capacity(CHUNK_M * 128);
+    let mut z_kept = Vec::with_capacity(CHUNK_M * k);
+    let mut r_slice = Vec::with_capacity(CHUNK_M * d);
+    let mut corr = Vec::with_capacity(CHUNK_M * d);
     let mut err_slice = 0f64;
     let mut err_cand = 0f64;
-    for row in z.chunks_exact(h) {
-        z_kept.clear();
-        r_slice.fill(0.);
-        for (b, block) in row.chunks_exact(128).enumerate() {
-            if mask & (1 << b) != 0 {
-                z_kept.extend_from_slice(block);
-            } else {
-                project(
-                    block,
+    for chunk in z.chunks(CHUNK_M * h) {
+        let rows = chunk.len() / h;
+        r_slice.clear();
+        r_slice.resize(rows * d, 0.0);
+        for b in 0..blocks {
+            if mask & (1 << b) == 0 {
+                z_block.clear();
+                for row in chunk.chunks_exact(h) {
+                    z_block.extend_from_slice(&row[b * 128..(b + 1) * 128]);
+                }
+                matmul_add(
+                    &z_block,
                     &down_full[b * 128 * d..(b + 1) * 128 * d],
                     &mut r_slice,
+                    rows,
+                    128,
+                    d,
                 );
             }
         }
-        corr.fill(0.);
-        project(&z_kept, &delta, &mut corr);
+        z_kept.clear();
+        for row in chunk.chunks_exact(h) {
+            for b in 0..blocks {
+                if mask & (1 << b) != 0 {
+                    z_kept.extend_from_slice(&row[b * 128..(b + 1) * 128]);
+                }
+            }
+        }
+        corr.clear();
+        corr.resize(rows * d, 0.0);
+        matmul_add(&z_kept, &delta, &mut corr, rows, k, d);
         for (&rs, &dc) in r_slice.iter().zip(&corr) {
             let s = f64::from(rs);
             let e = s - f64::from(dc);
@@ -500,47 +518,98 @@ impl Expert {
         let fit_len = if refit { (routes.len() - n_val) * h } else { 0 };
         let mut z = vec![0.; fit_len + n_val * h];
         if samples {
+            const CHUNK_M: usize = 128;
             let t = trace.unwrap();
             if args.trace_energy {
                 scores.fill(0.);
             }
-            let mut g = vec![0.; h];
-            let mut u = vec![0.; h];
-            let mut out = vec![0.; d];
+            let mut route_iter = routes.iter().enumerate().filter_map(|(i, &pos)| {
+                let held_out = i % 5 == 4;
+                (held_out || args.trace_energy || refit).then_some((pos, held_out))
+            });
             let (fit, val) = z.split_at_mut(fit_len);
             let mut training = fit.chunks_exact_mut(h);
             let mut validation = val.chunks_exact_mut(h);
-            for (i, &pos) in routes.iter().enumerate() {
-                let held_out = i % 5 == 4;
-                if !held_out && !args.trace_energy && !refit {
-                    continue;
+            let mut chunk = Vec::with_capacity(CHUNK_M);
+            let mut x_buf = Vec::with_capacity(CHUNK_M * d);
+            let mut u_buf = Vec::with_capacity(CHUNK_M * h);
+            let mut g_buf = Vec::with_capacity(if gate.is_some() { CHUNK_M * h } else { 0 });
+            let mut act_block = Vec::with_capacity(if args.trace_energy { CHUNK_M * 128 } else { 0 });
+            let mut out_buf = Vec::with_capacity(if args.trace_energy { CHUNK_M * d } else { 0 });
+            let blocks = h / 128;
+            loop {
+                chunk.clear();
+                chunk.extend(route_iter.by_ref().take(CHUNK_M));
+                if chunk.is_empty() {
+                    break;
                 }
-                let weight = gate_weight(t, pos, gate_scales);
-                let start = pos / t.topk * d;
-                let x: Vec<_> = t.latent_in[start..start + d]
-                    .iter()
-                    .map(|&b| f32::from_bits((b as u32) << 16))
-                    .collect();
-                g.fill(0.);
-                u.fill(0.);
+                let m = chunk.len();
+                x_buf.clear();
+                for &(pos, _) in &chunk {
+                    let start = pos / t.topk * d;
+                    x_buf.extend(
+                        t.latent_in[start..start + d]
+                            .iter()
+                            .map(|&b| f32::from_bits((b as u32) << 16)),
+                    );
+                }
+                u_buf.clear();
+                u_buf.resize(m * h, 0.0);
+                matmul_add(&x_buf, &up, &mut u_buf, m, d, h);
                 if let Some(gate) = &gate {
-                    project(&x, gate, &mut g);
-                }
-                project(&x, &up, &mut u);
-                for (a, &b) in g.iter_mut().zip(&u) {
-                    *a = activation(self.activation, *a, b) * weight;
-                }
-                if args.trace_energy && !held_out {
-                    for (b, act) in g.chunks_exact(128).enumerate() {
-                        out.fill(0.);
-                        project(act, &down[b * 128 * d..(b + 1) * 128 * d], &mut out);
-                        scores[b] += out.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+                    g_buf.clear();
+                    g_buf.resize(m * h, 0.0);
+                    matmul_add(&x_buf, gate, &mut g_buf, m, d, h);
+                    for (r, &(pos, _)) in chunk.iter().enumerate() {
+                        let weight = gate_weight(t, pos, gate_scales);
+                        let ur = &mut u_buf[r * h..(r + 1) * h];
+                        let gr = &g_buf[r * h..(r + 1) * h];
+                        for (u, &g) in ur.iter_mut().zip(gr) {
+                            *u = activation(self.activation, g, *u) * weight;
+                        }
+                    }
+                } else {
+                    for (r, &(pos, _)) in chunk.iter().enumerate() {
+                        let weight = gate_weight(t, pos, gate_scales);
+                        for u in &mut u_buf[r * h..(r + 1) * h] {
+                            *u = activation(self.activation, 0.0, *u) * weight;
+                        }
                     }
                 }
-                if held_out {
-                    validation.next().unwrap().copy_from_slice(&g);
-                } else if refit {
-                    training.next().unwrap().copy_from_slice(&g);
+                let mut m_train = 0usize;
+                for (r, &(_, held_out)) in chunk.iter().enumerate() {
+                    let row = &u_buf[r * h..(r + 1) * h];
+                    if held_out {
+                        validation.next().unwrap().copy_from_slice(row);
+                    } else {
+                        m_train += 1;
+                        if refit {
+                            training.next().unwrap().copy_from_slice(row);
+                        }
+                    }
+                }
+                if args.trace_energy && m_train > 0 {
+                    for b in 0..blocks {
+                        act_block.clear();
+                        for (r, &(_, held_out)) in chunk.iter().enumerate() {
+                            if !held_out {
+                                act_block.extend_from_slice(
+                                    &u_buf[r * h + b * 128..r * h + (b + 1) * 128],
+                                );
+                            }
+                        }
+                        out_buf.clear();
+                        out_buf.resize(m_train * d, 0.0);
+                        matmul_add(
+                            &act_block,
+                            &down[b * 128 * d..(b + 1) * 128 * d],
+                            &mut out_buf,
+                            m_train,
+                            128,
+                            d,
+                        );
+                        scores[b] += out_buf.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+                    }
                 }
             }
         }
@@ -750,7 +819,7 @@ fn prune_batch(
             }
             Some(
                 encoder
-                    .as_ref()
+                    .as_mut()
                     .unwrap()
                     .encode(&tiles, prep.k2_down, prep.cb)?,
             )
@@ -807,30 +876,46 @@ fn holdout_errors(
     d: usize,
     mask: u32,
 ) -> Result<(f64, f64, f64)> {
-    let mut full = vec![0.; d];
-    let mut slice = vec![0.; d];
-    let mut pred = vec![0.; d];
+    const CHUNK_M: usize = 128;
+    let blocks = h / 128;
+    let mut z_block = Vec::with_capacity(CHUNK_M * 128);
+    let mut dropped = Vec::with_capacity(CHUNK_M * d);
+    let mut slice = Vec::with_capacity(CHUNK_M * d);
+    let mut pred = Vec::with_capacity(if decoded.is_some() { CHUNK_M * d } else { 0 });
     let (mut slice_err, mut err, mut y_sq) = (0., 0., 0.);
-    for row in val.chunks_exact(h) {
-        full.fill(0.);
-        slice.fill(0.);
-        pred.fill(0.);
+    for chunk in val.chunks(CHUNK_M * h) {
+        let rows = chunk.len() / h;
+        dropped.clear();
+        dropped.resize(rows * d, 0.0);
+        slice.clear();
+        slice.resize(rows * d, 0.0);
+        if decoded.is_some() {
+            pred.clear();
+            pred.resize(rows * d, 0.0);
+        }
         let mut kept = 0;
-        for (b, block) in row.chunks_exact(128).enumerate() {
+        for b in 0..blocks {
+            z_block.clear();
+            for row in chunk.chunks_exact(h) {
+                z_block.extend_from_slice(&row[b * 128..(b + 1) * 128]);
+            }
             let weights = &down[b * 128 * d..(b + 1) * 128 * d];
-            project(block, weights, &mut full);
             if mask & (1 << b) != 0 {
-                project(block, weights, &mut slice);
+                matmul_add(&z_block, weights, &mut slice, rows, 128, d);
                 if let Some(w) = decoded {
-                    project(block, &w[kept..kept + 128 * d], &mut pred);
+                    matmul_add(&z_block, &w[kept..kept + 128 * d], &mut pred, rows, 128, d);
                     kept += 128 * d;
                 }
+            } else {
+                matmul_add(&z_block, weights, &mut dropped, rows, 128, d);
             }
         }
-        for j in 0..d {
-            let y = f64::from(full[j]);
+        for j in 0..rows * d {
+            let s = f64::from(slice[j]);
+            let dr = f64::from(dropped[j]);
+            let y = s + dr;
             y_sq += y * y;
-            slice_err += (f64::from(slice[j]) - y).powi(2);
+            slice_err += dr * dr;
             if decoded.is_some() {
                 err += (f64::from(pred[j]) - y).powi(2);
             }
@@ -846,17 +931,453 @@ fn holdout_errors(
     ))
 }
 
-fn axpy(y: &mut [f32], x: &[f32], a: f32) {
+#[inline(always)]
+fn axpy_inner(y: &mut [f32], x: &[f32], a: f32) {
     for (v, &w) in y.iter_mut().zip(x) {
         *v += a * w;
     }
 }
 
-fn project(x: &[f32], matrix: &[f32], out: &mut [f32]) {
-    debug_assert_eq!(x.len() * out.len(), matrix.len());
-    for (&a, row) in x.iter().zip(matrix.chunks_exact(out.len())) {
-        axpy(out, row, a);
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_avx2(y: &mut [f32], x: &[f32], a: f32) {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps};
+    let n = y.len().min(x.len());
+    let va = _mm256_set1_ps(a);
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n <= y.len()` and `<= x.len()`.
+        unsafe {
+            let vx = _mm256_loadu_ps(x.as_ptr().add(i));
+            let vy = _mm256_loadu_ps(y.as_ptr().add(i));
+            _mm256_storeu_ps(y.as_mut_ptr().add(i), _mm256_fmadd_ps(va, vx, vy));
+        }
+        i += 8;
     }
+    for j in i..n {
+        y[j] = a.mul_add(x[j], y[j]);
+    }
+}
+
+fn axpy(y: &mut [f32], x: &[f32], a: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime AVX2+FMA feature detection.
+        unsafe { axpy_avx2(y, x, a) };
+        return;
+    }
+    axpy_inner(y, x, a);
+}
+
+#[inline(always)]
+fn matmul_add_inner(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    const MR: usize = 6;
+    const NR: usize = 16;
+    const KC: usize = 128;
+    for kb in (0..k).step_by(KC) {
+        let k_end = (kb + KC).min(k);
+        let mut cb = 0;
+        while cb + NR <= n {
+            let mut rb = 0;
+            while rb + MR <= m {
+                let mut acc = [[0.0f32; NR]; MR];
+                for p in kb..k_end {
+                    let brow = &b[p * n + cb..p * n + cb + NR];
+                    let a0 = a[rb * k + p];
+                    let a1 = a[(rb + 1) * k + p];
+                    let a2 = a[(rb + 2) * k + p];
+                    let a3 = a[(rb + 3) * k + p];
+                    let a4 = a[(rb + 4) * k + p];
+                    let a5 = a[(rb + 5) * k + p];
+                    for j in 0..NR {
+                        let bv = brow[j];
+                        acc[0][j] += a0 * bv;
+                        acc[1][j] += a1 * bv;
+                        acc[2][j] += a2 * bv;
+                        acc[3][j] += a3 * bv;
+                        acc[4][j] += a4 * bv;
+                        acc[5][j] += a5 * bv;
+                    }
+                }
+                for r in 0..MR {
+                    let crow = &mut c[(rb + r) * n + cb..(rb + r) * n + cb + NR];
+                    for j in 0..NR {
+                        crow[j] += acc[r][j];
+                    }
+                }
+                rb += MR;
+            }
+            for r in rb..m {
+                let mut acc = [0.0f32; NR];
+                for p in kb..k_end {
+                    let av = a[r * k + p];
+                    let brow = &b[p * n + cb..p * n + cb + NR];
+                    for j in 0..NR {
+                        acc[j] += av * brow[j];
+                    }
+                }
+                let crow = &mut c[r * n + cb..r * n + cb + NR];
+                for j in 0..NR {
+                    crow[j] += acc[j];
+                }
+            }
+            cb += NR;
+        }
+        if cb < n {
+            let cn = n - cb;
+            for r in 0..m {
+                let crow = &mut c[r * n + cb..r * n + n];
+                for p in kb..k_end {
+                    let av = a[r * k + p];
+                    let brow = &b[p * n + cb..p * n + n];
+                    for j in 0..cn {
+                        crow[j] += av * brow[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matmul_add_avx2(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
+    };
+    const MR: usize = 6;
+    const NR: usize = 16;
+    const KC: usize = 128;
+    assert!(a.len() == m * k && b.len() == k * n && c.len() == m * n);
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let cp = c.as_mut_ptr();
+    for kb in (0..k).step_by(KC) {
+        let k_end = (kb + KC).min(k);
+        let mut cb = 0;
+        while cb + NR <= n {
+            let mut rb = 0;
+            while rb + MR <= m {
+                let mut c00 = _mm256_setzero_ps();
+                let mut c01 = _mm256_setzero_ps();
+                let mut c10 = _mm256_setzero_ps();
+                let mut c11 = _mm256_setzero_ps();
+                let mut c20 = _mm256_setzero_ps();
+                let mut c21 = _mm256_setzero_ps();
+                let mut c30 = _mm256_setzero_ps();
+                let mut c31 = _mm256_setzero_ps();
+                let mut c40 = _mm256_setzero_ps();
+                let mut c41 = _mm256_setzero_ps();
+                let mut c50 = _mm256_setzero_ps();
+                let mut c51 = _mm256_setzero_ps();
+                for p in kb..k_end {
+                    // SAFETY: `p < k`, `cb + 16 <= n`, `rb + 6 <= m`, and lengths checked above.
+                    unsafe {
+                        let b0 = _mm256_loadu_ps(bp.add(p * n + cb));
+                        let b1 = _mm256_loadu_ps(bp.add(p * n + cb + 8));
+                        let a0 = _mm256_set1_ps(*ap.add(rb * k + p));
+                        c00 = _mm256_fmadd_ps(a0, b0, c00);
+                        c01 = _mm256_fmadd_ps(a0, b1, c01);
+                        let a1 = _mm256_set1_ps(*ap.add((rb + 1) * k + p));
+                        c10 = _mm256_fmadd_ps(a1, b0, c10);
+                        c11 = _mm256_fmadd_ps(a1, b1, c11);
+                        let a2 = _mm256_set1_ps(*ap.add((rb + 2) * k + p));
+                        c20 = _mm256_fmadd_ps(a2, b0, c20);
+                        c21 = _mm256_fmadd_ps(a2, b1, c21);
+                        let a3 = _mm256_set1_ps(*ap.add((rb + 3) * k + p));
+                        c30 = _mm256_fmadd_ps(a3, b0, c30);
+                        c31 = _mm256_fmadd_ps(a3, b1, c31);
+                        let a4 = _mm256_set1_ps(*ap.add((rb + 4) * k + p));
+                        c40 = _mm256_fmadd_ps(a4, b0, c40);
+                        c41 = _mm256_fmadd_ps(a4, b1, c41);
+                        let a5 = _mm256_set1_ps(*ap.add((rb + 5) * k + p));
+                        c50 = _mm256_fmadd_ps(a5, b0, c50);
+                        c51 = _mm256_fmadd_ps(a5, b1, c51);
+                    }
+                }
+                let accs = [
+                    (c00, c01),
+                    (c10, c11),
+                    (c20, c21),
+                    (c30, c31),
+                    (c40, c41),
+                    (c50, c51),
+                ];
+                for (r, (v0, v1)) in accs.into_iter().enumerate() {
+                    // SAFETY: `rb + r < m` and `cb + 16 <= n`.
+                    unsafe {
+                        let dst0 = cp.add((rb + r) * n + cb);
+                        let dst1 = dst0.add(8);
+                        _mm256_storeu_ps(dst0, _mm256_add_ps(_mm256_loadu_ps(dst0), v0));
+                        _mm256_storeu_ps(dst1, _mm256_add_ps(_mm256_loadu_ps(dst1), v1));
+                    }
+                }
+                rb += MR;
+            }
+            for r in rb..m {
+                let mut v0 = _mm256_setzero_ps();
+                let mut v1 = _mm256_setzero_ps();
+                for p in kb..k_end {
+                    // SAFETY: `r < m`, `p < k`, `cb + 16 <= n`.
+                    unsafe {
+                        let av = _mm256_set1_ps(*ap.add(r * k + p));
+                        let b0 = _mm256_loadu_ps(bp.add(p * n + cb));
+                        let b1 = _mm256_loadu_ps(bp.add(p * n + cb + 8));
+                        v0 = _mm256_fmadd_ps(av, b0, v0);
+                        v1 = _mm256_fmadd_ps(av, b1, v1);
+                    }
+                }
+                // SAFETY: `r < m` and `cb + 16 <= n`.
+                unsafe {
+                    let dst0 = cp.add(r * n + cb);
+                    let dst1 = dst0.add(8);
+                    _mm256_storeu_ps(dst0, _mm256_add_ps(_mm256_loadu_ps(dst0), v0));
+                    _mm256_storeu_ps(dst1, _mm256_add_ps(_mm256_loadu_ps(dst1), v1));
+                }
+            }
+            cb += NR;
+        }
+        if cb < n {
+            let cn = n - cb;
+            for r in 0..m {
+                let crow = &mut c[r * n + cb..r * n + n];
+                for p in kb..k_end {
+                    let av = a[r * k + p];
+                    let brow = &b[p * n + cb..p * n + n];
+                    for j in 0..cn {
+                        crow[j] = av.mul_add(brow[j], crow[j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// C[m, n] += A[m, k] @ B[k, n], all row-major.
+fn matmul_add(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b.len(), k * n);
+    debug_assert_eq!(c.len(), m * n);
+    if m == 0 || k == 0 || n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime AVX2+FMA feature detection.
+        unsafe { matmul_add_avx2(a, b, c, m, k, n) };
+        return;
+    }
+    matmul_add_inner(a, b, c, m, k, n);
+}
+
+#[inline(always)]
+fn matmul_tn_add_inner(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    const MR: usize = 6;
+    const NR: usize = 16;
+    const KC: usize = 128;
+    for pb in (0..m).step_by(KC) {
+        let p_end = (pb + KC).min(m);
+        let mut cb = 0;
+        while cb + NR <= n {
+            let mut rb = 0;
+            while rb + MR <= k {
+                let mut acc = [[0.0f32; NR]; MR];
+                for p in pb..p_end {
+                    let arow = &a[p * k + rb..p * k + rb + MR];
+                    let brow = &b[p * n + cb..p * n + cb + NR];
+                    let a0 = arow[0];
+                    let a1 = arow[1];
+                    let a2 = arow[2];
+                    let a3 = arow[3];
+                    let a4 = arow[4];
+                    let a5 = arow[5];
+                    for j in 0..NR {
+                        let bv = brow[j];
+                        acc[0][j] += a0 * bv;
+                        acc[1][j] += a1 * bv;
+                        acc[2][j] += a2 * bv;
+                        acc[3][j] += a3 * bv;
+                        acc[4][j] += a4 * bv;
+                        acc[5][j] += a5 * bv;
+                    }
+                }
+                for r in 0..MR {
+                    let crow = &mut c[(rb + r) * n + cb..(rb + r) * n + cb + NR];
+                    for j in 0..NR {
+                        crow[j] += acc[r][j];
+                    }
+                }
+                rb += MR;
+            }
+            for r in rb..k {
+                let mut acc = [0.0f32; NR];
+                for p in pb..p_end {
+                    let av = a[p * k + r];
+                    let brow = &b[p * n + cb..p * n + cb + NR];
+                    for j in 0..NR {
+                        acc[j] += av * brow[j];
+                    }
+                }
+                let crow = &mut c[r * n + cb..r * n + cb + NR];
+                for j in 0..NR {
+                    crow[j] += acc[j];
+                }
+            }
+            cb += NR;
+        }
+        if cb < n {
+            let cn = n - cb;
+            for r in 0..k {
+                let crow = &mut c[r * n + cb..r * n + n];
+                for p in pb..p_end {
+                    let av = a[p * k + r];
+                    let brow = &b[p * n + cb..p * n + n];
+                    for j in 0..cn {
+                        crow[j] += av * brow[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matmul_tn_add_avx2(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
+    };
+    const MR: usize = 6;
+    const NR: usize = 16;
+    const KC: usize = 128;
+    assert!(a.len() == m * k && b.len() == m * n && c.len() == k * n);
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let cp = c.as_mut_ptr();
+    for pb in (0..m).step_by(KC) {
+        let p_end = (pb + KC).min(m);
+        let mut cb = 0;
+        while cb + NR <= n {
+            let mut rb = 0;
+            while rb + MR <= k {
+                let mut c00 = _mm256_setzero_ps();
+                let mut c01 = _mm256_setzero_ps();
+                let mut c10 = _mm256_setzero_ps();
+                let mut c11 = _mm256_setzero_ps();
+                let mut c20 = _mm256_setzero_ps();
+                let mut c21 = _mm256_setzero_ps();
+                let mut c30 = _mm256_setzero_ps();
+                let mut c31 = _mm256_setzero_ps();
+                let mut c40 = _mm256_setzero_ps();
+                let mut c41 = _mm256_setzero_ps();
+                let mut c50 = _mm256_setzero_ps();
+                let mut c51 = _mm256_setzero_ps();
+                for p in pb..p_end {
+                    // SAFETY: `p < m`, `cb + 16 <= n`, `rb + 6 <= k`, and lengths checked above.
+                    unsafe {
+                        let arow = ap.add(p * k + rb);
+                        let b0 = _mm256_loadu_ps(bp.add(p * n + cb));
+                        let b1 = _mm256_loadu_ps(bp.add(p * n + cb + 8));
+                        let a0 = _mm256_set1_ps(*arow);
+                        c00 = _mm256_fmadd_ps(a0, b0, c00);
+                        c01 = _mm256_fmadd_ps(a0, b1, c01);
+                        let a1 = _mm256_set1_ps(*arow.add(1));
+                        c10 = _mm256_fmadd_ps(a1, b0, c10);
+                        c11 = _mm256_fmadd_ps(a1, b1, c11);
+                        let a2 = _mm256_set1_ps(*arow.add(2));
+                        c20 = _mm256_fmadd_ps(a2, b0, c20);
+                        c21 = _mm256_fmadd_ps(a2, b1, c21);
+                        let a3 = _mm256_set1_ps(*arow.add(3));
+                        c30 = _mm256_fmadd_ps(a3, b0, c30);
+                        c31 = _mm256_fmadd_ps(a3, b1, c31);
+                        let a4 = _mm256_set1_ps(*arow.add(4));
+                        c40 = _mm256_fmadd_ps(a4, b0, c40);
+                        c41 = _mm256_fmadd_ps(a4, b1, c41);
+                        let a5 = _mm256_set1_ps(*arow.add(5));
+                        c50 = _mm256_fmadd_ps(a5, b0, c50);
+                        c51 = _mm256_fmadd_ps(a5, b1, c51);
+                    }
+                }
+                let accs = [
+                    (c00, c01),
+                    (c10, c11),
+                    (c20, c21),
+                    (c30, c31),
+                    (c40, c41),
+                    (c50, c51),
+                ];
+                for (r, (v0, v1)) in accs.into_iter().enumerate() {
+                    // SAFETY: `rb + r < k` and `cb + 16 <= n`.
+                    unsafe {
+                        let dst0 = cp.add((rb + r) * n + cb);
+                        let dst1 = dst0.add(8);
+                        _mm256_storeu_ps(dst0, _mm256_add_ps(_mm256_loadu_ps(dst0), v0));
+                        _mm256_storeu_ps(dst1, _mm256_add_ps(_mm256_loadu_ps(dst1), v1));
+                    }
+                }
+                rb += MR;
+            }
+            for r in rb..k {
+                let mut v0 = _mm256_setzero_ps();
+                let mut v1 = _mm256_setzero_ps();
+                for p in pb..p_end {
+                    // SAFETY: `p < m`, `r < k`, `cb + 16 <= n`.
+                    unsafe {
+                        let av = _mm256_set1_ps(*ap.add(p * k + r));
+                        let b0 = _mm256_loadu_ps(bp.add(p * n + cb));
+                        let b1 = _mm256_loadu_ps(bp.add(p * n + cb + 8));
+                        v0 = _mm256_fmadd_ps(av, b0, v0);
+                        v1 = _mm256_fmadd_ps(av, b1, v1);
+                    }
+                }
+                // SAFETY: `r < k` and `cb + 16 <= n`.
+                unsafe {
+                    let dst0 = cp.add(r * n + cb);
+                    let dst1 = dst0.add(8);
+                    _mm256_storeu_ps(dst0, _mm256_add_ps(_mm256_loadu_ps(dst0), v0));
+                    _mm256_storeu_ps(dst1, _mm256_add_ps(_mm256_loadu_ps(dst1), v1));
+                }
+            }
+            cb += NR;
+        }
+        if cb < n {
+            let cn = n - cb;
+            for r in 0..k {
+                let crow = &mut c[r * n + cb..r * n + n];
+                for p in pb..p_end {
+                    let av = a[p * k + r];
+                    let brow = &b[p * n + cb..p * n + n];
+                    for j in 0..cn {
+                        crow[j] = av.mul_add(brow[j], crow[j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// C[k, n] += A^T[k, m] @ B[m, n], with A[m, k], B[m, n], C[k, n] all row-major.
+fn matmul_tn_add(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b.len(), m * n);
+    debug_assert_eq!(c.len(), k * n);
+    if m == 0 || k == 0 || n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: guarded by runtime AVX2+FMA feature detection.
+        unsafe { matmul_tn_add_avx2(a, b, c, m, k, n) };
+        return;
+    }
+    matmul_tn_add_inner(a, b, c, m, k, n);
+}
+
+#[cfg(test)]
+fn project(x: &[f32], matrix: &[f32], out: &mut [f32]) {
+    matmul_add(x, matrix, out, 1, x.len(), out.len());
 }
 
 // Fit the dropped output as a correction to the original surviving down rows.
@@ -869,45 +1390,99 @@ fn refit_down(
     mask: u32,
     alpha: f32,
 ) -> Result<Vec<f32>> {
+    const CHUNK_M: usize = 128;
     let k = mask.count_ones() as usize * 128;
     let m = z.len() / h;
+    let blocks = h / 128;
     let mut w = Vec::with_capacity(k * d);
-    let mut kept = Vec::with_capacity(m * k);
-    let mut residual = vec![0.; m * d];
     for (b, block) in down.chunks_exact(128 * d).enumerate() {
         if mask & (1 << b) != 0 {
             w.extend_from_slice(block);
         }
     }
-    for (x, r) in z.chunks_exact(h).zip(residual.chunks_exact_mut(d)) {
-        for (b, block) in x.chunks_exact(128).enumerate() {
-            if mask & (1 << b) != 0 {
-                kept.extend_from_slice(block);
-            } else {
-                project(block, &down[b * 128 * d..(b + 1) * 128 * d], r);
-            }
-        }
-    }
-    let ridge = (alpha * kept.iter().map(|x| x * x).sum::<f32>() / k as f32).max(1e-8);
     let n = k.min(m);
     let mut gram = vec![0.; n * n];
+    let mut z_block = Vec::with_capacity(CHUNK_M * 128);
+    let mut kept_all = Vec::new();
+    let mut kept_sq = 0.0f64;
     let mut rhs;
     if m <= k {
-        for (i, x) in kept.chunks_exact(k).enumerate() {
-            for (j, y) in kept.chunks_exact(k).take(i + 1).enumerate() {
+        kept_all.reserve(m * k);
+        for row in z.chunks_exact(h) {
+            for b in 0..blocks {
+                if mask & (1 << b) != 0 {
+                    let slice = &row[b * 128..(b + 1) * 128];
+                    kept_sq += slice.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>();
+                    kept_all.extend_from_slice(slice);
+                }
+            }
+        }
+        rhs = vec![0.; m * d];
+        for (chunk_idx, z_chunk) in z.chunks(CHUNK_M * h).enumerate() {
+            let rows = z_chunk.len() / h;
+            let row_off = chunk_idx * CHUNK_M;
+            let res_slice = &mut rhs[row_off * d..(row_off + rows) * d];
+            for b in 0..blocks {
+                if mask & (1 << b) == 0 {
+                    z_block.clear();
+                    for row in z_chunk.chunks_exact(h) {
+                        z_block.extend_from_slice(&row[b * 128..(b + 1) * 128]);
+                    }
+                    matmul_add(
+                        &z_block,
+                        &down[b * 128 * d..(b + 1) * 128 * d],
+                        res_slice,
+                        rows,
+                        128,
+                        d,
+                    );
+                }
+            }
+        }
+        for (i, x) in kept_all.chunks_exact(k).enumerate() {
+            for (j, y) in kept_all.chunks_exact(k).take(i + 1).enumerate() {
                 gram[i * n + j] = x.iter().zip(y).map(|(a, b)| a * b).sum();
             }
         }
-        rhs = residual;
     } else {
         rhs = vec![0.; k * d];
-        for (x, r) in kept.chunks_exact(k).zip(residual.chunks_exact(d)) {
-            for (i, &a) in x.iter().enumerate() {
-                axpy(&mut gram[i * k..i * k + i + 1], &x[..=i], a);
-                axpy(&mut rhs[i * d..(i + 1) * d], r, a);
+        let mut kept_chunk = Vec::with_capacity(CHUNK_M * k);
+        let mut res_chunk = Vec::with_capacity(CHUNK_M * d);
+        for z_chunk in z.chunks(CHUNK_M * h) {
+            let rows = z_chunk.len() / h;
+            kept_chunk.clear();
+            for row in z_chunk.chunks_exact(h) {
+                for b in 0..blocks {
+                    if mask & (1 << b) != 0 {
+                        let slice = &row[b * 128..(b + 1) * 128];
+                        kept_sq += slice.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>();
+                        kept_chunk.extend_from_slice(slice);
+                    }
+                }
             }
+            res_chunk.clear();
+            res_chunk.resize(rows * d, 0.0);
+            for b in 0..blocks {
+                if mask & (1 << b) == 0 {
+                    z_block.clear();
+                    for row in z_chunk.chunks_exact(h) {
+                        z_block.extend_from_slice(&row[b * 128..(b + 1) * 128]);
+                    }
+                    matmul_add(
+                        &z_block,
+                        &down[b * 128 * d..(b + 1) * 128 * d],
+                        &mut res_chunk,
+                        rows,
+                        128,
+                        d,
+                    );
+                }
+            }
+            matmul_tn_add(&kept_chunk, &kept_chunk, &mut gram, rows, k, k);
+            matmul_tn_add(&kept_chunk, &res_chunk, &mut rhs, rows, k, d);
         }
     }
+    let ridge = ((f64::from(alpha) * kept_sq / k as f64) as f32).max(1e-8);
     for i in 0..n {
         gram[i * n + i] += ridge;
     }
@@ -943,11 +1518,7 @@ fn refit_down(
         }
     }
     if m <= k {
-        for (x, r) in kept.chunks_exact(k).zip(rhs.chunks_exact(d)) {
-            for (&a, row) in x.iter().zip(w.chunks_exact_mut(d)) {
-                axpy(row, r, a);
-            }
-        }
+        matmul_tn_add(&kept_all, &rhs, &mut w, m, k, d);
     } else {
         axpy(&mut w, &rhs, 1.);
     }
@@ -992,6 +1563,8 @@ struct Encoder {
     ctx: Arc<CudaContext>,
     stream: Stream,
     kernels: Exl3RequantKernels,
+    src: Option<DeviceBuf>,
+    dst: Option<DeviceBuf>,
 }
 
 impl Encoder {
@@ -1001,29 +1574,42 @@ impl Encoder {
             stream: ctx.stream()?,
             kernels: Exl3RequantKernels::load(&ctx)?,
             ctx,
+            src: None,
+            dst: None,
         })
     }
 
-    fn encode(&self, tiles: &[f32], k2: usize, cb: Exl3Codebook) -> Result<Vec<u8>> {
+    fn encode(&mut self, tiles: &[f32], k2: usize, cb: Exl3Codebook) -> Result<Vec<u8>> {
         let count = tiles.len() / 256;
         let cb = match cb {
             Exl3Codebook::Mcg => Codebook::Mcg,
             Exl3Codebook::Mul1 => Codebook::Mul1,
         };
-        let src = self.ctx.alloc_device(size_of_val(tiles))?;
-        let dst = self.ctx.alloc_device(count * k2 * 16)?;
-        let mut out = vec![0; dst.len()];
+        let src_bytes = size_of_val(tiles);
+        let dst_bytes = count * k2 * 16;
+        if self.src.as_ref().is_none_or(|b| b.len() < src_bytes) {
+            self.src = Some(self.ctx.alloc_device(src_bytes)?);
+        }
+        if self.dst.as_ref().is_none_or(|b| b.len() < dst_bytes) {
+            self.dst = Some(self.ctx.alloc_device(dst_bytes)?);
+        }
+        let src_ptr = self.src.as_ref().unwrap().ptr();
+        let dst_ptr = self.dst.as_ref().unwrap().ptr();
+        let mut out = vec![0; dst_bytes];
         unsafe {
             self.stream
-                .htod_async(src.ptr(), tiles.as_ptr().cast(), src.len())?;
+                .htod_async(src_ptr, tiles.as_ptr().cast(), src_bytes)?;
         }
-        self.kernels
-            .encode_fp32_cb(&self.stream, src.ptr(), dst.ptr(), count, k2, cb)?;
-        unsafe {
-            self.stream
-                .dtoh_async(out.as_mut_ptr(), dst.ptr(), out.len())?;
-        }
-        self.stream.synchronize()?;
+        let run = self
+            .kernels
+            .encode_fp32_cb(&self.stream, src_ptr, dst_ptr, count, k2, cb)
+            .and_then(|()| unsafe {
+                self.stream
+                    .dtoh_async(out.as_mut_ptr(), dst_ptr, dst_bytes)
+            });
+        let sync = self.stream.synchronize();
+        run?;
+        sync?;
         Ok(out)
     }
 }
@@ -3379,5 +3965,63 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn cpu_matmul_tiled_matches_naive_across_edge_shapes() {
+        for (m, k, n) in [
+            (0, 5, 16),
+            (1, 1, 1),
+            (5, 7, 15),
+            (6, 128, 16),
+            (7, 129, 17),
+            (13, 259, 37),
+            (19, 130, 48),
+        ] {
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| ((i * 17 % 29) as f32 - 14.0) * 0.1)
+                .collect();
+            let b: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 13 % 23) as f32 - 11.0) * 0.1)
+                .collect();
+            let init: Vec<f32> = (0..m * n).map(|i| (i % 7) as f32 * 0.25).collect();
+            let mut got = init.clone();
+            matmul_add(&a, &b, &mut got, m, k, n);
+            let mut want = init;
+            for r in 0..m {
+                for p in 0..k {
+                    for c in 0..n {
+                        want[r * n + c] += a[r * k + p] * b[p * n + c];
+                    }
+                }
+            }
+            for (g, w) in got.iter().zip(&want) {
+                assert!(
+                    (g - w).abs() < 1e-4,
+                    "matmul_add ({m},{k},{n}) got={g} want={w}"
+                );
+            }
+
+            let bt: Vec<f32> = (0..m * n)
+                .map(|i| ((i * 11 % 19) as f32 - 9.0) * 0.1)
+                .collect();
+            let init_tn: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 * 0.2).collect();
+            let mut got_tn = init_tn.clone();
+            matmul_tn_add(&a, &bt, &mut got_tn, m, k, n);
+            let mut want_tn = init_tn;
+            for p in 0..m {
+                for r in 0..k {
+                    for c in 0..n {
+                        want_tn[r * n + c] += a[p * k + r] * bt[p * n + c];
+                    }
+                }
+            }
+            for (g, w) in got_tn.iter().zip(&want_tn) {
+                assert!(
+                    (g - w).abs() < 1e-4,
+                    "matmul_tn_add ({m},{k},{n}) got={g} want={w}"
+                );
+            }
+        }
     }
 }
