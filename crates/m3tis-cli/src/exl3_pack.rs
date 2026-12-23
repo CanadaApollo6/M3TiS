@@ -108,7 +108,6 @@ struct Mistral5RawSpans {
 
 struct Mistral5PrunePlan {
     prune_exp: u8,
-    expert_hidden: usize,
     expert_latent: usize,
     /// Per-expert hole-filled neuron permutation (multiple of 32, `32..=expert_hidden`),
     /// or empty when the expert has no compactable dead rows (zero-copy verbatim path).
@@ -166,7 +165,7 @@ fn expert_layer(name: &str, prefix: &str) -> Option<usize> {
         .then(|| layer.parse().ok())?
 }
 
-fn is_deepseek_expert(name: &str) -> bool {
+pub(crate) fn is_deepseek_expert(name: &str) -> bool {
     name.starts_with("layers.") && is_deepseek_component(name)
 }
 
@@ -209,13 +208,13 @@ fn ernie_expert_layer(name: &str) -> Option<(&str, usize)> {
     }
 }
 
-fn is_ernie_expert(name: &str) -> bool {
+pub(crate) fn is_ernie_expert(name: &str) -> bool {
     ernie_expert_layer(name).is_some()
 }
 
 /// Match a Mistral 5 (`NemoChonk`) MXFP4 routed expert weight or scale tensor in trunk (`layers.N`)
 /// or MTP (`mtp_layers.N`).
-fn is_mistral5_expert(name: &str) -> bool {
+pub(crate) fn is_mistral5_expert(name: &str) -> bool {
     let rest = if let Some(r) = name.strip_prefix("layers.") {
         r
     } else if let Some(r) = name.strip_prefix("mtp_layers.") {
@@ -287,7 +286,7 @@ fn check_shard(path: &Path) -> Result<()> {
 }
 
 /// Read the shard map and whether the index advertises a bundled pack.
-fn checkpoint_index(dir: &Path) -> Result<(BTreeMap<String, String>, bool)> {
+pub(crate) fn checkpoint_index(dir: &Path) -> Result<(BTreeMap<String, String>, bool)> {
     let index = {
         let primary = dir.join(INDEX_NAME);
         if primary.is_file() {
@@ -567,6 +566,12 @@ impl Plan {
         let mut widths = BTreeSet::new();
         for l in 0..layers {
             for e in 0..experts {
+                let i = if exl {
+                    i
+                } else {
+                    let name = format!("{prefix}.{l}.ffn.experts.{e}.w1.weight");
+                    mx_width(index.get(&name)?, &name, i, cfg.block[1].max(32))?
+                };
                 let mut projection = |p: usize| -> Result<Projection> {
                     let base = format!("{prefix}.{l}.ffn.experts.{e}.{}", ERNIE_PROJS[p]);
                     let (n, k) = if p == 2 { (h, i) } else { (i, h) };
@@ -707,6 +712,11 @@ impl Plan {
 
         let mut tensors = Vec::new();
         let mut max_lens = [0; 3];
+        let nominal = config["moe_intermediate_size"].as_u64().unwrap_or(2048) as usize;
+        let latent = config["moe_latent_size"].as_u64().unwrap_or(nominal as u64) as usize;
+        if latent == 0 || latent % 32 != 0 {
+            return Err("invalid ERNIE-5.5 latent width".into());
+        }
         let layer_names = (first..n_layers)
             .map(|l| format!("model.layers.{l}"))
             .chain(mtp.into_iter().map(|l| format!("model.mtp.{l}")));
@@ -721,7 +731,16 @@ impl Plan {
                     max_lens[p] = max_lens[p].max(parsed.len());
                     Ok(parsed)
                 };
-                tensors.push([projection(0)?, projection(1)?, projection(2)?]);
+                let projections = [projection(0)?, projection(1)?, projection(2)?];
+                let name = &projections[0].data.name;
+                let width = mx_width(index.get(name)?, name, nominal, 32)?;
+                for (p, proj) in projections.iter().enumerate() {
+                    let shape = if p == 2 { [latent, width / 2] } else { [width, latent / 2] };
+                    if index.get(&proj.data.name)?.shape != shape {
+                        return Err(format!("expected {} shape {shape:?}", proj.data.name).into());
+                    }
+                }
+                tensors.push(projections);
             }
         }
         Ok(Self {
@@ -824,11 +843,13 @@ impl Plan {
             let mut order: Vec<usize> = (0..total_experts).collect();
             order.sort_unstable_by_key(|&k| (all_raw[k].w1_s.shard, all_raw[k].w1_s.offset));
             let mut keep_rows = vec![Vec::<u32>::new(); total_experts];
-            let mut scale_buf = vec![0u8; cfg.expert_hidden_dim * (cfg.expert_latent_dim / 32)];
+            let mut scale_buf = Vec::new();
             let mut pruned_cnt = 0usize;
             let mut total_kept_rows = 0u64;
             for key in order {
                 let span = &all_raw[key].w1_s;
+                scale_buf.resize(span.bytes as usize, 0);
+                let width = scale_buf.len() / (cfg.expert_latent_dim / 32);
                 index
                     .shard_file(span.shard)?
                     .read_exact_at(&mut scale_buf, span.offset)
@@ -843,16 +864,16 @@ impl Plan {
                     })?;
                 let kept = select_live_mxfp4_rows(
                     &scale_buf,
-                    cfg.expert_hidden_dim,
+                    width,
                     cfg.expert_latent_dim / 32,
                     prune_exp,
                 );
-                if kept.len() < cfg.expert_hidden_dim {
+                if kept.len() < width {
                     pruned_cnt += 1;
                     total_kept_rows += kept.len() as u64;
                     keep_rows[key] = kept;
                 } else {
-                    total_kept_rows += cfg.expert_hidden_dim as u64;
+                    total_kept_rows += width as u64;
                 }
             }
 
@@ -903,7 +924,6 @@ impl Plan {
             );
             Some(Mistral5PrunePlan {
                 prune_exp,
-                expert_hidden: cfg.expert_hidden_dim,
                 expert_latent: cfg.expert_latent_dim,
                 keep_rows,
                 raw_spans,
@@ -1038,8 +1058,8 @@ impl Plan {
                                 .iter()
                                 .map(|job| {
                                     let k = job.key;
-                                    let eh = prune.expert_hidden;
                                     let lat = prune.expert_latent;
+                                    let eh = job.w1_s.len() / (lat / 32);
                                     sc.spawn(move || {
                                         (
                                             k,
@@ -1192,6 +1212,17 @@ impl Plan {
     }
 }
 
+fn mx_width(w1: &TensorLoc, name: &str, nominal: usize, align: usize) -> Result<usize> {
+    let width = w1.shape.first().copied().unwrap_or(0);
+    if width == 0 || width > nominal || width % 32 != 0 || width % align != 0 {
+        return Err(format!(
+            "invalid {name} width {width}, expected a positive multiple of {align} up to {nominal}"
+        )
+        .into());
+    }
+    Ok(width)
+}
+
 fn ernie_projection(index: &SafetensorsIndex, prefix: &str) -> Result<Projection> {
     let weight_name = format!("{prefix}.weight");
     let scale_name = format!("{prefix}.weight_scale_inv");
@@ -1249,7 +1280,6 @@ fn mistral5_projections(
     expert_hidden: usize,
     expert_latent: usize,
 ) -> Result<([Projection; 3], Mistral5RawSpans)> {
-    let half_h = expert_hidden / 2;
     let w1_w_name = format!("{prefix}.w1.weight");
     let w1_s_name = format!("{prefix}.w1.weight_scale");
     let w2_w_name = format!("{prefix}.w2.weight");
@@ -1260,6 +1290,8 @@ fn mistral5_projections(
     let w2_w = index.get(&w2_w_name)?;
     let w2_s = index.get(&w2_s_name)?;
 
+    let expert_hidden = mx_width(w1_w, &w1_w_name, expert_hidden, 32)?;
+    let half_h = expert_hidden / 2;
     let w1_w_exp = [expert_hidden, expert_latent / 2];
     let w1_s_exp = [expert_hidden, expert_latent / 32];
     let w2_w_exp = [expert_latent, expert_hidden / 2];
@@ -2441,17 +2473,17 @@ mod tests {
     fn ernie_checkpoint(dir: &Path, draft: bool, change_tensor: impl Fn(&str, &mut Value)) {
         fs::write(
             dir.join("config.json"),
-            r#"{"model_type":"ernie5_5_moe","num_hidden_layers":3,"first_k_dense_replace":1,"n_routed_experts":4}"#,
+            r#"{"model_type":"ernie5_5_moe","num_hidden_layers":3,"first_k_dense_replace":1,"n_routed_experts":4,"moe_intermediate_size":32,"moe_latent_size":32}"#,
         ).unwrap();
         let mut weight_map = serde_json::Map::new();
         for (file, suffix, dtype, shape, len, base) in [
-            ("weights.safetensors", "weight", "I8", [2, 32], 64, 0),
+            ("weights.safetensors", "weight", "I8", [32, 16], 512, 0),
             (
                 "scales.safetensors",
                 "weight_scale_inv",
                 "F8_E8M0",
-                [2, 2],
-                4,
+                [32, 1],
+                32,
                 128,
             ),
         ] {
@@ -2767,12 +2799,12 @@ mod tests {
                 assert_eq!(projection.offset, offset as u64);
                 assert_eq!(
                     (projection.len, projection.aligned_len, projection.k2),
-                    (68, 4096, 8)
+                    (544, 4096, 8)
                 );
                 let fill = (key * 3 + p) as u8;
-                assert_eq!(bytes[offset..offset + 64], [fill; 64]);
-                assert_eq!(bytes[offset + 64..offset + 68], [128 + fill; 4]);
-                assert_eq!(bytes[offset + 68..offset + 4096], [0; 4096 - 68]);
+                assert_eq!(bytes[offset..offset + 512], [fill; 512]);
+                assert_eq!(bytes[offset + 512..offset + 544], [128 + fill; 32]);
+                assert_eq!(bytes[offset + 544..offset + 4096], [0; 4096 - 544]);
                 offset += 4096;
             }
         }
@@ -2838,7 +2870,7 @@ mod tests {
             ("weight", "shape", json!([2, 30]), "columns divisible by 16"),
             ("weight", "shape", json!([1, 32]), "matching its byte count"),
             ("weight_scale_inv", "dtype", json!("I8"), "F8_E8M0 or U8"),
-            ("weight_scale_inv", "shape", json!([1, 4]), "shape [2, 2]"),
+            ("weight_scale_inv", "shape", json!([1, 32]), "shape [32, 1]"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path();

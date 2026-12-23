@@ -6,6 +6,7 @@
 //! - `m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0..1.0>`
 //! - `m3tis reap info <reap.bin> [--ratio <0.25> ...]`
 
+mod export_hf;
 mod neurons;
 
 use crate::{parse_dense_exl3_mode, parse_weight_cache_opts, registry};
@@ -46,6 +47,7 @@ usage: m3tis reap info <reap.bin> [--ratio <0.0..1.0>]
 pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     match args.first().map(String::as_str) {
         Some("calibrate") => cmd_calibrate(&args[1..]),
+        Some("export-hf") => export_hf::run(&args[1..]),
         Some("prune-neurons") => neurons::run(&args[1..]),
         Some("prune") => cmd_prune(&args[1..]),
         Some("info") => cmd_info(&args[1..]),
@@ -54,14 +56,15 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             eprintln!("  {CALIBRATE_USAGE}");
             eprintln!("  {PRUNE_USAGE}");
             eprintln!("  {}", neurons::USAGE);
+            eprintln!("  {}", export_hf::USAGE);
             eprintln!("  {INFO_USAGE}");
             if args.is_empty() {
-                return Err("missing reap subcommand (expected calibrate, prune, prune-neurons, or info)".into());
+                return Err("missing reap subcommand (expected calibrate, prune, prune-neurons, export-hf, or info)".into());
             }
             Ok(())
         }
         Some(other) => Err(format!(
-            "unknown reap subcommand '{other}' (expected calibrate, prune, prune-neurons, or info)"
+            "unknown reap subcommand '{other}' (expected calibrate, prune, prune-neurons, export-hf, or info)"
         )
         .into()),
     }
