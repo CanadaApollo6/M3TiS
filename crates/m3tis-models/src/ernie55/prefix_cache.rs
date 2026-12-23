@@ -46,6 +46,7 @@ impl PrefixCache {
                 let pack_id = digest_pack_identity(pack, pool.pack_fd(), meta, &pool.catalog)?;
                 let mut h = StreamingHasher::new();
                 h.update(b"ernie55_pfx_v1");
+                h.update(opts.dsa_cache_tag().as_bytes());
                 h.update(&crate::prefix_disk::fnv1a_u64(config).to_le_bytes());
                 h.update(&weights.source_content_digest.to_le_bytes());
                 h.update(&pack_id.to_le_bytes());

@@ -337,6 +337,7 @@ impl Ernie55Engine {
         let mut block = Block {
             stream: &e.stream,
             ops: &e.ops,
+            dosa: e.dosa.as_ref(),
             glm: &e.glm,
             linear: &e.linear,
             add: &e.add,
@@ -527,6 +528,7 @@ impl Ernie55Engine {
         let mut block = Block {
             stream: &e.stream,
             ops: &e.ops,
+            dosa: e.dosa.as_ref(),
             glm: &e.glm,
             linear: &e.linear,
             add: &e.add,
@@ -711,6 +713,7 @@ impl Scratch {
 pub(super) struct Block<'a> {
     pub(super) stream: &'a m3tis_cuda::Stream,
     pub(super) ops: &'a m3tis_cuda::ernie55_ops::Ernie55Ops,
+    pub(super) dosa: Option<&'a m3tis_cuda::dosa_plus::DosaPlusOps>,
     pub(super) glm: &'a m3tis_cuda::glm_ops::GlmOpsKernels,
     pub(super) linear: &'a m3tis_cuda::linear::LinearKernels,
     pub(super) add: &'a m3tis_cuda::dflash_gen::DFlashGenKernels,
@@ -1250,22 +1253,25 @@ impl Block<'_> {
             for start in (0..rows.len()).step_by(tile) {
                 let n = tile.min(rows.len() - start);
                 let q_stride = HEADS * IDX_DIM;
-                self.ops.indexer_score_topk(
-                    stream,
-                    q.slice(start * q_stride, n * q_stride)?,
-                    index_scored,
-                    weights.slice(start * stride, n * stride)?,
-                    heads
-                        .map(|h| h.slice(start * stride, n * stride))
-                        .transpose()?,
-                    pos.slice(start, n)?,
-                    scores,
-                    indices.slice(start * SELECTION, n * SELECTION)?,
-                    lens.slice(start, n)?,
-                    n as u32,
-                    IDX_TOPK as u32,
-                    SWA as u32,
-                )?;
+                let q = q.slice(start * q_stride, n * q_stride)?;
+                let weights = weights.slice(start * stride, n * stride)?;
+                let pos = pos.slice(start, n)?;
+                let indices = indices.slice(start * SELECTION, n * SELECTION)?;
+                let lens = lens.slice(start, n)?;
+                if let Some(op) = self.dosa.filter(|op| {
+                    heads.is_none() && op.eligible(index_capacity as u32, 1, IDX_TOPK as u32)
+                }) {
+                    self.ops.indexer_dosa(
+                        op, stream, q, index_scored, weights, pos, scores, indices, lens,
+                        n as u32, IDX_TOPK as u32, SWA as u32,
+                    )?;
+                } else {
+                    let heads = heads.map(|h| h.slice(start * stride, n * stride)).transpose()?;
+                    self.ops.indexer_score_topk(
+                        stream, q, index_scored, weights, heads, pos, scores, indices, lens,
+                        n as u32, IDX_TOPK as u32, SWA as u32,
+                    )?;
+                }
             }
             Some((indices, lens, SELECTION as u32))
         } else {

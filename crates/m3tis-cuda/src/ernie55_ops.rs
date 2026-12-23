@@ -215,6 +215,26 @@ impl<const N: usize> Launch<'_, N> {
         }
     }
 }
+fn validate(s: &Stream, args: &[Arg<'_>]) -> Result<()> {
+    for (i, arg) in args.iter().enumerate() {
+        match *arg {
+            Arg::Dim(d) => ensure(d <= i32::MAX as u32, "dimension exceeds CUDA int")?,
+            Arg::Buffer(ctx, lo, hi, write) => {
+                ensure(ctx.ctx == s.ctx.ctx, "buffer belongs to another context")?;
+                for other in &args[..i] {
+                    if let Arg::Buffer(_, start, end, other_write) = *other {
+                        ensure(
+                            !(write || other_write) || lo >= end || start >= hi,
+                            "overlapping kernel buffers",
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 fn prepare<'a, const N: usize>(
     func: &'a CudaFunction,
     s: &'a Stream,
@@ -233,23 +253,7 @@ fn prepare<'a, const N: usize>(
         func.ctx.ctx == s.ctx.ctx,
         "stream belongs to another context",
     )?;
-    for (i, arg) in args.iter().enumerate() {
-        match *arg {
-            Arg::Dim(d) => ensure(d <= i32::MAX as u32, "dimension exceeds CUDA int")?,
-            Arg::Buffer(ctx, lo, hi, write) => {
-                ensure(ctx.ctx == s.ctx.ctx, "buffer belongs to another context")?;
-                for other in &args[..i] {
-                    if let Arg::Buffer(_, start, end, other_write) = *other {
-                        ensure(
-                            !(write || other_write) || lo >= end || start >= hi,
-                            "overlapping kernel buffers",
-                        )?;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    validate(s, &args)?;
     // The little-endian CUDA driver copies the low 4 or 8 bytes according to the cubin ABI.
     Ok(Launch {
         func,
@@ -1374,8 +1378,8 @@ impl Ernie55Ops {
         call!(
             self.indexer_score,
             s,
-            (t, cap.div_ceil(8).min(65535), cap.div_ceil(8 * 65535)),
-            256,
+            (t.div_ceil(4), cap.div_ceil(64).min(65535), cap.div_ceil(64 * 65535)),
+            128,
             q.read([t, 64, 128])?,
             cache.suffix.read([suffix_rows, 128])?,
             weights.read([t, h])?,
@@ -1389,8 +1393,30 @@ impl Ernie55Ops {
             topk,
             window,
             cache.read_prefix(prefix_rows, 128)?,
-            prefix_rows
+            prefix_rows,
+            t
         )
+    }
+
+    /// Score full-head queries with DoSA++ and append the native SWA tail.
+    pub fn indexer_dosa(
+        &self, dosa: &crate::dosa_plus::DosaPlusOps, s: &Stream, q: Bf16, cache: KvCache,
+        weights: F32, pos: I32, scores: F32, indices: I32, lens: I32,
+        rows: u32, topk: u32, window: u32,
+    ) -> Result<()> {
+        let (split, suffix, width) = cache.shape(128)?;
+        let stride = topk.checked_add(window).ok_or(invalid("index stride overflow"))?;
+        validate(s, &[
+            q.read([rows, 64, 128])?, cache.suffix.read([suffix, 128])?,
+            cache.read_prefix(split, 128)?, weights.read([rows, 64])?, pos.read([rows])?,
+            scores.write([rows, width])?, indices.write([rows, stride])?, lens.write([rows])?,
+        ])?;
+        dosa.run(s, crate::dosa_plus::Launch {
+            q: q.ptr, keys: cache.suffix.ptr, prefix: cache.prefix.map_or(0, |p| p.ptr),
+            w: weights.ptr, pos: pos.ptr, scores: scores.ptr, out: indices.ptr, lens: lens.ptr,
+            rows, heads: 64, width, topk, stride, ratio: 1, split, qscale: 1., wscale: 1.,
+            ..Default::default()
+        })
     }
 
     /// Score history, select up to 2048 positions, then append SWA. Scratch is [t, cache rows].

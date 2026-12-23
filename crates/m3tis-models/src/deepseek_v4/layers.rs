@@ -10,13 +10,14 @@ use m3tis_cuda::{
 };
 pub(super) struct Kernels {
     pub ops: DeepseekV4Ops,
+    dosa: Option<m3tis_cuda::dosa_plus::DosaPlusOps>,
     pub linear: LinearKernels,
     pub glm: GlmOpsKernels,
     reduce: Nvfp4MoeKernels,
     exl: Option<(Exl3DenseKernels, Exl3DenseScratch)>,
 }
 impl Kernels {
-    pub fn load(ctx: &Arc<CudaContext>, c: &DeepseekV4Config, rows: usize) -> Result<Self> {
+    pub fn load(ctx: &Arc<CudaContext>, c: &DeepseekV4Config, rows: usize, opts: &LoadOptions) -> Result<Self> {
         let exl = if c.kind == ExpertKind::Exl3 {
             let k = [
                 c.h,
@@ -44,6 +45,7 @@ impl Kernels {
         };
         Ok(Self {
             ops: DeepseekV4Ops::load(ctx)?,
+            dosa: opts.load_dosa(ctx)?,
             linear: LinearKernels::load(ctx)?,
             glm: GlmOpsKernels::load(ctx)?,
             reduce: Nvfp4MoeKernels::load(ctx)?,
@@ -578,42 +580,54 @@ impl Block<'_> {
                     .is_some_and(|i| l > i)
                     .then(|| view(&b.mask))
                     .transpose()?;
-                ops.idx_score(
-                    s,
-                    view(&b.iq)?,
-                    keys,
-                    view(&b.iw)?,
-                    pos,
-                    mask,
-                    view(&b.scores)?,
-                    rows,
-                    c.index_heads as u32,
-                    width,
-                    r as u32,
-                )?;
-                if c.candidate == Some(l) {
-                    ops.select_candidate_blocks(
+                // The CED producer also needs all scores to construct the next mask.
+                if let Some(op) = self.k.dosa.as_ref().filter(|op| {
+                    mask.is_none() && c.candidate != Some(l)
+                        && op.eligible(width, r as u32, c.index_topk as u32)
+                }) {
+                    ops.idx_dosa(
+                        op, s, view(&b.iq)?, keys, view(&b.iw)?, pos, view(&b.scores)?,
+                        view(&b.indices)?, rows, c.index_heads as u32, width, r as u32,
+                        c.index_topk as u32,
+                    )?;
+                } else {
+                    ops.idx_score(
+                        s,
+                        view(&b.iq)?,
+                        keys,
+                        view(&b.iw)?,
+                        pos,
+                        mask,
+                        view(&b.scores)?,
+                        rows,
+                        c.index_heads as u32,
+                        width,
+                        r as u32,
+                    )?;
+                    if c.candidate == Some(l) {
+                        ops.select_candidate_blocks(
+                            s,
+                            view(&b.scores)?,
+                            pos,
+                            view(&b.mask)?,
+                            rows,
+                            width,
+                            r as u32,
+                            c.candidate_blocks as u32,
+                        )?
+                    }
+                    ops.idx_topk(
                         s,
                         view(&b.scores)?,
                         pos,
-                        view(&b.mask)?,
+                        view(&b.indices)?,
                         rows,
                         width,
                         r as u32,
-                        c.candidate_blocks as u32,
-                    )?
+                        c.index_topk as u32,
+                        0,
+                    )?;
                 }
-                ops.idx_topk(
-                    s,
-                    view(&b.scores)?,
-                    pos,
-                    view(&b.indices)?,
-                    rows,
-                    width,
-                    r as u32,
-                    c.index_topk as u32,
-                    0,
-                )?;
             }
             Some(Compressed {
                 cache,

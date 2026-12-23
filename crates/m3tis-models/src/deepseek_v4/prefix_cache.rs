@@ -37,6 +37,7 @@ impl PrefixCache {
             let cap = max_bytes_from_gib(opts.prefix_cache_max_gib)?;
             let mut h = StreamingHasher::new();
             h.update(b"deepseek_v4_pfx_v2");
+            h.update(opts.dsa_cache_tag().as_bytes());
             h.update(raw);
             if let Some(spec) = vision {
                 h.update(spec.fingerprint_tag().as_bytes());

@@ -209,6 +209,9 @@ impl MoeTopkNormCalibration {
 
 #[derive(Debug, Clone)]
 pub struct Glm53LoadOptions {
+    pub dsa_selector: crate::engine::DsaSelectorMode,
+    /// Zero chooses 24,576 visible token keys or 49,152 pooled keys.
+    pub dsa_min_keys: usize,
     /// Optional M3TISPAT-v1 edits applied after loading or caching clean weights.
     pub weight_patch_path: Option<PathBuf>,
     /// Pack large dense/attention/shared linears to on-GPU affine Q4 (`gs=64`).
@@ -299,6 +302,8 @@ pub struct Glm53LoadOptions {
 impl Default for Glm53LoadOptions {
     fn default() -> Self {
         Self {
+            dsa_selector: Default::default(),
+            dsa_min_keys: 0,
             weight_patch_path: None,
             pack_dense_q4: true,
             pack_dense_q3: false,
@@ -1676,6 +1681,7 @@ pub struct Glm53Model {
     picks_ready: Event,
     lin: LinearKernels,
     glm: GlmOpsKernels,
+    dosa: Option<m3tis_cuda::dosa_plus::DosaPlusOps>,
     dice: DiceOpsKernels,
     router_remap: RouterRemapKernels,
     exl3: Exl3MoeKernels,
@@ -1945,6 +1951,35 @@ pub(crate) fn read_mem_available_gib() -> Option<f64> {
 }
 
 impl Glm53Model {
+    #[allow(clippy::too_many_arguments)]
+    fn select_dsa(
+        &self, dsa: &DsaState, keys: u64, pos: usize, width: usize, rows: usize,
+        trunk: usize, branch: usize, ctrl: u64,
+    ) -> m3tis_cuda::Result<()> {
+        let s = &self.compute_stream;
+        let (q, w, scores) = (dsa.qi.ptr(), dsa.w_raw.ptr(), dsa.scores.ptr());
+        let (tokens, counts) = (dsa.tokens.ptr(), dsa.counts.ptr());
+        let qscale = (DSA_DIM as f32).powf(-0.5);
+        let wscale = (DSA_HEADS as f32).powf(-0.5);
+        if let Some(op) = self.dosa.as_ref().filter(|op| {
+            op.eligible(width as u32, DSA_KPOOL as u32, DSA_TOPK_POOLS as u32)
+        }) {
+            // Same DsaState allocations as the native pair below. The compute
+            // stream also orders all accesses to the per-model workspace.
+            return unsafe {
+                op.glm(s, q, w, keys, scores, tokens, counts, pos, width, dsa.pk_cap,
+                       DSA_TOKEN_STRIDE, rows, trunk, branch, ctrl, qscale, wscale)
+            };
+        }
+        self.glm.dsa_score_pools_ctrl(
+            s, q, w, keys, scores, pos, width, dsa.pk_cap, DSA_HEADS, qscale, wscale, rows, ctrl,
+        )?;
+        self.glm.dsa_select_tokens_ctrl(
+            s, scores, tokens, counts, pos, width, DSA_TOPK_POOLS, DSA_TOKEN_STRIDE,
+            rows, trunk, branch, ctrl,
+        )
+    }
+
     fn capture_prefix_snapshot(
         &self,
         st: &Glm53State,
@@ -3446,6 +3481,7 @@ impl Glm53Model {
         let picks_ready = ctx.event()?;
         let lin = LinearKernels::load(ctx)?;
         let glm = GlmOpsKernels::load(ctx)?;
+        let dosa = opts.load_dosa(ctx)?;
         let dice = DiceOpsKernels::load(ctx)?;
         let router_remap = RouterRemapKernels::load(ctx)?;
         let exl3 = Exl3MoeKernels::load(ctx)?;
@@ -4278,6 +4314,7 @@ impl Glm53Model {
                 if pruned_hash != 0 {
                     fp_str.push_str(&format!(":reap={pruned_hash:016x}"));
                 }
+                fp_str.push_str(&opts.dsa_cache_tag());
                 Ok(glm_prefix_fingerprint(fp_str, patch_sha256))
             })();
             match fp_res {
@@ -4311,6 +4348,7 @@ impl Glm53Model {
         };
 
         let model = Self {
+            dosa,
             patch_sha256,
             wsp_probe_dir: None,
             wsp_probe_moe_rows: 0,
@@ -5841,37 +5879,8 @@ impl Glm53Model {
                         } else {
                             ((st.pos + rows) / DSA_KPOOL).min(dsa.pk_cap).max(DSA_TOPK_POOLS + 1)
                         };
-                        let qscale = (DSA_DIM as f32).powf(-0.5);
-                        let wscale = (DSA_HEADS as f32).powf(-0.5);
-                        self.glm.dsa_score_pools_ctrl(
-                            &self.compute_stream,
-                            dsa.qi.ptr(),
-                            dsa.w_raw.ptr(),
-                            pk_ptr,
-                            dsa.scores.ptr(),
-                            st.pos,
-                            eff_np,
-                            dsa.pk_cap,
-                            DSA_HEADS,
-                            qscale,
-                            wscale,
-                            rows,
-                            ctrl_ptr,
-                        )?;
-                        self.glm.dsa_select_tokens_ctrl(
-                            &self.compute_stream,
-                            dsa.scores.ptr(),
-                            dsa.tokens.ptr(),
-                            dsa.counts.ptr(),
-                            st.pos,
-                            eff_np,
-                            DSA_TOPK_POOLS,
-                            DSA_TOKEN_STRIDE,
-                            rows,
-                            tree_trunk_len,
-                            tree_b_start,
-                            ctrl_ptr,
-                        )?;
+                        self.select_dsa(dsa, pk_ptr, st.pos, eff_np, rows,
+                                        tree_trunk_len, tree_b_start, ctrl_ptr)?;
                         if let Some(sc_ptr) = kv_sc_ptr {
                             self.glm.mla_attend_sparse_q8_ctrl(
                                 &self.compute_stream,
@@ -8946,35 +8955,8 @@ impl Glm53Model {
                                     )?;
                                     let np_vis =
                                         ((cur_pos + m) / DSA_KPOOL).min(dsa.pk_cap).max(DSA_TOPK_POOLS + 1);
-                                    let qscale = (DSA_DIM as f32).powf(-0.5);
-                                    let wscale = (DSA_HEADS as f32).powf(-0.5);
-                                    self.glm.dsa_score_pools(
-                                        &self.compute_stream,
-                                        dsa.qi.ptr(),
-                                        dsa.w_raw.ptr(),
-                                        pk_ptr,
-                                        dsa.scores.ptr(),
-                                        cur_pos,
-                                        np_vis,
-                                        dsa.pk_cap,
-                                        DSA_HEADS,
-                                        qscale,
-                                        wscale,
-                                        m,
-                                    )?;
-                                    self.glm.dsa_select_tokens(
-                                        &self.compute_stream,
-                                        dsa.scores.ptr(),
-                                        dsa.tokens.ptr(),
-                                        dsa.counts.ptr(),
-                                        cur_pos,
-                                        np_vis,
-                                        DSA_TOPK_POOLS,
-                                        DSA_TOKEN_STRIDE,
-                                        m,
-                                        0,
-                                        0,
-                                    )?;
+                                    self.select_dsa(dsa, pk_ptr, cur_pos, np_vis, m,
+                                                    0, 0, 0)?;
                                     if let Some(t) = dt3 { self.compute_stream.synchronize()?; td_mla_dsa += t.elapsed().as_secs_f64(); }
                                     let dt4 = if do_detail { Some(Instant::now()) } else { None };
                                     if let Some(sc_ptr) = kv_sc_ptr {
@@ -10197,6 +10179,7 @@ mod tests {
         };
 
         let model = Glm53Model {
+            dosa: None,
             patch_sha256: None,
             wsp_probe_dir: None,
             wsp_probe_moe_rows: 0,

@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <stdint.h>
+#include "dsa_tc.cuh"
 
 using bf = __nv_bfloat16;
 using byte = uint8_t;
@@ -108,17 +109,8 @@ KERNEL ds4_linear_scalar(const bf *x, const byte *w, const void *s, bf *y, int r
 
 // A warp computes 16 outputs by 8 tokens. Lane (g,t) holds eight consecutive
 // K values, with the same K permutation applied on both sides of each MMA.
-static __device__ __forceinline__ void mma(float *c, unsigned a, unsigned b, unsigned d, unsigned e,
-                                           unsigned x, unsigned y) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a), "r"(b), "r"(d), "r"(e), "r"(x), "r"(y));
-}
-static __device__ __forceinline__ void mma32(float *c, uint4 a, uint4 b, uint4 x) {
-    mma(c, a.x, b.x, a.y, b.y, x.x, x.y);
-    mma(c, a.z, b.z, a.w, b.w, x.z, x.w);
-}
+using dsa_tc::mma;
+using dsa_tc::mma32;
 static __device__ uint4 load8(const bf *x) { return *reinterpret_cast<const uint4 *>(x); }
 template <bool FP4> static __device__ __forceinline__ uint4 unpack(const byte *w, size_t i) {
     if constexpr (FP4) {
@@ -579,45 +571,9 @@ static __device__ int reachable(int pos, int ratio, int capacity) {
 // Sixteen keys per warp, eight heads per MMA tile. Reduce four lane pairs
 // of rectified dot products into the two position scores owned by each quad.
 KERNEL ds4_idx_score(const bf *q, const bf *keys, const bf *weight, const int *pos,
-                     const byte *mask, float *scores, int heads, int width, int ratio) {
-    int r = blockIdx.x, base = blockIdx.y * 64 + threadIdx.x / 32 * 16;
-    int len = reachable(pos[r], ratio, width), g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
-    if (base >= width)
-        return;
-    size_t row = size_t(r) * width;
-    bool live[2];
-#pragma unroll
-    for (int b = 0; b < 2; b++) {
-        int j = base + g + 8 * b;
-        live[b] = j < len && (!mask || mask[row + j]);
-    }
-    float sum[2] = {};
-    if (__any_sync(0xffffffff, live[0] || live[1])) {
-        uint4 k[2][4] = {};
-#pragma unroll
-        for (int b = 0; b < 2; b++)
-            if (live[b])
-                for (int i = 0; i < 4; i++)
-                    k[b][i] = load8(keys + size_t(base + g + 8 * b) * 128 + 32 * i + 8 * t);
-        for (int h = 0; h < heads; h += 8) {
-            float acc[4] = {};
-#pragma unroll
-            for (int i = 0; i < 4; i++)
-                mma32(acc, k[0][i], k[1][i],
-                      load8(q + (size_t(r) * heads + h + g) * 128 + 32 * i + 8 * t));
-#pragma unroll
-            for (int i = 0; i < 4; i++)
-                sum[i / 2] +=
-                    fmaxf(acc[i], 0.f) * float(weight[size_t(r) * heads + h + t * 2 + i % 2]);
-        }
-    }
-#pragma unroll
-    for (int i = 0; i < 2; i++) {
-        float v = sum4(sum[i], 1) * rsqrtf(128.f * heads);
-        int j = base + g + 8 * i;
-        if (!t && j < width)
-            scores[row + j] = live[i] ? v : -CUDART_INF_F;
-    }
+                     const byte *mask, float *scores, int heads, int width, int ratio, int rows) {
+    dsa_tc::index<false>(q, keys, weight, nullptr, pos, mask, scores, heads, width, ratio,
+                         rows, 0, 0, nullptr, 0, nullptr, width);
 }
 static __device__ unsigned ordered(float x) {
     unsigned u = __float_as_uint(x);

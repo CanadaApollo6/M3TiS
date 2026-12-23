@@ -117,6 +117,7 @@ pub struct Ernie55Engine {
     pub(crate) cfg: Ernie55Config,
     pub(crate) stream: Stream,
     pub(crate) ops: Ernie55Ops,
+    dosa: Option<m3tis_cuda::dosa_plus::DosaPlusOps>,
     pub(crate) glm: GlmOpsKernels,
     pub(crate) linear: LinearKernels,
     add: DFlashGenKernels,
@@ -185,6 +186,7 @@ impl Ernie55Engine {
         let chunk_rows = opts.max_chunk_rows.clamp(1, PREFILL_ROWS).min(opts.max_ctx);
         let stream = ctx.stream()?;
         let ops = Ernie55Ops::load(ctx)?;
+        let dosa = opts.load_dosa(ctx)?;
         let glm = GlmOpsKernels::load(ctx)?;
         let linear = LinearKernels::load(ctx)?;
         let add = DFlashGenKernels::load(ctx)?;
@@ -339,6 +341,7 @@ impl Ernie55Engine {
             cfg,
             stream,
             ops,
+            dosa,
             glm,
             linear,
             add,

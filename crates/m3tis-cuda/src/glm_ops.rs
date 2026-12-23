@@ -1201,7 +1201,7 @@ impl GlmOpsKernels {
             &mut ctrl as *mut _ as *mut c_void,
         ];
         if heads == 32 && np_stride >= 32 {
-            let grid_x = rows.max(1) as u32;
+            let grid_x = rows.div_ceil(4).max(1) as u32;
             let grid_y = ((np_stride + 31) / 32).max(1) as u32;
             unsafe {
                 self.dsa_score_pools_tc

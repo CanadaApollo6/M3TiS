@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include "dsa_tc.cuh"
 
 namespace m3tis_glm {
 
@@ -1521,10 +1522,7 @@ __global__ void __launch_bounds__(256) m3tis_dsa_score_pools(
     }
 }
 
-// 3b. Milestone 7: Ampere sm_86 BF16 Tensor Core DSA Pool Scoring (`heads == 32, D == 128`)!
-//     Computes all 32 heads x 32 pools per CTA using mma.sync.m16n8k16.row.col.f32.bf16.bf16.f32 +
-//     register-only 32-head reduction (0 smem reduction, ~8-12x faster at 32K-64K context!).
-// Launch: grid(rows, (np_stride + 31) / 32, 1), block(128, 1, 1) -> 4 warps = 32 pools/CTA
+// Four queries share 32 pools per CTA.
 __global__ void __launch_bounds__(128) m3tis_dsa_score_pools_tc(
     const __nv_bfloat16* __restrict__ qi,       // [rows, 32, 128]
     const __nv_bfloat16* __restrict__ w_raw,    // [rows, 32]
@@ -1541,113 +1539,8 @@ __global__ void __launch_bounds__(128) m3tis_dsa_score_pools_tc(
 ) {
     if (ctrl) pos = ctrl[0];
     (void)heads;
-    const int r = blockIdx.x;
-    const int p_blk = blockIdx.y * 32;
-    if (r >= rows || p_blk >= np_stride) return;
-
-    const int tid = threadIdx.x;
-    const int npool = (pos + r + 1) / 4;
-    if (p_blk >= npool) {
-        if (tid < 32 && p_blk + tid < np_stride) {
-            scores[(size_t)r * np_stride + p_blk + tid] = -INFINITY;
-        }
-        return;
-    }
-
-    __shared__ __align__(16) __nv_bfloat16 sh_q[32][136]; // 8.5 KiB, stride 272B -> 0 bank conflicts!
-    __shared__ float sh_w[32];
-
-    const int lq_c = (tid & 15) * 8; // 0, 8, ..., 120
-    const int lq_h0 = tid >> 4;      // 0..7
-    const __nv_bfloat16* qrow = qi + (size_t)r * 32 * 128;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int hh = i * 8 + lq_h0;
-        *reinterpret_cast<uint4*>(&sh_q[hh][lq_c]) =
-            *reinterpret_cast<const uint4*>(qrow + (size_t)hh * 128 + lq_c);
-    }
-    if (tid < 32) {
-        sh_w[tid] = m3tis_glm::bf(w_raw[(size_t)r * 32 + tid]) * wscale;
-    }
-    __syncthreads();
-
-    const int warp = tid >> 5; // 0..3
-    const int lane = tid & 31;
-    const int g = lane >> 2;   // 0..7
-    const int t = lane & 3;    // 0..3
-    const int p0 = p_blk + warp * 8;
-    if (p0 >= np_stride) return;
-    if (p0 >= npool) {
-        if (lane < 8 && p0 + lane < np_stride) {
-            scores[(size_t)r * np_stride + p0 + lane] = -INFINITY;
-        }
-        return;
-    }
-
-    const int p_mine = p0 + g;
-    const __nv_bfloat16* pk_row =
-        (p_mine < npool && p_mine < np_stride)
-            ? (pk_cache + (size_t)(p_mine % pk_cap) * 128)
-            : nullptr;
-
-    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // heads 0..15
-    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // heads 16..31
-
-#pragma unroll
-    for (int ks = 0; ks < 8; ++ks) {
-        const int k0 = ks * 16 + 2 * t;
-        const uint32_t b0 = pk_row ? __ldg(reinterpret_cast<const uint32_t*>(pk_row + k0)) : 0u;
-        const uint32_t b1 = pk_row ? __ldg(reinterpret_cast<const uint32_t*>(pk_row + k0 + 8)) : 0u;
-
-        const uint32_t a00 = *reinterpret_cast<const uint32_t*>(&sh_q[g][k0]);
-        const uint32_t a01 = *reinterpret_cast<const uint32_t*>(&sh_q[g + 8][k0]);
-        const uint32_t a02 = *reinterpret_cast<const uint32_t*>(&sh_q[g][k0 + 8]);
-        const uint32_t a03 = *reinterpret_cast<const uint32_t*>(&sh_q[g + 8][k0 + 8]);
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(acc0[0]), "+f"(acc0[1]), "+f"(acc0[2]), "+f"(acc0[3])
-            : "r"(a00), "r"(a01), "r"(a02), "r"(a03), "r"(b0), "r"(b1)
-        );
-
-        const uint32_t a10 = *reinterpret_cast<const uint32_t*>(&sh_q[16 + g][k0]);
-        const uint32_t a11 = *reinterpret_cast<const uint32_t*>(&sh_q[24 + g][k0]);
-        const uint32_t a12 = *reinterpret_cast<const uint32_t*>(&sh_q[16 + g][k0 + 8]);
-        const uint32_t a13 = *reinterpret_cast<const uint32_t*>(&sh_q[24 + g][k0 + 8]);
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(acc1[0]), "+f"(acc1[1]), "+f"(acc1[2]), "+f"(acc1[3])
-            : "r"(a10), "r"(a11), "r"(a12), "r"(a13), "r"(b0), "r"(b1)
-        );
-    }
-
-    const float w0 = sh_w[g];
-    const float w1 = sh_w[g + 8];
-    const float w2 = sh_w[16 + g];
-    const float w3 = sh_w[24 + g];
-    float s_even = fmaf(w0, fmaxf(acc0[0] * qscale, 0.0f),
-                   fmaf(w1, fmaxf(acc0[2] * qscale, 0.0f),
-                   fmaf(w2, fmaxf(acc1[0] * qscale, 0.0f),
-                        w3 * fmaxf(acc1[2] * qscale, 0.0f))));
-    float s_odd  = fmaf(w0, fmaxf(acc0[1] * qscale, 0.0f),
-                   fmaf(w1, fmaxf(acc0[3] * qscale, 0.0f),
-                   fmaf(w2, fmaxf(acc1[1] * qscale, 0.0f),
-                        w3 * fmaxf(acc1[3] * qscale, 0.0f))));
-
-    s_even += __shfl_xor_sync(0xffffffffu, s_even, 16);
-    s_even += __shfl_xor_sync(0xffffffffu, s_even, 8);
-    s_even += __shfl_xor_sync(0xffffffffu, s_even, 4);
-    s_odd  += __shfl_xor_sync(0xffffffffu, s_odd, 16);
-    s_odd  += __shfl_xor_sync(0xffffffffu, s_odd, 8);
-    s_odd  += __shfl_xor_sync(0xffffffffu, s_odd, 4);
-
-    if (g == 0) {
-        const int pe = p0 + 2 * t;
-        const int po = pe + 1;
-        if (pe < np_stride) scores[(size_t)r * np_stride + pe] = (pe < npool) ? s_even : -INFINITY;
-        if (po < np_stride) scores[(size_t)r * np_stride + po] = (po < npool) ? s_odd  : -INFINITY;
-    }
+    dsa_tc::glm(qi, w_raw, pk_cache, scores, pos, np_stride, pk_cap, qscale, wscale, rows,
+                nullptr, np_stride);
 }
 
 namespace m3tis_dsa {

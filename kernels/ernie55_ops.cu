@@ -6,6 +6,7 @@
 #include <cub/block/block_radix_sort.cuh>
 #include <math_constants.h>
 #include <stdint.h>
+#include "dsa_tc.cuh"
 
 using bf = __nv_bfloat16;
 using byte = uint8_t;
@@ -864,29 +865,9 @@ KERNEL m3tis_ernie55_flashindexer_select(const bf *hidden, const bf *gate, const
 
 KERNEL m3tis_ernie55_indexer_score(const bf *q, const bf *cache, const float *weights,
                                    const int *head_ids, const int *pos, float *scores, int capacity,
-                                   int topk, int window, const bf *prefix, int prefix_rows) {
-    int t = blockIdx.x, lane = threadIdx.x % 32;
-    size_t j = (size_t(blockIdx.z) * gridDim.y + blockIdx.y) * 8 + threadIdx.x / 32;
-    int history = min(max(pos[t], -1), capacity - 1) + 1 - window;
-    if (history <= topk || j >= size_t(history))
-        return;
-    float key[4];
-    for (int i = 0; i < 4; ++i)
-        key[i] = cache_row<128>(prefix, cache, prefix_rows, int(j))[32 * i + lane];
-    int heads = head_ids ? 8 : 64;
-    float score = 0;
-    for (int i = 0; i < heads; ++i) {
-        int h = head_ids ? head_ids[size_t(t) * heads + i] : i;
-        if (unsigned(h) >= 64)
-            continue;
-        const bf *query = q + (size_t(t) * 64 + h) * 128 + lane;
-        float dot = 0;
-        for (int k = 0; k < 4; ++k)
-            dot += float(query[k * 32]) * key[k];
-        score += weights[size_t(t) * heads + i] * fmaxf(warp_sum(dot), 0.f);
-    }
-    if (!lane)
-        scores[size_t(t) * capacity + j] = score * (0.08838834764831844f / 8);
+                                   int topk, int window, const bf *prefix, int prefix_rows, int rows) {
+    dsa_tc::index<true>(q, cache, weights, head_ids, pos, nullptr, scores, head_ids ? 8 : 64,
+                        capacity, 1, rows, topk, window, prefix, prefix_rows, nullptr, capacity);
 }
 
 // The low 32 bits make smaller positions win equal scores, including signed zero.

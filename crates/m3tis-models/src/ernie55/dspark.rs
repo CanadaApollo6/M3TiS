@@ -125,6 +125,7 @@ impl Ernie55Engine {
             let block = Block {
                 stream: &self.stream,
                 ops: &self.ops,
+                dosa: self.dosa.as_ref(),
                 glm: &self.glm,
                 linear: &self.linear,
                 add: &self.add,
@@ -208,6 +209,7 @@ impl Ernie55Engine {
         let mut block = Block {
             stream: &self.stream,
             ops: &self.ops,
+            dosa: self.dosa.as_ref(),
             glm: &self.glm,
             linear: &self.linear,
             add: &self.add,

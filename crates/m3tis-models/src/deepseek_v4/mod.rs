@@ -143,7 +143,7 @@ impl DeepseekV4Engine {
             );
         let stream = ctx.stream()?;
         let (before_dense, _) = ctx.mem_info()?;
-        let kernels = Kernels::load(ctx, &cfg, chunk_rows)?;
+        let kernels = Kernels::load(ctx, &cfg, chunk_rows, opts)?;
         st.enable_content_digest();
         let weights = Weights::load(
             ctx,

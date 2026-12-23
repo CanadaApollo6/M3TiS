@@ -39,7 +39,7 @@ use m3tis_format::PackCatalog;
 use m3tis_io::{DirectFile, IoRing, IoStats, ReadOp};
 use m3tis_models::engine::{
     derive_branch_seed, detect_model_arch, open_engine, validate_moe_routing_arch, BatchSeqSpec,
-    ChatTemplateKind, GenerateRequest, LoadOptions, ModelArch, MoeTopkNormCalibration,
+    ChatTemplateKind, DsaSelectorMode, GenerateRequest, LoadOptions, ModelArch, MoeTopkNormCalibration,
     SharedPrefixBatchRequest, MAX_MOE_TOP_K, MAX_SHARED_PREFIX_BATCH,
 };
 use m3tis_models::glm53::{DenseExl3Mode, ForwardOpts, Glm53LoadOptions, Glm53Model};
@@ -127,13 +127,14 @@ fn print_usage() {
     eprintln!("  m3tis run <model|owner/repo|dir> [--engram-dir <PATH>] [--host 127.0.0.1] [--port 8080] [--preset warp] [--kv-offload-mib <MiB>] [--kv-offload-dir <dir>]");
     eprintln!("  m3tis serve <model|owner/repo|dir> [pack.m3tis] [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir> | --no-drafter] [--engram-dir <PATH>] [--solospec <dir>] [--lora <dir|repo> | --no-lora] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha]");
     eprintln!("      [--host 127.0.0.1] [--port 8080] [--model-name <id>] [--max-ctx 131072] [--prefill-batch 8192]");
+    eprintln!("      [--dsa-selector native|dosa-plus|auto] [--dsa-min-keys N] (opt-in DoSA++ screening; N in index keys, default 24576 or ~49152/ratio)");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16|ddr5] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--weight-patch <patch.safetensors>] (run and serve, Qwen3 or GLM-5.3)");
     eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
-    eprintln!("  m3tis acp [stop|status] [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>] [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
+    eprintln!("  m3tis acp [stop|status] [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>] [--dsa-selector native|dosa-plus|auto] [--dsa-min-keys N] [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
     eprintln!("  m3tis tool [list|search|schema|call] ...  (MCP control-plane CLI used inside `m3tis acp` sessions)");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
     eprintln!("  m3tis pack <checkpoint_dir> [out.m3tis | out_dir/] [--v2] [--force] [--prune-dead] [--prune-dead-exp <1..=254>]");
@@ -145,6 +146,7 @@ fn print_usage() {
     eprintln!("  m3tis bench-moe <checkpoint_dir> [pack.m3tis] [--iters 50]");
     eprintln!("  m3tis forward-check (alias bench) <model|checkpoint_dir> [pack.m3tis] (--tokens <csv> | --prompt <text> | --prompt-file <path>) [--image <path> ...]");
     eprintln!("      [--preset exact|balanced|turbo|ludicrous|warp] [--drafter <dir>] [--engram-dir <PATH>] [--solospec <dir>] [--ark-gdn <dir>] [--ark-gdn-threshold-scale <f>] [--ark-gdn-min-evict-pos <N>] [--moe-top-k <1..=16>] [--moe-topk-norm-calibration none|token_alpha] [--max-tokens 64] [--max-ctx 2048] [--prefill-batch 2048]");
+    eprintln!("      [--dsa-selector native|dosa-plus|auto] [--dsa-min-keys N] (opt-in DoSA++ screening; N in index keys, default 24576 or ~49152/ratio)");
     eprintln!("      [--kv-int8 | --no-kv-int8] [--kv-tier q4|kvarn2|int8|bf16|ddr5] [--kv-sink 64] [--kv-window 2048]");
     eprintln!("      [--kv-offload-mib <0 or >=32>] [--kv-offload-dir <dir>] (Qwen4, context >2051)");
     eprintln!("      [--prefix-cache-dir <dir>] [--prefix-cache-max-gib 8.0]");
@@ -306,6 +308,31 @@ fn parse_kv_offload(args: &[String]) -> Result<(usize, Option<PathBuf>), Box<dyn
     Ok((mib, (!dir.is_empty()).then(|| PathBuf::from(dir))))
 }
 
+fn parse_dsa_opts(args: &[String]) -> Result<(DsaSelectorMode, usize), Box<dyn std::error::Error>> {
+    let mut mode = DsaSelectorMode::Native;
+    let mut min_keys = 0;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        if !matches!(flag, "--dsa-selector" | "--dsa-min-keys") {
+            continue;
+        }
+        let value = inline.or_else(|| args.next()).ok_or_else(|| format!("missing value for {flag}"))?;
+        if flag == "--dsa-selector" {
+            mode = match value {
+                "native" => DsaSelectorMode::Native,
+                "dosa-plus" => DsaSelectorMode::DosaPlus,
+                "auto" => DsaSelectorMode::Auto,
+                _ => return Err(format!("invalid --dsa-selector '{value}' (expected native|dosa-plus|auto)").into()),
+            };
+        } else {
+            min_keys = value.parse::<usize>().ok().filter(|n| (1..=i32::MAX as usize).contains(n))
+                .ok_or_else(|| format!("invalid --dsa-min-keys '{value}' (expected a positive 32-bit count)"))?;
+        }
+    }
+    Ok((mode, min_keys))
+}
+
 fn parse_moe_routing_opts(
     args: &[String],
 ) -> Result<(Option<usize>, MoeTopkNormCalibration), Box<dyn std::error::Error>> {
@@ -415,6 +442,8 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--drafter",
     "--engram-dir",
     "--drafter-q3",
+    "--dsa-selector",
+    "--dsa-min-keys",
     "--dyn-mass",
     "--dyn-min-k",
     "--dyn-topk",
@@ -1377,6 +1406,7 @@ fn cmd_patch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Milestone 3A/3B end-to-end GLM-5.3-Flash 320B-A18B forward & decode verification on RTX 3090.
 fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let (dsa_selector, dsa_min_keys) = parse_dsa_opts(args)?;
     let moe_rows: usize = parse_flag_checked(args, "--wsp-probe-moe-rows", 0)?;
     if moe_rows > 0 && !has_flag(args, "--wsp-probe") {
         return Err("--wsp-probe-moe-rows requires --wsp-probe".into());
@@ -1791,6 +1821,8 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         }
     }
     let load_opts = Glm53LoadOptions {
+        dsa_selector,
+        dsa_min_keys,
         engram_dir: optional_path(args, "--engram-dir")?,
         weight_patch_path: optional_path(args, "--weight-patch")?,
         pack_dense_q4: !bf16_dense,
@@ -2692,6 +2724,7 @@ fn reject_probe_flags(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
 
 /// OpenAI-compatible HTTP/1.1 + SSE server (`m3tis serve` / `m3tis run`).
 fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let (dsa_selector, dsa_min_keys) = parse_dsa_opts(args)?;
     reject_probe_flags(args)?;
     let (kv_offload_mib, kv_offload_dir) = parse_kv_offload(args)?;
     let auto_pull = auto_pull_default || has_flag(args, "--auto-pull");
@@ -2832,6 +2865,8 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         }
     }
     let load_opts = LoadOptions {
+        dsa_selector,
+        dsa_min_keys,
         engram_dir: optional_path(args, "--engram-dir")?,
         weight_patch_path: optional_path(args, "--weight-patch")?,
         pack_dense_q4: !bf16_dense,
@@ -3132,7 +3167,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some("-h" | "--help" | "help") => {
             eprintln!("Usage:");
             eprintln!("  m3tis acp [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>]");
-            eprintln!("            [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
+            eprintln!("            [--dsa-selector native|dosa-plus|auto] [--dsa-min-keys N] [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
             eprintln!("  m3tis acp status [--url http://127.0.0.1:8080]");
             eprintln!("  m3tis acp stop [--port 8080]");
             return Ok(());
@@ -3140,7 +3175,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let (acp_args, extra_serve_args) = match args.iter().position(|a| a == "--") {
+    let (acp_args, mut extra_serve_args) = match args.iter().position(|a| a == "--") {
         Some(idx) => (&args[..idx], args[idx + 1..].to_vec()),
         None => (args, Vec::new()),
     };
@@ -3178,8 +3213,12 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "-h" | "--help" => {
                 eprintln!("Usage:");
                 eprintln!("  m3tis acp [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>]");
-                eprintln!("            [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
+                eprintln!("            [--dsa-selector native|dosa-plus|auto] [--dsa-min-keys N] [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
                 return Ok(());
+            }
+            "--dsa-selector" | "--dsa-min-keys" => {
+                extra_serve_args.push(flag.to_owned());
+                extra_serve_args.push(next_val(&mut i, flag)?);
             }
             "--url" => {
                 server_url = next_val(&mut i, "--url")?;
@@ -3231,6 +3270,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     // Validate URL scheme and forwarded MoE routing flags eagerly before starting the ACP transport.
     let (norm_url, _, _) = m3tis_acp::daemon::parse_http_base_url(&server_url)?;
+    parse_dsa_opts(&extra_serve_args)?;
     let _ = parse_moe_routing_opts(&extra_serve_args)?;
     reject_probe_flags(&extra_serve_args)?;
     optional_path(&extra_serve_args, "--weight-patch")?;
@@ -3339,6 +3379,8 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 DEFAULT_ARK_GDN_MIN_EVICT_POS,
             )
             .map_err(|e| format!("model preflight failed: {e}"))?;
+            let (dsa_selector, dsa_min_keys) = parse_dsa_opts(serve_args)
+                .map_err(|e| format!("model preflight failed: {e}"))?;
             let (moe_top_k, moe_topk_norm_calibration) = parse_moe_routing_opts(serve_args)
                 .map_err(|e| format!("model preflight failed: {e}"))?;
             if let Some(ref explicit_drafter) = drafter.explicit {
@@ -3370,6 +3412,8 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 drafter.dir(Some(arch), &resolved.ckpt_dir, || resolved.auto_drafter)
             };
             let load_opts = LoadOptions {
+                dsa_selector,
+                dsa_min_keys,
                 engram_dir: optional_path(serve_args, "--engram-dir")
                     .map_err(|e| format!("model preflight failed: {e}"))?,
                 weight_patch_path: optional_path(serve_args, "--weight-patch")
@@ -3427,6 +3471,30 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsa_selector_flags() {
+        use DsaSelectorMode::*;
+        let args = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(parse_dsa_opts(&[]).unwrap(), (Native, 0));
+        assert_eq!(LoadOptions::default().dsa_selector, Native);
+        assert_eq!(LoadOptions::default().dsa_min_keys, 0);
+        for (value, mode) in [("native", Native), ("dosa-plus", DosaPlus), ("auto", Auto)] {
+            let a = args(&format!("--dsa-min-keys 32768 --dsa-selector {value}"));
+            assert_eq!(parse_dsa_opts(&a).unwrap(), (mode, 32768));
+        }
+        assert_eq!(parse_dsa_opts(&args("--dsa-selector=auto --dsa-min-keys=512")).unwrap(), (Auto, 512));
+        for bad in ["--dsa-selector", "--dsa-selector invalid", "--dsa-selector=",
+                    "--dsa-min-keys", "--dsa-min-keys -1", "--dsa-min-keys 0",
+                    "--dsa-min-keys 2147483648", "--dsa-min-keys --dsa-selector"] {
+            assert!(parse_dsa_opts(&args(bad)).is_err(), "{bad}");
+        }
+        let bad = args("--dsa-selector invalid");
+        assert!(cmd_forward_check(&bad).unwrap_err().to_string().contains("--dsa-selector"));
+        assert!(cmd_serve(&bad, false).unwrap_err().to_string().contains("--dsa-selector"));
+        assert!(cmd_acp(&bad).unwrap_err().to_string().contains("--dsa-selector"));
+        assert!(cmd_acp(&args("-- --dsa-min-keys 0")).unwrap_err().to_string().contains("--dsa-min-keys"));
+    }
 
     #[test]
     fn parses_wsp_paths_and_rejects_missing_values() {

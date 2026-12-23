@@ -1020,7 +1020,7 @@ impl DeepseekV4Ops {
         call!(
             self.idx_score,
             s,
-            (rows, width.div_ceil(64), 1),
+            (rows.div_ceil(4), width.div_ceil(64), 1),
             128,
             q.read([rows, heads, 128])?,
             keys.read([width, 128])?,
@@ -1030,9 +1030,29 @@ impl DeepseekV4Ops {
             scores.write([rows, width])?,
             heads,
             width,
-            ratio
+            ratio,
+            rows
         )
     }
+    /// Only valid where no layer consumes the dense scores for CED.
+    pub fn idx_dosa(
+        &self, dosa: &crate::dosa_plus::DosaPlusOps, s: &Stream, q: Bf16, keys: Bf16,
+        weights: Bf16, pos: I32, scores: F32, idx: I32, rows: u32, heads: u32,
+        width: u32, ratio: u32, topk: u32,
+    ) -> Result<()> {
+        ratio_ok(ratio)?;
+        validate(s, &[
+            q.read([rows, heads, 128])?, keys.read([width, 128])?, weights.read([rows, heads])?,
+            pos.read([rows])?, scores.write([rows, width])?, idx.write([rows, topk])?,
+        ])?;
+        dosa.run(s, crate::dosa_plus::Launch {
+            kind: crate::dosa_plus::Kind::DeepSeek,
+            q: q.ptr, keys: keys.ptr, w: weights.ptr, pos: pos.ptr, scores: scores.ptr,
+            out: idx.ptr, rows, heads, width, topk, stride: topk, ratio, qscale: 1., wscale: 1.,
+            ..Default::default()
+        })
+    }
+
     pub fn select_candidate_blocks(
         &self,
         s: &Stream,

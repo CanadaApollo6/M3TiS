@@ -21,10 +21,44 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Native preserves full scoring. Both opt-in modes respect the minimum
+/// history and recover exact scoring per group on device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DsaSelectorMode {
+    #[default]
+    Native,
+    DosaPlus,
+    Auto,
+}
+
 /// Unified load options shared across model architectures.
 pub type LoadOptions = Glm53LoadOptions;
 
 impl LoadOptions {
+    // A cached prefix includes the effects of earlier attention selections.
+    // Preserve existing native cache identities.
+    pub(crate) fn dsa_cache_tag(&self) -> String {
+        match self.dsa_selector {
+            DsaSelectorMode::Native => String::new(),
+            DsaSelectorMode::DosaPlus | DsaSelectorMode::Auto => {
+                format!(":dosa-plus-v1={}", self.dsa_min_keys)
+            }
+        }
+    }
+
+    pub(crate) fn load_dosa(
+        &self, ctx: &Arc<CudaContext>,
+    ) -> m3tis_cuda::Result<Option<m3tis_cuda::dosa_plus::DosaPlusOps>> {
+        use m3tis_cuda::dosa_plus::{DosaConfig, DosaPlusOps};
+        if self.dsa_selector == DsaSelectorMode::Native {
+            return Ok(None);
+        }
+        DosaPlusOps::load(ctx, DosaConfig {
+            min_keys: self.dsa_min_keys,
+            ..Default::default()
+        }).map(Some)
+    }
+
     pub(crate) fn reject_weight_patch(&self) -> Result<(), Box<dyn Error>> {
         if self.weight_patch_path.is_some() {
             return Err("--weight-patch is supported only for qwen3 and glm5_next".into());
@@ -2203,4 +2237,18 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dsa_prefix_identity() {
+    let mut opts = LoadOptions::default();
+    assert_eq!(opts.dsa_cache_tag(), "");
+    opts.dsa_selector = DsaSelectorMode::Auto;
+    let auto = opts.dsa_cache_tag();
+    assert_ne!(auto, "");
+    opts.dsa_selector = DsaSelectorMode::DosaPlus;
+    assert_eq!(opts.dsa_cache_tag(), auto);
+    opts.dsa_min_keys = 8192;
+    assert_ne!(opts.dsa_cache_tag(), auto);
 }

@@ -14,6 +14,7 @@ pub mod deepseek_v4_ops;
 pub mod dflash2;
 pub mod dflash_gen;
 pub mod dice;
+pub mod dosa_plus;
 pub mod ernie55_ops;
 pub mod exl3;
 pub mod exl3_dense;

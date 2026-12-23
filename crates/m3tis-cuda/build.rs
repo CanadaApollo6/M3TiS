@@ -17,6 +17,7 @@ fn main() {
     let arch = env::var("M3TIS_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
 
     let headers = [
+        root.join("kernels/dsa_tc.cuh"),
         root.join("kernels/tiered_kv_common.cuh"),
         root.join("kernels/qwen4_sparse_decode.cuh"),
         root.join("kernels/qwen4_rotary.cuh"),
@@ -26,13 +27,17 @@ fn main() {
         println!("cargo:rerun-if-changed={}", h.display());
     }
 
-    for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "ernie55_ops", "mistral5_ops", "reap_pp_ops", "muse_glimmer_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "sparse_kv_pool", "vision_ops", "ark_gdn_ops", "dice_ops", "nemotron_h_ops", "deepseek_v4_ops"] {
+    for name in ["router_remap", "exl3_moe", "exl3_dense", "linear_q4", "glm_ops", "ernie55_ops", "mistral5_ops", "reap_pp_ops", "muse_glimmer_ops", "dflash2", "dflash_gen", "exl3_requant", "qwen35_ops", "qwen4_exp_ops", "nvfp4_moe", "inkling2_ops", "inkling2_dspark", "tiered_kv", "sparse_kv_pool", "vision_ops", "ark_gdn_ops", "dice_ops", "nemotron_h_ops", "deepseek_v4_ops", "dosa_plus_ops"] {
         let src = root.join(format!("kernels/{name}.cu"));
         let cubin = out_dir.join(format!("{name}.cubin"));
         println!("cargo:rerun-if-changed={}", src.display());
 
-        // ERNIE, Mistral 5, Muse-Glimmer, Ark-GDN, DICE, Nemotron-H, and DeepSeek V4 preserve FP32 subnormals / exact IEEE math.
-        let math_mode = if name == "ernie55_ops" || name == "mistral5_ops" || name == "reap_pp_ops" || name == "muse_glimmer_ops" || name == "ark_gdn_ops" || name == "dice_ops" || name == "nemotron_h_ops" || name == "deepseek_v4_ops" { "--ftz=false" } else { "--use_fast_math" };
+        let math_mode = match name {
+            "dosa_plus_ops" | "ernie55_ops" | "mistral5_ops" | "reap_pp_ops"
+            | "muse_glimmer_ops" | "ark_gdn_ops" | "dice_ops" | "nemotron_h_ops"
+            | "deepseek_v4_ops" => "--ftz=false",
+            _ => "--use_fast_math",
+        };
         let status = Command::new(&nvcc)
             .args([
                 &format!("-arch={arch}"),
