@@ -7,6 +7,7 @@
 
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, Stream};
 use m3tis_format::safetensors::SafetensorsIndex;
+use m3tis_format::{Exl3BlockMap, exl3_ref::copy_exl3_scale_blocks};
 use std::sync::Arc;
 
 /// `[suh_g, suh_u, svh_g, svh_u, suh_d, svh_d]`
@@ -52,14 +53,23 @@ impl Exl3ScaleBank {
         local_expert: usize,
         global_key: usize,
     ) -> std::io::Result<()> {
+        self.load_expert_masked(st, prefix, model_layer, local_expert, global_key, None, &mut [])
+    }
+
+    /// Allocate with map.kept_inter and reuse one orig_inter * 2 byte scratch across experts.
+    pub fn load_expert_masked(
+        &mut self,
+        st: &SafetensorsIndex,
+        prefix: &str,
+        model_layer: usize,
+        local_expert: usize,
+        global_key: usize,
+        map: Option<&Exl3BlockMap>,
+        scratch: &mut [u8],
+    ) -> std::io::Result<()> {
         load_expert_scales(
-            &mut self.ram,
-            self.strides,
-            st,
-            prefix,
-            model_layer,
-            local_expert,
-            global_key,
+            self.ram.each_mut().map(PinnedHostBuf::as_mut_slice),
+            self.strides, st, prefix, model_layer, local_expert, global_key, map, scratch,
         )
     }
 }
@@ -144,13 +154,13 @@ impl Exl3HostScales {
         global_key: usize,
     ) -> std::io::Result<()> {
         load_expert_scales(
-            &mut self.ram,
+            self.ram.each_mut().map(PinnedHostBuf::as_mut_slice),
             self.strides,
             st,
             prefix,
             model_layer,
             local_expert,
-            global_key,
+            global_key, None, &mut [],
         )
     }
 
@@ -164,13 +174,15 @@ impl Exl3HostScales {
 }
 
 fn load_expert_scales(
-    ram: &mut [PinnedHostBuf; NUM_SCALES],
+    ram: [&mut [u8]; NUM_SCALES],
     strides: [usize; NUM_SCALES],
     st: &SafetensorsIndex,
     prefix: &str,
     model_layer: usize,
     local_expert: usize,
     global_key: usize,
+    map: Option<&Exl3BlockMap>,
+    scratch: &mut [u8],
 ) -> std::io::Result<()> {
     let names = [
         format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.gate_proj.suh"),
@@ -183,7 +195,18 @@ fn load_expert_scales(
     for s in 0..NUM_SCALES {
         let stride = strides[s];
         let off = global_key * stride;
-        st.read_into(&names[s], &mut ram[s].as_mut_slice()[off..off + stride])?;
+        let dst = &mut ram[s][off..off + stride];
+        match map {
+            Some(m) if m.mask(global_key) == 0 => dst.fill(0),
+            Some(m) if (2..=4).contains(&s) => {
+                if stride != m.kept_inter * 2 || scratch.len() != m.orig_inter * 2 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "EXL3 scale geometry mismatch"));
+                }
+                st.read_into(&names[s], scratch)?;
+                copy_exl3_scale_blocks(scratch, m.orig_inter, m.mask(global_key), dst);
+            }
+            _ => st.read_into(&names[s], dst)?,
+        }
     }
     Ok(())
 }
@@ -337,4 +360,74 @@ impl Exl3ScaleBank {
         }
         unsafe { std::slice::from_raw_parts_mut(self.ram[idx].as_mut_ptr().add(off), stride) }
     }
+}
+
+#[test]
+fn exl3_block_scales_from_safetensors() -> std::io::Result<()> {
+    use m3tis_format::safetensors_write::{SafetensorsShardWriter, TensorMeta};
+    let path =
+        std::env::temp_dir().join(format!("m3tis-scales-{}.safetensors", std::process::id()));
+    let map = Exl3BlockMap {
+        layers: 1,
+        experts_per_layer: 2,
+        orig_inter: 512,
+        kept_inter: 256,
+        masks: vec![0, 0b1010],
+    };
+    let names = [
+        "gate_proj.suh",
+        "up_proj.suh",
+        "gate_proj.svh",
+        "up_proj.svh",
+        "down_proj.suh",
+        "down_proj.svh",
+    ];
+    let sizes = [128, 128, 512, 512, 512, 128];
+    let meta: Vec<_> = names
+        .iter()
+        .zip(sizes)
+        .map(|(name, n)| TensorMeta {
+            name: format!("model.layers.3.mlp.experts.1.{name}"),
+            dtype: "F16".into(),
+            shape: vec![n],
+            nbytes: n as u64 * 2,
+        })
+        .collect();
+    let mut writer = SafetensorsShardWriter::create(&path, &meta, None)?;
+    let raw: [Vec<u8>; 6] = std::array::from_fn(|i| {
+        (0..sizes[i])
+            .flat_map(|j| ((i * 1024 + j) as u16).to_le_bytes())
+            .collect()
+    });
+    for bytes in &raw {
+        writer.write_tensor_bytes(bytes)?;
+    }
+    writer.finish()?;
+    let index = SafetensorsIndex::open_file(&path)?;
+    let strides = [256, 256, 512, 512, 512, 256];
+    let mut banks = strides.map(|n| vec![0xff; n * 2]);
+    let mut scratch = vec![0; 1024];
+    for key in 0..2 {
+        load_expert_scales(
+            banks.each_mut().map(Vec::as_mut_slice),
+            strides,
+            &index,
+            "model.",
+            3,
+            key,
+            key,
+            Some(&map),
+            &mut scratch,
+        )?;
+    }
+    for i in 0..6 {
+        let (dead, live) = banks[i].split_at(strides[i]);
+        assert!(dead.iter().all(|&b| b == 0));
+        if (2..=4).contains(&i) {
+            assert_eq!(live, [&raw[i][256..512], &raw[i][768..]].concat());
+        } else {
+            assert_eq!(live, raw[i]);
+        }
+    }
+    std::fs::remove_file(path)
 }

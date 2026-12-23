@@ -27,7 +27,7 @@ pub(super) fn check(
     dims: Qwen4Dims,
 ) -> Result<()> {
     let raw = read_index_bytes(dir)?;
-    check_with_index_bytes(dir, st, catalog, pack, raw.as_deref(), dims)
+    check_with_index_bytes(dir, st, catalog, pack, raw.as_deref(), dims).map(|_| ())
 }
 
 /// Same as [`check`], but parses caller-supplied `model.safetensors.index.json` bytes so the
@@ -39,7 +39,8 @@ pub(super) fn check_with_index_bytes(
     pack: &Path,
     index_raw: Option<&[u8]>,
     dims: Qwen4Dims,
-) -> Result<()> {
+) -> Result<Option<m3tis_format::Exl3BlockMap>> {
+    let blocks = m3tis_format::Exl3BlockMap::for_pack(pack, catalog, dims.d, dims.moe_inter)?;
     let path = dir.join(INDEX);
     let index = match index_raw {
         Some(raw) => Some(
@@ -79,7 +80,7 @@ pub(super) fn check_with_index_bytes(
             let trellis_ok = match st.tensors.get(&format!("{key}.trellis")) {
                 Some(t) => {
                     present += 1;
-                    t.shape == shape && t.dtype == "I16" && t.nbytes == c.len
+                    t.shape == shape && t.dtype == "I16" && t.nbytes == shape.iter().product::<usize>() * 2
                 }
                 None => {
                     first_missing.get_or_insert_with(|| format!("{key}.trellis"));
@@ -87,7 +88,7 @@ pub(super) fn check_with_index_bytes(
                 }
             };
             if !trellis_ok
-                || c.len != shape.iter().product::<usize>() * 2
+                || (blocks.is_none() && c.len != shape.iter().product::<usize>() * 2)
                 || !st.tensors.contains_key(&format!("{key}.mul1"))
             {
                 return Err(format!("expert pack geometry disagrees with {key}").into());
@@ -95,7 +96,7 @@ pub(super) fn check_with_index_bytes(
         }
     }
     crate::engine::validate_pack_live_experts(catalog, dims.top_k, dims.arch.as_str())?;
-    let Some(missing) = first_missing else { return Ok(()) };
+    let Some(missing) = first_missing else { return Ok(blocks) };
     if present > 0 {
         return Err(format!(
             "missing tensor: {missing}. {} holds {present} other routed trellises, so it is neither a \
@@ -109,9 +110,14 @@ pub(super) fn check_with_index_bytes(
     let index = index.ok_or_else(|| format!("slim bundle without routed trellises needs {}", path.display()))?;
     let meta = index.get("metadata").unwrap_or(&JsonVal::Null);
     let at = |e: String| format!("{}: {e}", path.display());
+    if blocks.as_ref().is_some_and(|m| m.kept_inter < m.orig_inter) {
+        // Original sample hashes and byte offsets no longer describe a sliced pack.
+        crate::pack_identity::check_meta_for_layout(meta, catalog, true).map_err(at)?;
+        return Ok(blocks);
+    }
     check_meta(meta, catalog).map_err(at)?;
     check_sample(meta, catalog, pack).map_err(at)?;
-    Ok(())
+    Ok(blocks)
 }
 
 pub(super) fn read_index_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
@@ -256,6 +262,46 @@ mod tests {
         let err = check_shards(&dir, &index, &[NGRAM_FILE]).unwrap_err().to_string();
         assert!(err.contains("model-00003-of-00006.safetensors"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exl3_blocks_pruned_pack_identity() -> Result<()> {
+        use m3tis_format::Exl3BlockMap;
+        use m3tis_format::safetensors_write::{SafetensorsShardWriter, TensorMeta};
+        let dir = std::env::temp_dir().join(format!("q4_blocks_id_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let pack = dir.join("test.m3tis");
+        let cat = PackCatalog::write_v2(&pack, 1, 1, &[(7, [(&[0; 6144], 3); 3])])?;
+        let meta = ["gate", "up", "down"].map(|p| TensorMeta {
+            name: format!("{PREFIX}layers.0.mlp.experts.0.{p}_proj.mul1"),
+            dtype: "F16".into(), shape: vec![1], nbytes: 2,
+        });
+        let mut w = SafetensorsShardWriter::create(&dir.join("model.safetensors"), &meta, None)?;
+        for _ in &meta { w.write_tensor_bytes(&[0; 2])?; }
+        w.finish()?;
+        let st = SafetensorsIndex::open_dir(&dir)?;
+        let index = br#"{"weight_map":{"x":"model.safetensors"},"metadata":{"m3tis_pack_bytes":65536,"m3tis_pack_layers":1,"m3tis_pack_experts":1,"m3tis_pack_k2":[6,6,6]}}"#;
+        let mut dims = Qwen4Dims::EXP_125B;
+        dims.num_layers = 1;
+        dims.num_experts = 1;
+        dims.d = 128;
+        dims.top_k = 1;
+        let check = || check_with_index_bytes(&dir, &st, &cat, &pack, Some(index), dims);
+        assert!(check().is_err());
+        let mut map = Exl3BlockMap { layers: 1, experts_per_layer: 1, orig_inter: 640,
+            kept_inter: 128, masks: vec![4] };
+        map.write(&Exl3BlockMap::path(&pack))?;
+        assert_eq!(check()?.as_ref(), Some(&map));
+        map.orig_inter = 512;
+        map.write(&Exl3BlockMap::path(&pack))?;
+        assert!(check().is_err());
+        map.orig_inter = 640;
+        map.kept_inter = 256;
+        map.masks[0] = 5;
+        map.write(&Exl3BlockMap::path(&pack))?;
+        assert!(check().is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

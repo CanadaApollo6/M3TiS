@@ -399,9 +399,9 @@ fn read_layer(
     let moe = Moe {
         router: read_buf(r, ctx, s, &format!("{pfx}.m.r"), dims.num_experts * dims.d * 2, bytes)?,
         sg: read_buf(r, ctx, s, &format!("{pfx}.m.sg"), dims.d * 2, bytes)?,
-        gate: read_exl3(r, ctx, s, &format!("{pfx}.m.g"), dims.moe_inter, dims.d, k2c, bytes)?,
-        up: read_exl3(r, ctx, s, &format!("{pfx}.m.u"), dims.moe_inter, dims.d, k2c, bytes)?,
-        down: read_exl3(r, ctx, s, &format!("{pfx}.m.d"), dims.d, dims.moe_inter, k2c, bytes)?,
+        gate: read_exl3(r, ctx, s, &format!("{pfx}.m.g"), dims.shared_inter, dims.d, k2c, bytes)?,
+        up: read_exl3(r, ctx, s, &format!("{pfx}.m.u"), dims.shared_inter, dims.d, k2c, bytes)?,
+        down: read_exl3(r, ctx, s, &format!("{pfx}.m.d"), dims.d, dims.shared_inter, k2c, bytes)?,
     };
     Ok(Layer {
         attn_site,
@@ -465,9 +465,9 @@ pub(super) fn read_dense(
         let mut experts = Vec::with_capacity(dims.num_experts);
         for e in 0..dims.num_experts {
             experts.push([
-                read_exl3(reader, ctx, s, &format!("mtp.e{e}.g"), dims.moe_inter, dims.d, &mut k2c, &mut mtp_bytes)?,
-                read_exl3(reader, ctx, s, &format!("mtp.e{e}.u"), dims.moe_inter, dims.d, &mut k2c, &mut mtp_bytes)?,
-                read_exl3(reader, ctx, s, &format!("mtp.e{e}.d"), dims.d, dims.moe_inter, &mut k2c, &mut mtp_bytes)?,
+                read_exl3(reader, ctx, s, &format!("mtp.e{e}.g"), dims.shared_inter, dims.d, &mut k2c, &mut mtp_bytes)?,
+                read_exl3(reader, ctx, s, &format!("mtp.e{e}.u"), dims.shared_inter, dims.d, &mut k2c, &mut mtp_bytes)?,
+                read_exl3(reader, ctx, s, &format!("mtp.e{e}.d"), dims.d, dims.shared_inter, &mut k2c, &mut mtp_bytes)?,
             ]);
         }
         Some(MtpHead::from_cached(

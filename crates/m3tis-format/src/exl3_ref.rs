@@ -368,3 +368,111 @@ mod tests {
         }
     }
 }
+
+/// Copy whole groups of eight tile rows (down) or columns (gate/up).
+pub fn slice_exl3_trellis_blocks(
+    src: &[u8],
+    dims: usize,
+    orig_inter: usize,
+    k2: usize,
+    mask: u32,
+    down: bool,
+) -> Vec<u8> {
+    assert!(
+        dims > 0 && dims % 16 == 0 && orig_inter > 0 && orig_inter % 128 == 0 && orig_inter <= 4096
+    );
+    assert!(u64::from(mask) >> (orig_inter / 128) == 0 && (2..=16).contains(&k2));
+    assert_eq!(src.len(), dims / 16 * orig_inter * k2);
+    let block = if down { 8 * dims * k2 } else { 128 * k2 };
+    let mut dst = Vec::with_capacity(dims * 8 * k2 * mask.count_ones() as usize);
+    for row in src.chunks_exact(block * (orig_inter / 128)) {
+        for (b, bytes) in row.chunks_exact(block).enumerate() {
+            if mask & (1 << b) != 0 {
+                dst.extend_from_slice(bytes);
+            }
+        }
+    }
+    dst
+}
+
+pub fn slice_exl3_scale_blocks(src_f16_bytes: &[u8], orig_inter: usize, mask: u32) -> Vec<u8> {
+    let mut dst = vec![0; mask.count_ones() as usize * 256];
+    copy_exl3_scale_blocks(src_f16_bytes, orig_inter, mask, &mut dst);
+    dst
+}
+
+pub fn copy_exl3_scale_blocks(src: &[u8], orig_inter: usize, mask: u32, dst: &mut [u8]) {
+    assert!(
+        orig_inter % 128 == 0 && orig_inter <= 4096 && u64::from(mask) >> (orig_inter / 128) == 0
+    );
+    assert_eq!(src.len(), orig_inter * 2);
+    assert_eq!(dst.len(), mask.count_ones() as usize * 256);
+    let mut out = dst.chunks_exact_mut(256);
+    for (b, bytes) in src.chunks_exact(256).enumerate() {
+        if mask & (1 << b) != 0 {
+            out.next().unwrap().copy_from_slice(bytes);
+        }
+    }
+}
+
+#[test]
+fn exl3_ref_exact_block_slicing() {
+    let mut seed = 123456789u32;
+    let mut rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let d = 256;
+    for (n, mask) in [(640, 0b10101u32), (512, 0b1010)] {
+        for k2 in [4, 5, 6, 8] {
+            let [g, u, w] = std::array::from_fn(|_| {
+                (0..d * n / 16 * k2)
+                    .map(|_| rand() as u8)
+                    .collect::<Vec<_>>()
+            });
+            let scales: [Vec<u16>; 6] = [d, d, n, n, n, d].map(|len| {
+                (0..len)
+                    .map(|_| 0x3000 | (rand() as u16 & 0x83ff))
+                    .collect()
+            });
+            let x: Vec<_> = (0..d)
+                .map(|_| rand() as i32 as f32 / i32::MAX as f32)
+                .collect();
+            let kept = mask.count_ones() as usize * 128;
+            let mut full = scales.clone();
+            let mut slim = scales.clone();
+            for i in 2..=4 {
+                for (b, block) in full[i].chunks_exact_mut(128).enumerate() {
+                    if mask & (1 << b) == 0 {
+                        block.fill(0);
+                    }
+                }
+                let raw: Vec<_> = scales[i].iter().flat_map(|v| v.to_le_bytes()).collect();
+                slim[i] = slice_exl3_scale_blocks(&raw, n, mask)
+                    .chunks_exact(2)
+                    .map(|v| u16::from_le_bytes([v[0], v[1]]))
+                    .collect();
+            }
+            for cb in [Exl3Codebook::Mcg, Exl3Codebook::Mul1] {
+                let run = |g: &[u8], u: &[u8], w: &[u8], s: &[Vec<u16>; 6], inter| {
+                    reference_exl3_expert_mlp_cb(
+                        &x, g, u, w, k2, k2, k2, &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], d,
+                        inter, 0., cb,
+                    )
+                };
+                let expected = run(&g, &u, &w, &full, n);
+                let got = run(
+                    &slice_exl3_trellis_blocks(&g, d, n, k2, mask, false),
+                    &slice_exl3_trellis_blocks(&u, d, n, k2, mask, false),
+                    &slice_exl3_trellis_blocks(&w, d, n, k2, mask, true),
+                    &slim,
+                    kept,
+                );
+                assert_eq!(got, expected, "n={n} k2={k2} cb={cb:?}");
+                assert!(got.iter().any(|&v| v != 0.));
+            }
+        }
+    }
+}

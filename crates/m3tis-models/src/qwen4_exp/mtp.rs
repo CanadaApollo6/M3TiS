@@ -83,9 +83,9 @@ impl MtpHead {
         for e in 0..dims.num_experts {
             let base = format!("mtp.layers.0.mlp.experts.{e}");
             experts.push([
-                l.dense(&format!("{base}.gate_proj"), dims.moe_inter, dims.d)?,
-                l.dense(&format!("{base}.up_proj"), dims.moe_inter, dims.d)?,
-                l.dense(&format!("{base}.down_proj"), dims.d, dims.moe_inter)?,
+                l.dense(&format!("{base}.gate_proj"), dims.shared_inter, dims.d)?,
+                l.dense(&format!("{base}.up_proj"), dims.shared_inter, dims.d)?,
+                l.dense(&format!("{base}.down_proj"), dims.d, dims.shared_inter)?,
             ]);
         }
         Ok(Self {
@@ -231,7 +231,7 @@ impl MtpHead {
             svh_d: self.scales[5].ptr(),
             experts: dims.num_experts,
             dims: dims.d,
-            inter: dims.moe_inter,
+            inter: dims.shared_inter,
             swiglu_limit: 0.0,
             up_limit: 0.0,
             act_mode: 1,

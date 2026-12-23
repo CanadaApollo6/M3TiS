@@ -9,6 +9,8 @@ const EXL3_REQUANT_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exl3
 
 pub struct Exl3RequantKernels {
     _module: CudaModule,
+    encode_mcg: CudaFunction,
+    encode_mul1: CudaFunction,
     requant_3b_to_2b: CudaFunction,
     requant_3b_to_2b_mul1: CudaFunction,
 }
@@ -19,8 +21,46 @@ impl Exl3RequantKernels {
         Ok(Self {
             requant_3b_to_2b: module.function("m3tis_exl3_requant_3b_to_2b")?,
             requant_3b_to_2b_mul1: module.function("m3tis_exl3_requant_3b_to_2b_mul1")?,
+            encode_mcg: module.function("m3tis_exl3_encode_fp32_mcg")?,
+            encode_mul1: module.function("m3tis_exl3_encode_fp32_mul1")?,
             _module: module,
         })
+    }
+
+    /// Encode row-major, Hadamard-rotated [num_tiles, 16, 16] floats into
+    /// [num_tiles, 4 * k2] little-endian words. Two independent warps per CTA.
+    pub fn encode_fp32_cb(
+        &self,
+        stream: &Stream,
+        mut in_tiles: CuDevicePtr,
+        mut out_trellis: CuDevicePtr,
+        num_tiles: usize,
+        k2: usize,
+        cb: Codebook,
+    ) -> Result<()> {
+        if !matches!(k2, 4 | 5 | 6 | 8) || num_tiles > i32::MAX as usize {
+            return Err(crate::CudaError {
+                op: "encode_fp32_cb",
+                code: 1,
+                msg: format!("invalid EXL3 k2={k2} or tile count {num_tiles}"),
+            });
+        }
+        if num_tiles == 0 {
+            return Ok(());
+        }
+        let mut count = num_tiles as i32;
+        let mut width = k2 as i32;
+        let mut args = [
+            (&mut in_tiles as *mut CuDevicePtr).cast::<c_void>(),
+            (&mut out_trellis as *mut CuDevicePtr).cast(),
+            (&mut count as *mut i32).cast(),
+            (&mut width as *mut i32).cast(),
+        ];
+        let func = match cb {
+            Codebook::Mcg => &self.encode_mcg,
+            Codebook::Mul1 => &self.encode_mul1,
+        };
+        unsafe { func.launch((num_tiles.div_ceil(2) as u32, 1, 1), (64, 1, 1), 0, stream, &mut args) }
     }
 
     /// Requantize `num_tiles` 3-bit (`k2 = 6`, 96 B/tile) tiles -> 2-bit (`k2 = 4`, 64 B/tile) on GPU
@@ -66,6 +106,44 @@ impl Exl3RequantKernels {
 mod tests {
     use super::*;
     use m3tis_format::exl3_ref::{decode_exl3_tile_16x16, decode_mcg_tile_16x16, Exl3Codebook};
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn gpu_exl3_encode_fp32_roundtrip() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.stream()?;
+        let req = Exl3RequantKernels::load(&ctx)?;
+        let tiles = 65;
+        let mut seed = 17u32;
+        let input: Vec<f32> = (0..tiles * 256).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32 as f32) * (1.5 / i32::MAX as f32)
+        }).collect();
+        let src = ctx.alloc_device(input.len() * 4)?;
+        let dst = ctx.alloc_device(tiles * 128)?;
+        unsafe { stream.htod_async(src.ptr(), input.as_ptr().cast(), input.len() * 4)? };
+        for (cb, reference) in [(Codebook::Mcg, Exl3Codebook::Mcg), (Codebook::Mul1, Exl3Codebook::Mul1)] {
+            for k2 in [4, 5, 6, 8] {
+                let mut words = vec![0u32; tiles * 4 * k2];
+                req.encode_fp32_cb(&stream, src.ptr(), dst.ptr(), tiles, k2, cb)?;
+                unsafe { stream.dtoh_async(words.as_mut_ptr().cast(), dst.ptr(), words.len() * 4)? };
+                stream.synchronize()?;
+                let decoded = words.chunks_exact(4 * k2).flat_map(|w| decode_exl3_tile_16x16(w, k2, reference));
+                let (mut dot, mut xx, mut yy, mut err) = (0., 0., 0., 0.);
+                for (&x, y) in input.iter().zip(decoded) {
+                    dot += x*y;
+                    xx += x*x;
+                    yy += y*y;
+                    err += (x-y).powi(2);
+                }
+                let mse = err / input.len() as f32;
+                let cos = dot / (xx * yy).sqrt();
+                println!("{reference:?} k2={k2} mse={mse} cos={cos}");
+                assert!(cos > 0.92 && mse < 0.13);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn gpu_exl3_requant_3b_to_2b_quality_and_speed() {

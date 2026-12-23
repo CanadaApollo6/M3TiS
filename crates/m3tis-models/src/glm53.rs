@@ -105,6 +105,19 @@ impl Default for Glm53Config {
 }
 
 impl Glm53Config {
+    pub(crate) fn block_map(&self, path: &Path, cat: &m3tis_format::PackCatalog)
+        -> std::io::Result<Option<m3tis_format::Exl3BlockMap>>
+    {
+        let map = m3tis_format::Exl3BlockMap::for_pack(path, cat, self.hidden, self.moe_inter)?;
+        if map.is_none() && cat.entries.iter().filter(|e| !e.is_pruned()).any(|e| {
+            e.components.iter().any(|c| c.len != self.hidden / 16 * self.moe_inter * c.k2 as usize)
+        }) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                "GLM-5.3 routed width mismatch, check for a missing .blocks sidecar"));
+        }
+        Ok(map)
+    }
+
     #[inline]
     pub fn is_mla(&self, layer: usize) -> bool {
         layer % 4 == 3
@@ -1697,6 +1710,7 @@ pub struct Glm53Model {
     exl3_ptr_tables: [DeviceBuf; 3],
     pub load_summary: LoadSummary,
     pub decode_prof: DecodeProf,
+    pub(crate) reap_trace_dir: Option<std::path::PathBuf>,
     pub(crate) reap_profile: Option<m3tis_format::reap::ReapProfile>,
     pub all_experts_in_vram_plus_ram: bool,
 }
@@ -2352,7 +2366,7 @@ impl Glm53Model {
         prompt_tokens: &[i32],
         _opts: ForwardOpts,
     ) -> Result<(Vec<f32>, usize, bool), Box<dyn Error>> {
-        let bypass_cache = self.reap_profile.is_some() || self.wsp_probe_dir.is_some();
+        let bypass_cache = self.reap_profile.is_some() || self.reap_trace_dir.is_some() || self.wsp_probe_dir.is_some();
         let ram_best = if bypass_cache {
             None
         } else {
@@ -2521,7 +2535,7 @@ impl Glm53Model {
             )
             .into());
         }
-        if max_tokens == 0 && self.reap_profile.is_none() && self.wsp_probe_dir.is_none() {
+        if max_tokens == 0 && self.reap_profile.is_none() && self.reap_trace_dir.is_none() && self.wsp_probe_dir.is_none() {
             return Ok(GenerateResult {
                 prompt_tokens: prompt_tokens.len(),
                 finish_reason: "length",
@@ -3475,8 +3489,12 @@ impl Glm53Model {
         crate::engine::validate_moe_routing_arch(crate::engine::ModelArch::Glm5Next, opts)?;
         let weight_patch = crate::weight_patch::load(opts.weight_patch_path.as_deref(), "glm5_next")?;
         let t0 = Instant::now();
-        m3tis_format::PackCatalog::open_exl3(pack_path)?;
-        let cfg = Glm53Config::default();
+        let catalog = m3tis_format::PackCatalog::open_exl3(pack_path)?;
+        let mut cfg = Glm53Config::default();
+        let block_map = cfg.block_map(pack_path, &catalog)?;
+        if let Some(map) = &block_map {
+            cfg.moe_inter = map.kept_inter;
+        }
         let compute_stream = ctx.stream()?;
         let picks_ready = ctx.event()?;
         let lin = LinearKernels::load(ctx)?;
@@ -4178,6 +4196,9 @@ impl Glm53Model {
             .into());
         }
         crate::engine::validate_pack_live_experts(&pool.catalog, cfg.top_k, "GLM-5.3")?;
+        if let Some(map) = &block_map {
+            map.validate_pack(&pool.catalog, cfg.hidden, map.orig_inter)?;
+        }
         // Mask pruned experts in router bias AFTER M3TISWGT load/save so disk weight caches stay unmutated.
         if pool.catalog.has_pruned() {
             let mut host_bias = vec![0.0f32; cfg.num_experts];
@@ -4222,11 +4243,12 @@ impl Glm53Model {
             cfg.hidden,
             cfg.moe_inter,
         )?;
+        let mut scratch = vec![0; block_map.as_ref().map_or(0, |m| m.orig_inter * 2)];
         for ml in 0..cfg.moe_layers() {
             let model_layer = ml + 3;
             for e in 0..cfg.num_experts {
                 let gkey = ml * cfg.num_experts + e;
-                scales.load_expert_from_safetensors(&st, PREFIX, model_layer, e, gkey)?;
+                scales.load_expert_masked(&st, PREFIX, model_layer, e, gkey, block_map.as_ref(), &mut scratch)?;
             }
         }
 
@@ -4314,6 +4336,10 @@ impl Glm53Model {
                 if pruned_hash != 0 {
                     fp_str.push_str(&format!(":reap={pruned_hash:016x}"));
                 }
+                if let Some(map) = &block_map {
+                    let bytes: Vec<_> = map.masks.iter().flat_map(|m| m.to_le_bytes()).collect();
+                    fp_str.push_str(&format!(":blocks={:016x}", fnv1a_u64(&bytes)));
+                }
                 fp_str.push_str(&opts.dsa_cache_tag());
                 Ok(glm_prefix_fingerprint(fp_str, patch_sha256))
             })();
@@ -4373,6 +4399,7 @@ impl Glm53Model {
             exl3_ptr_tables,
             load_summary,
             decode_prof: DecodeProf::default(),
+            reap_trace_dir: None,
             reap_profile: None,
             all_experts_in_vram_plus_ram,
         };
@@ -4443,7 +4470,7 @@ impl Glm53Model {
             .then(|| Box::new(MoeRowProbe::new(self.cfg.moe_layers(), take, self.cfg.shared_inter, self.cfg.hidden)));
         let has_dr = self.drafter.is_some();
         if (tokens.len() > 1
-            || self.reap_profile.is_some()
+            || self.reap_profile.is_some() || self.reap_trace_dir.is_some()
             || (force_prefill && self.all_experts_in_vram_plus_ram))
             && state.pf.is_some()
         {
@@ -9294,6 +9321,20 @@ impl Glm53Model {
                         {
                             let hp = &pf.h_picks.as_i32_mut()[..rows * slots];
                             let hw = &pf.h_wts.as_f32_mut()[..rows * slots];
+                            if let Some(dir) = &self.reap_trace_dir {
+                                let mut hidden = vec![0u16; rows * d];
+                                unsafe {
+                                    self.compute_stream.dtoh_async(hidden.as_mut_ptr().cast(), pf.normed.ptr(), rows * d * 2)?;
+                                }
+                                self.compute_stream.synchronize()?;
+                                // The last slot per row is the shared expert.
+                                let k = self.cfg.top_k;
+                                let ids: Vec<_> = hp.chunks_exact(slots).flat_map(|r| &r[..k]).copied().collect();
+                                let weights: Vec<_> = hw.chunks_exact(slots).flat_map(|r| &r[..k]).copied().collect();
+                                let mut file = std::fs::OpenOptions::new().create(true).append(true)
+                                    .open(dir.join(format!("layer_{moe_idx:02}.bin")))?;
+                                m3tis_format::reap::write_trace_frame(&mut file, moe_idx, d, k, &hidden, &ids, &weights)?;
+                            }
                             let keep_zero_w = self.reap_profile.is_some();
                             for r in 0..rows {
                                 for k_rank in 0..self.cfg.top_k {
@@ -10204,6 +10245,7 @@ mod tests {
             exl3_ptr_tables,
             load_summary,
             decode_prof: DecodeProf::default(),
+            reap_trace_dir: None,
             reap_profile: None,
             all_experts_in_vram_plus_ram: false,
         };
@@ -10285,6 +10327,45 @@ mod tests {
         let expected = format!("{base}:wpat={}", "ab".repeat(32));
         assert_eq!(glm_prefix_fingerprint(base.into(), Some([0xab; 32])), fnv1a_u64(expected.as_bytes()));
         assert_ne!(glm_prefix_fingerprint(base.into(), Some([0; 32])), fnv1a_u64(base.as_bytes()));
+    }
+
+    #[test]
+    fn exl3_blocks_glm53_geometry() -> Result<(), Box<dyn Error>> {
+        let dir = crate::wsp_probe::tests::TempDir::new("glm-blocks");
+        let path = dir.0.join("experts.m3tis");
+        let mut cfg = Glm53Config::default();
+        cfg.hidden = 128;
+        let cat = m3tis_format::PackCatalog::write_v2(&path, 1, 1, &[(0, [(&[0; 4096], 2); 3])])?;
+        assert!(cfg.block_map(&path, &cat).is_err());
+        let map = m3tis_format::Exl3BlockMap { layers: 1, experts_per_layer: 1,
+            orig_inter: cfg.moe_inter, kept_inter: 128, masks: vec![1 << 15] };
+        map.write(&m3tis_format::Exl3BlockMap::path(&path))?;
+        cfg.moe_inter = cfg.block_map(&path, &cat)?.unwrap().kept_inter;
+        assert_eq!((cfg.moe_inter, cfg.shared_inter), (128, 2048));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn gpu_glm53_reap_block_trace() -> Result<(), Box<dyn Error>> {
+        let ctx = CudaContext::new(0)?;
+        let (mut model, _pack) = build_synthetic_model(&ctx);
+        let cfg = model.cfg;
+        let dir = crate::wsp_probe::tests::TempDir::new("glm-trace");
+        model.reap_trace_dir = Some(dir.0.clone());
+        let tokens: Vec<_> = (1..52).collect();
+        let mut state = Glm53State::alloc(&ctx, &model.compute_stream, &cfg, 128, 16, 32, false, false)?;
+        model.forward_prefill(&mut state, &tokens)?;
+        for l in 0..cfg.moe_layers() {
+            let raw = std::fs::read(dir.0.join(format!("layer_{l:02}.bin")))?;
+            let t = m3tis_format::reap::ReapTrace::read(&raw, l)?;
+            assert_eq!((t.lat, t.topk), (cfg.hidden, cfg.top_k));
+            assert_eq!(t.latent_in.len(), tokens.len() * cfg.hidden);
+            assert!(t.latent_in.iter().any(|&x| x != 0));
+            assert!(t.tags.iter().all(|&e| (e as usize) < cfg.num_experts));
+            assert!(t.weights.iter().all(|w| w.is_finite()));
+        }
+        Ok(())
     }
 
     #[test]

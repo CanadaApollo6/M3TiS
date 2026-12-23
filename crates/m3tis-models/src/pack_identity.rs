@@ -60,6 +60,10 @@ fn uint(meta: &JsonVal, key: &str) -> std::result::Result<u64, String> {
 }
 
 pub(crate) fn check_meta(meta: &JsonVal, catalog: &PackCatalog) -> std::result::Result<(), String> {
+    check_meta_for_layout(meta, catalog, false)
+}
+
+pub(crate) fn check_meta_for_layout(meta: &JsonVal, catalog: &PackCatalog, block_pruned: bool) -> std::result::Result<(), String> {
     let (bytes, layers, experts) =
         (uint(meta, "m3tis_pack_bytes")?, uint(meta, "m3tis_pack_layers")?, uint(meta, "m3tis_pack_experts")?);
     let k2 = field(meta, "m3tis_pack_k2")?
@@ -71,7 +75,7 @@ pub(crate) fn check_meta(meta: &JsonVal, catalog: &PackCatalog) -> std::result::
             catalog.layers, catalog.experts_per_layer
         ));
     }
-    if catalog.has_pruned() {
+    if catalog.has_pruned() || block_pruned {
         if catalog.file_bytes >= bytes {
             return Err(format!(
                 "pruned pack size {} bytes is not smaller than source bundle pack {bytes} bytes",

@@ -252,3 +252,106 @@ __global__ void __launch_bounds__(64) m3tis_exl3_requant_3b_to_2b_mul1(
 }
 
 } // extern "C"
+
+namespace m3tis_req {
+
+// Five bits of predecessor and up to four bits of symbol per beam.
+struct EncodeWarp {
+    uint16_t parent[256][32];
+    float target[256];
+};
+
+template <int CB>
+__device__ __forceinline__ void encode_fp32(
+    const float* in_tiles, uint32_t* out_trellis, int num_tiles, int k2
+) {
+    __shared__ EncodeWarp warps[WARPS_PER_CTA];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int tile = blockIdx.x * WARPS_PER_CTA + warp;
+    if (tile >= num_tiles) return;
+    EncodeWarp& wb = warps[warp];
+
+    // Row-major input -> trellis traversal order (inverse of decode_exl3_tile_16x16).
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int row = 2 * (lane & 3) + (j & 1) + 8 * ((j >> 1) & 1);
+        const int col = (lane >> 2) + 8 * (j >> 2);
+        wb.target[lane * 8 + j] = in_tiles[(size_t)tile * 256 + row * 16 + col];
+    }
+    __syncwarp();
+
+    // Warm up on the last 24 targets, then force exactly the final 16 bits
+    // back to that seed. A 3-bit symbol may straddle the closure boundary.
+    uint32_t state = 0, seed = 0;
+    float cost = lane == 0 ? 0.f : 1e30f;
+    const int total = 128 * k2;
+    for (int step = -24; step < 256; ++step) {
+        if (step == 0) {
+            seed = __shfl_sync(0xffffffffu, state, 0);
+            state = seed;
+            cost = lane == 0 ? 0.f : 1e30f;
+        }
+        const int p = step & 255;
+        const int end = (p + 1) * k2 / 2;
+        const int bits = end - p * k2 / 2;
+        const int fixed = step < 0 ? 0 : min(bits, max(0, end - (total - 16)));
+        const uint32_t suffix = fixed ? (seed >> (total - end)) & ((1u << fixed) - 1) : 0;
+        const float target = wb.target[p];
+        float best = 1e30f;
+        uint32_t next = 0, parent = 0;
+        // Each candidate set contains one successor of every beam.
+        for (int i = 0; i < (1 << (bits - fixed)); ++i) {
+            const uint32_t sym = (i << fixed) | suffix;
+            const uint32_t ns = ((state << bits) | sym) & 0xffffu;
+            const float diff = decode_cb_f32<CB>(ns) - target;
+            const float c = cost + diff * diff;
+            const uint32_t meta = (sym << 5) | lane;
+            if (i == 0) {
+                best = c;
+                next = ns;
+                parent = meta;
+                if (bits == fixed) bitonic_sort_32_reg(lane, best, next, parent, true);
+            } else {
+                merge_top32_reg(lane, best, next, parent, c, ns, meta);
+            }
+        }
+        state = next;
+        cost = best - __shfl_sync(0xffffffffu, best, 0);
+        if (step >= 0) wb.parent[p][lane] = (uint16_t)parent;
+    }
+    __syncwarp();
+
+    // Walk the winning path backwards. Drain complete MSB-first words
+    // from the low end, retaining any symbol bits crossing a word boundary.
+    if (lane == 0) {
+        uint32_t* dst = out_trellis + (size_t)tile * (4 * k2);
+        uint64_t pending = 0;
+        int n = 0, cur = 0, word = 4 * k2;
+        for (int p = 255; p >= 0; --p) {
+            const uint32_t meta = wb.parent[p][cur];
+            cur = meta & 31;
+            pending |= (uint64_t)(meta >> 5) << n;
+            n += (p + 1) * k2 / 2 - p * k2 / 2;
+            if (n >= 32) {
+                dst[--word] = (uint32_t)pending;
+                pending >>= 32;
+                n -= 32;
+            }
+        }
+    }
+}
+
+} // namespace m3tis_req
+
+extern "C" __global__ void __launch_bounds__(64) m3tis_exl3_encode_fp32_mcg(
+    const float* in_tiles, uint32_t* out_trellis, int32_t num_tiles, int32_t k2
+) {
+    m3tis_req::encode_fp32<0>(in_tiles, out_trellis, num_tiles, k2);
+}
+
+extern "C" __global__ void __launch_bounds__(64) m3tis_exl3_encode_fp32_mul1(
+    const float* in_tiles, uint32_t* out_trellis, int32_t num_tiles, int32_t k2
+) {
+    m3tis_req::encode_fp32<1>(in_tiles, out_trellis, num_tiles, k2);
+}

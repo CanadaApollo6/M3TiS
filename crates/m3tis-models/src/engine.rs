@@ -840,6 +840,17 @@ impl InferenceEngine for Glm53Engine {
         &self.model.pool.expert_hits
     }
 
+    fn set_reap_trace_dir(&mut self, dir: Option<&Path>) -> Result<(), Box<dyn Error>> {
+        if let Some(dir) = dir {
+            if !self.state.has_prefill_state() {
+                return Err("GLM-5.3 REAP traces require streaming prefill (--prefill-batch > 0)".into());
+            }
+            std::fs::create_dir_all(dir)?;
+        }
+        self.model.reap_trace_dir = dir.map(Path::to_owned);
+        Ok(())
+    }
+
     fn set_reap_calibration(&mut self, enable: bool) -> Result<(), Box<dyn Error>> {
         if enable {
             if !self.state.has_prefill_state() {
@@ -1212,6 +1223,7 @@ pub fn preflight_engine_cpu(
                 )
                 .into());
             }
+            cfg.block_map(pack_path, &catalog)?;
             validate_pack_live_experts(&catalog, cfg.top_k, "GLM-5.3")?;
         }
         ModelArch::Qwen3 => {

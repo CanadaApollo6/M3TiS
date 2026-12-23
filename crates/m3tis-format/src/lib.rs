@@ -19,6 +19,8 @@ use std::path::Path;
 
 pub mod ark_gdn;
 pub mod chat;
+mod exl3_blocks;
+pub use exl3_blocks::Exl3BlockMap;
 pub mod exl3_ref;
 pub mod image;
 pub mod json;

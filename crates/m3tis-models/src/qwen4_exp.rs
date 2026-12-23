@@ -68,6 +68,7 @@ pub(super) struct Qwen4Dims {
     pub top_k: usize,
     pub norm_k: usize,
     pub moe_inter: usize,
+    pub shared_inter: usize,
     pub attn_heads: usize,
     pub q_dim: usize,
     pub qg_dim: usize,
@@ -92,6 +93,7 @@ impl Qwen4Dims {
         top_k: 10,
         norm_k: 0,
         moe_inter: 640,
+        shared_inter: 640,
         attn_heads: 24,
         q_dim: 6144,
         qg_dim: 12288,
@@ -116,6 +118,7 @@ impl Qwen4Dims {
         top_k: 8,
         norm_k: 0,
         moe_inter: 512,
+        shared_inter: 512,
         attn_heads: 16,
         q_dim: 4096,
         qg_dim: 8192,
@@ -127,6 +130,14 @@ impl Qwen4Dims {
         ngram_token_bytes: 16 * 130,
         compact_down_cols: 512,
     };
+
+    fn with_routed_inter(mut self, inter: usize) -> Self {
+        self.moe_inter = inter;
+        // The compact down GEMM chunks the output dimension, which must divide evenly.
+        self.compact_down_cols = (1..=inter / 128).rev().map(|b| b * 128)
+            .find(|cols| self.d % cols == 0).unwrap();
+        self
+    }
 
     #[inline]
     pub const fn uses_default_routing(self) -> bool {
@@ -518,7 +529,7 @@ impl Qwen4ExpConfig {
             ("num_experts", dims.num_experts),
             ("num_experts_per_tok", dims.k_train),
             ("moe_intermediate_size", dims.moe_inter),
-            ("shared_expert_intermediate_size", dims.moe_inter),
+            ("shared_expert_intermediate_size", dims.shared_inter),
             ("num_attention_heads", dims.attn_heads),
             ("num_key_value_heads", 2),
             ("head_dim", 256),
@@ -1110,9 +1121,9 @@ impl Loader<'_> {
             moe: Moe {
                 router: self.tensor(&format!("{mlp}.gate.weight"), &[dims.num_experts, dims.d], "F16")?,
                 sg: self.tensor(&format!("{mlp}.shared_expert_gate.weight"), &[1, dims.d], "F16")?,
-                gate: self.dense(&format!("{shared}.gate_proj"), dims.moe_inter, dims.d)?,
-                up: self.dense(&format!("{shared}.up_proj"), dims.moe_inter, dims.d)?,
-                down: self.dense(&format!("{shared}.down_proj"), dims.d, dims.moe_inter)?,
+                gate: self.dense(&format!("{shared}.gate_proj"), dims.shared_inter, dims.d)?,
+                up: self.dense(&format!("{shared}.up_proj"), dims.shared_inter, dims.d)?,
+                down: self.dense(&format!("{shared}.down_proj"), dims.d, dims.shared_inter)?,
             },
         })
     }
@@ -1293,6 +1304,7 @@ struct ArkGdnRuntime {
 }
 
 struct Device {
+    reap_trace_dir: Option<PathBuf>,
     kv_pool: Option<RefCell<GlobalSparseKvPool>>,
     ddr5_kv: Option<RefCell<Ddr5KvPool>>,
     // Weak owners let snapshots retire on eviction without doing I/O in Drop.
@@ -1447,7 +1459,19 @@ impl Qwen4ExpModel {
         };
         // Tie the pack to the checkpoint's expert scales using the exact same index buffer.
         let catalog = m3tis_format::PackCatalog::open_exl3(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
-        pack_identity::check_with_index_bytes(dir, &st, &catalog, pack, idx_raw.as_deref(), dims)?;
+        let block_map = pack_identity::check_with_index_bytes(dir, &st, &catalog, pack, idx_raw.as_deref(), dims)?;
+        let mut dims = dims;
+        // The scale cache and the prefix cache both depend on the specific kept blocks.
+        let mut cache_digest = idx_digest;
+        if let Some(map) = &block_map {
+            dims = dims.with_routed_inter(map.kept_inter);
+            cfg.dims = dims;
+            cache_digest = idx_digest.map(|id| {
+                let mut bytes = id.to_le_bytes().to_vec();
+                bytes.extend(map.masks.iter().flat_map(|m| m.to_le_bytes()));
+                hash_bytes(&bytes)
+            });
+        }
         let catalog_bytes = catalog.file_bytes;
         let live_mask_host = catalog.has_pruned().then(|| {
             let n = depth * dims.num_experts;
@@ -1487,7 +1511,7 @@ impl Qwen4ExpModel {
         let wgt_store = weight_cache::open_store(
             dims,
             cfg.config_digest,
-            idx_digest,
+            cache_digest,
             st_meta_pre,
             depth,
             int8,
@@ -1719,6 +1743,7 @@ impl Qwen4ExpModel {
             None => None,
         };
         let dev = Device {
+            reap_trace_dir: None,
             kv_pool,
             ddr5_kv,
             kv_sessions: RefCell::new(Vec::new()),
@@ -1738,7 +1763,9 @@ impl Qwen4ExpModel {
             linear: LinearKernels::load(ctx)?,
             experts: Exl3MoeKernels::load(ctx)?,
             // Routed tiles outside the compact path have at most MIXER_ROWS rows.
-            es: Exl3MoeScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), dims.top_k, dims.d, dims.moe_inter, 16)?,
+            // The optional MTP head reuses this scratch for its own unsliced experts.
+            es: Exl3MoeScratch::alloc(ctx, expert_rows.min(MIXER_ROWS), dims.top_k, dims.d,
+                if with_mtp { dims.shared_inter } else { dims.moe_inter }, 16)?,
             remap: RouterRemapKernels::load(ctx)?,
             dice: DiceOpsKernels::load(ctx)?,
             scratch: Scratch::default(),
@@ -1827,6 +1854,9 @@ impl Qwen4ExpModel {
                 dev.kv_pool.is_some(),
             )?;
             pool.catalog.require_exl3()?;
+            if let Some(map) = &block_map {
+                map.validate_pack(&pool.catalog, dims.d, dims.shared_inter)?;
+            }
             let pack_meta = std::fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())).ok();
             if pool.catalog.file_bytes != catalog_bytes {
                 return Err(format!("{} changed while loading", pack.display()).into());
@@ -1994,9 +2024,11 @@ impl Qwen4ExpModel {
                 }
                 let (pool, pack_meta, mut scales) = open_pool_and_scales()?;
                 let t_cold_sc = Instant::now();
+                let mut scratch = vec![0; block_map.as_ref().map_or(0, |m| m.orig_inter * 2)];
                 for i in 0..depth {
                     for e in 0..dims.num_experts {
-                        scales.load_expert_from_safetensors(&st, PREFIX, i, e, i * dims.num_experts + e)?;
+                        scales.load_expert_masked(&st, PREFIX, i, e, i * dims.num_experts + e,
+                            block_map.as_ref(), &mut scratch)?;
                     }
                 }
                 dev.s.synchronize()?;
@@ -2121,7 +2153,7 @@ impl Qwen4ExpModel {
             ple_side: None,
             pack_meta,
             shards_meta_digest: st_meta_pre,
-            index_digest: idx_digest,
+            index_digest: cache_digest,
             lora_digest,
             lora_label,
             lora_pairs,
@@ -3414,6 +3446,20 @@ impl Device {
         Ok(())
     }
 
+    fn trace_routes(&self, layer: usize, x: &DeviceBuf, ids: &[i32], weights: &DeviceBuf) -> Result<()> {
+        let Some(dir) = &self.reap_trace_dir else { return Ok(()) };
+        let hidden = self.read::<f32>(x)?;
+        let mut bf16 = vec![0; ids.len() / self.dims.top_k * self.dims.d];
+        let n = bf16.len();
+        m3tis_format::exl3_ref::f32_slice_to_bf16(&hidden[..n], &mut bf16);
+        let weights = self.read::<f32>(weights)?;
+        let mut out = std::fs::OpenOptions::new().create(true).append(true)
+            .open(dir.join(format!("layer_{layer:02}.bin")))?;
+        m3tis_format::reap::write_trace_frame(&mut out, layer, self.dims.d, self.dims.top_k,
+            &bf16, ids, &weights[..ids.len()])?;
+        Ok(())
+    }
+
     fn demand(&self, runtime: &mut MoeRuntime, i: usize, ids: &[i32]) -> Result<usize> {
         let e = self.dims.num_experts;
         let base = i * e;
@@ -3558,9 +3604,9 @@ impl Device {
     fn shared(&self, x: &DeviceBuf, m: &Moe, r: usize) -> Result<(Temporary, Temporary)> {
         let dims = self.dims;
         let (gate, up) = self.exl_pair(x, &m.gate, &m.up, r, InputDType::Bf16)?;
-        let inter = self.temp(r * dims.moe_inter * 2)?;
+        let inter = self.temp(r * dims.shared_inter * 2)?;
         self.linear
-            .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, dims.moe_inter, 0.)?;
+            .swiglu_bf16(&self.s, gate.ptr(), up.ptr(), inter.ptr(), r, dims.shared_inter, 0.)?;
         let shared = self.exl(inter.ptr(), InputDType::Bf16, &m.down, r, InputDType::F32)?;
         let sg = self.temp(r * 4)?;
         self.op.small_projections(&self.s, x.ptr(), [m.sg.ptr(), 0], [sg.ptr(), 0], 1, r)?;
@@ -3600,6 +3646,7 @@ impl Device {
         let weights = self.temp(r * dims.top_k * 4)?;
         self.route(x, m, Some(i), &picks, &weights, r, None)?;
         let ids = self.read::<i32>(&picks)?;
+        self.trace_routes(i, x, &ids, &weights)?;
         dump_routes(0, i, &ids);
         let unique = self.demand(runtime, i, &ids)?;
         let routed = match reap {
@@ -3871,7 +3918,7 @@ impl Qwen4ExpModel {
         // Leave the final partial 64-row tile on its original split-K path.
         // Bypass `CompactMoe` during REAP calibration so every tile records exact unweighted FP32 stats.
         let mut first = 0;
-        while lease_layer && self.reap_profile.is_none() && first < workspace.len() {
+        while lease_layer && self.reap_profile.is_none() && d.reap_trace_dir.is_none() && first < workspace.len() {
             let begin = workspace[first].start;
             let count = workspace[first..].iter().take_while(|tile|
                 tile.rows.is_multiple_of(CHUNK) && tile.start + tile.rows - begin <= self.compact.rows()
@@ -3907,6 +3954,7 @@ impl Qwen4ExpModel {
         for (index, (x, tile)) in streams[first..].iter().zip(&workspace[first..]).enumerate() {
             let rows = tile.rows;
             let route = &ids[tile.start * dims.top_k..(tile.start + rows) * dims.top_k];
+            d.trace_routes(layer, &tile.mixed, route, &tile.weights)?;
             let unique = if lease_layer {
                 let mut seen = [false; 512];
                 route.iter().filter(|&&e| !std::mem::replace(&mut seen[e as usize], true)).count()
@@ -4447,7 +4495,7 @@ impl Qwen4ExpEngine {
         if self.is_ark_gdn() {
             self.ensure_ark_pool_headroom(1)?;
         }
-        if self.model.reap_profile.is_none() {
+        if self.model.reap_profile.is_none() && self.model.dev.reap_trace_dir.is_none() {
             self.ensure_graphs_fresh()?;
             if let Some(graphs) = &mut self.graphs {
                 let logits = graphs.step(&mut self.model, &mut self.state, token)?;
@@ -4636,6 +4684,12 @@ impl InferenceEngine for Qwen4ExpEngine {
     fn expert_hits(&self) -> &[u64] {
         &self.model.moe.pool.zipf_hits
     }
+    fn set_reap_trace_dir(&mut self, dir: Option<&Path>) -> Result<()> {
+        if let Some(dir) = dir { std::fs::create_dir_all(dir)?; }
+        self.model.dev.reap_trace_dir = dir.map(Path::to_owned);
+        Ok(())
+    }
+
     fn set_reap_calibration(&mut self, enable: bool) -> Result<()> {
         if enable {
             self.model.reap_profile = Some(
@@ -4744,7 +4798,7 @@ impl InferenceEngine for Qwen4ExpEngine {
             ..Default::default()
         };
         let limit = req.max_tokens.min(self.max_ctx() - prompt.len());
-        let reap_active = self.model.reap_profile.is_some();
+        let reap_active = self.model.reap_profile.is_some() || self.model.dev.reap_trace_dir.is_some();
         if limit == 0 && !reap_active {
             return Ok(result);
         }
@@ -6276,4 +6330,43 @@ mod ark_gdn_tests {
         let _ = std::fs::remove_dir_all(&ad_dir);
         Ok(())
     }
+}
+
+
+#[test]
+fn exl3_blocks_keep_shared_inter() {
+    for base in [Qwen4Dims::EXP_125B, Qwen4Dims::MOE_35B] {
+        for width in (128..=base.moe_inter).step_by(128) {
+            let dims = base.with_routed_inter(width);
+            assert_eq!(dims.shared_inter, base.moe_inter);
+            assert_eq!(dims.moe_inter, width);
+            assert_eq!(dims.d % dims.compact_down_cols, 0);
+            assert!(dims.compact_down_cols <= width && dims.compact_down_cols % 128 == 0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA and M3TIS_QWEN4_DIR with a Flash-Next checkpoint and experts.m3tis"]
+fn gpu_qwen4_reap_block_trace() -> Result<()> {
+    let opts = LoadOptions { vram_gib: Some(1.8), ram_gib: 2., ..Default::default() };
+    let (mut model, _) = parity::load_model_with(2, opts)?;
+    let dir = crate::wsp_probe::tests::TempDir::new("qwen4-trace");
+    model.dev.reap_trace_dir = Some(dir.0.clone());
+    let dims = model.dev.dims;
+    let mut state = model.new_state(64)?;
+    let mut routes = [Vec::new(), Vec::new()];
+    for tokens in [&[1, 2, 3][..], &[4, 5]] {
+        model.forward_with_routes(&mut state, tokens, |i, ids| routes[i].extend_from_slice(ids))?;
+    }
+    for (l, ids) in routes.iter().enumerate() {
+        let raw = std::fs::read(dir.0.join(format!("layer_{l:02}.bin")))?;
+        let t = m3tis_format::reap::ReapTrace::read(&raw, l)?;
+        assert_eq!((t.lat, t.topk), (dims.d, dims.top_k));
+        assert_eq!(t.latent_in.len(), 5 * dims.d);
+        assert!(t.latent_in.iter().any(|&x| x != 0));
+        assert_eq!(&t.tags, ids);
+        assert!(t.weights.iter().all(|w| w.is_finite()));
+    }
+    Ok(())
 }

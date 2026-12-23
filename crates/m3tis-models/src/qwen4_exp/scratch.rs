@@ -71,7 +71,7 @@ impl Scratch {
             dims.gdn_v_heads * 4,
             1024,
             1280,
-            dims.moe_inter * 2,
+            dims.shared_inter * 2,
             dims.hc_lowrank * 4,
             dims.num_experts * 4,
             dims.d * 2,

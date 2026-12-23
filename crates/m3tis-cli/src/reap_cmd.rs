@@ -6,6 +6,7 @@
 //! - `m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0..1.0>`
 //! - `m3tis reap info <reap.bin> [--ratio <0.25> ...]`
 
+mod exl3_blocks;
 mod export_hf;
 mod neurons;
 
@@ -29,7 +30,7 @@ usage: m3tis reap calibrate <model|checkpoint_dir> [pack.m3tis] --corpus <file> 
        [--traces-dir <dir>] [--engram-dir <PATH>] [--max-tokens 32768] [--chunk 2048] [--ram-gib 12.0] [--vram-gib <f>]
        [--prewarm] [--prewarm-ram] [--dense-exl3 | --no-dense-exl3]
        [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--force]
-       REAP++ traces support Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4.
+       REAP++ traces support Qwen4Exp, GLM-5.3, Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4.
        --traces-dir also saves tokens.u32 (one little-endian token ID per trace row).";
 
 const PRUNE_USAGE: &str = "\
@@ -50,6 +51,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     match args.first().map(String::as_str) {
         Some("calibrate") => cmd_calibrate(&args[1..]),
         Some("export-hf") => export_hf::run(&args[1..]),
+        Some("prune-exl3") => exl3_blocks::run(&args[1..]),
         Some("prune-neurons") => neurons::run(&args[1..]),
         Some("prune") => cmd_prune(&args[1..]),
         Some("info") => cmd_info(&args[1..]),
@@ -57,6 +59,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             eprintln!("REAP (Router-weighted Expert Activation Pruning) commands:");
             eprintln!("  {CALIBRATE_USAGE}");
             eprintln!("  {PRUNE_USAGE}");
+            eprintln!("  {}", exl3_blocks::USAGE);
             eprintln!("  {}", neurons::USAGE);
             eprintln!("  {}", export_hf::USAGE);
             eprintln!("  {INFO_USAGE}");
@@ -552,9 +555,9 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
 
     let arch = m3tis_models::engine::detect_model_arch(&ckpt_dir)?;
     if let Some(dir) = &parsed.traces_dir {
-        if !matches!(arch, ModelArch::Mistral5 | ModelArch::Ernie55 | ModelArch::DeepseekV4) {
+        if !matches!(arch, ModelArch::Mistral5 | ModelArch::Ernie55 | ModelArch::DeepseekV4 | ModelArch::Qwen4Exp | ModelArch::Glm5Next) {
             return Err(format!(
-                "--traces-dir supports only Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4 (found {})",
+                "--traces-dir supports only Qwen4Exp, GLM-5.3, Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4 (found {})",
                 arch.as_str()
             )
             .into());
