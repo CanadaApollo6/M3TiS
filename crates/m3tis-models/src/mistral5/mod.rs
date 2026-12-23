@@ -231,9 +231,7 @@ impl Mistral5Engine {
         let (live_hot, live_cold) = pool.live_hot_cold_counts();
         let live_experts = live_hot + live_cold;
         let fits_all_vram = vram_hot_slots >= live_hot && vram_cold_slots >= live_cold;
-        let fits_vram_plus_ram = !fits_all_vram
-            && vram_hot_slots + ram_hot_slots >= live_hot
-            && vram_cold_slots + ram_cold_slots >= live_cold;
+        let fits_vram_plus_ram = !fits_all_vram && pool.fits_exclusive_vram_plus_ram();
         let do_prewarm_vram = opts.prewarm_vram || fits_all_vram || fits_vram_plus_ram;
         let do_prewarm_cold = opts.prewarm_cold || fits_all_vram || fits_vram_plus_ram;
         let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && !fits_all_vram;
@@ -245,10 +243,11 @@ impl Mistral5Engine {
         let all_experts_in_vram_plus_ram = fits_vram_plus_ram
             && do_prewarm_cold
             && do_prewarm_ram
-            && (prewarm_loaded + prewarm_ram_loaded == live_experts);
+            && pool.all_experts_resident();
         if all_experts_in_vram_plus_ram {
             eprintln!(
-                "[mistral5] exclusive VRAM+RAM residency armed: {prewarm_loaded} VRAM + {prewarm_ram_loaded} RAM = {live_experts} live experts in {prewarm_secs:.2}s (0 disk misses)"
+                "[mistral5] exclusive VRAM+RAM residency armed for {live_experts} live experts in {prewarm_secs:.2}s (VRAM={prewarm_loaded}, RAM={prewarm_ram_loaded}, ram_buckets={}, ram_slab_bytes={})",
+                pool.ram_bucket_count(), pool.ram_slab_bytes()
             );
         }
 

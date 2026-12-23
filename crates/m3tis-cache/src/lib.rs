@@ -57,6 +57,7 @@ struct Slot {
     reading: bool,
     ready: bool,
     leased: bool,
+    pinned: bool,
     freq: u8, // saturating demand frequency (0 for untouched prefetch, 1 on 1st demand, >=2 -> Am)
     queue: QueueKind,
 }
@@ -69,6 +70,7 @@ impl Default for Slot {
             reading: false,
             ready: false,
             leased: false,
+            pinned: false,
             freq: 0,
             queue: QueueKind::None,
         }
@@ -96,6 +98,7 @@ pub struct SlotCache {
     am_count: usize,
     am_cap: usize,
     free_count: usize,
+    pinned_count: usize,
     hand: usize,
     pub hits: u64,
     pub evictions: u64,
@@ -103,11 +106,15 @@ pub struct SlotCache {
 }
 
 impl SlotCache {
+    fn am_cap_for(dynamic_cap: usize) -> usize {
+        let a1_target = ((dynamic_cap as f64) * 0.15).round().max(1.0) as usize;
+        dynamic_cap.saturating_sub(a1_target)
+    }
+
     pub fn new(num_keys: usize, capacity: usize, policy: EvictionPolicy) -> Self {
         assert!(num_keys > 0 && capacity > 0);
         // 15% A1 probation scratch (covers >3x max single-layer active union) + 85% Am protected super-experts.
-        let a1_target = ((capacity as f64) * 0.15).round().max(1.0) as usize;
-        let am_cap = capacity.saturating_sub(a1_target);
+        let am_cap = Self::am_cap_for(capacity);
         let hist_decay_period = (capacity as u64).saturating_mul(32).max(2048);
         Self {
             policy,
@@ -124,6 +131,7 @@ impl SlotCache {
             am_count: 0,
             am_cap,
             free_count: capacity,
+            pinned_count: 0,
             hand: 0,
             hits: 0,
             evictions: 0,
@@ -168,6 +176,35 @@ impl SlotCache {
         })
     }
 
+    pub fn free_or_evictable_capacity(&self) -> usize {
+        self.capacity() - self.pinned_count
+    }
+
+    fn is_pinned(&self, key: usize) -> bool {
+        self.pinned_count != 0 && self.peek(key).is_some_and(|i| self.slots[i].pinned)
+    }
+
+    /// Permanently remove a ready slot from replacement, independent of layer leases.
+    pub fn pin_permanent(&mut self, key: usize) -> bool {
+        let Some(&idx) = self.map.get(key).filter(|&&i| i >= 0) else {
+            return false;
+        };
+        let slot = &mut self.slots[idx as usize];
+        if !slot.pinned {
+            if let Some(lru) = &mut self.layer_lru {
+                lru.remove(key, idx as usize);
+            }
+            if slot.queue == QueueKind::Protected {
+                self.am_count -= 1;
+            }
+            slot.queue = QueueKind::None;
+            slot.pinned = true;
+            self.pinned_count += 1;
+            self.am_cap = Self::am_cap_for(self.slots.len() - self.pinned_count);
+        }
+        true
+    }
+
     /// Release leases from the previous layer's active union.
     pub fn release(&mut self) {
         for &key in &self.current {
@@ -181,6 +218,9 @@ impl SlotCache {
             };
             if let Some(i) = idx {
                 self.slots[i].leased = false;
+                if self.slots[i].pinned {
+                    continue;
+                }
                 if let Some(lru) = &mut self.layer_lru {
                     lru.touch(key, i);
                 }
@@ -193,13 +233,15 @@ impl SlotCache {
     /// Also promotes A1 -> Am on 2nd demand hit under `TwoQLfu`, and leases in-flight prefetches!
     pub fn protect(&mut self, keys: &[usize]) -> io::Result<()> {
         debug_assert!(self.current.is_empty(), "must call release() before protect()");
+        let mut dynamic = 0;
         for &key in keys {
             if key >= self.map.len() {
                 self.release();
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "expert key out of bounds"));
             }
             if !self.demand_mark[key] {
-                if self.current.len() >= self.slots.len() {
+                dynamic += usize::from(!self.is_pinned(key));
+                if dynamic > self.free_or_evictable_capacity() {
                     self.release();
                     return Err(io::Error::new(
                         io::ErrorKind::OutOfMemory,
@@ -260,7 +302,7 @@ impl SlotCache {
             let i = self.hand;
             self.hand = (i + 1) % cap;
             let s = &self.slots[i];
-            if s.queue != QueueKind::Protected || s.reading || s.leased {
+            if s.queue != QueueKind::Protected || s.reading || s.leased || s.pinned {
                 continue;
             }
             let f = s.key.map(|k| self.hist_freq[k]).unwrap_or(0);
@@ -281,7 +323,7 @@ impl SlotCache {
     /// W-TinyLFU promotion gate: admit `slot_idx` (`cand_freq >= 2`) into `Am` if `Am` has room OR
     /// if `cand_freq` strictly beats the coldest sampled Protected victim (demoting that victim to `A1`).
     fn try_promote_to_protected(&mut self, slot_idx: usize, cand_freq: u16) -> bool {
-        if self.am_cap == 0 {
+        if self.am_cap == 0 || self.slots[slot_idx].pinned {
             return false;
         }
         if self.am_count >= self.am_cap {
@@ -307,7 +349,7 @@ impl SlotCache {
         &self.current
     }
 
-    /// Clear all cached slot entries while preserving `hist_freq` (Zipf prior) and counters.
+    /// Clear unpinned entries while preserving `hist_freq` (Zipf prior) and counters.
     /// Used between Step-1 VRAM prewarm and Step-2 Exclusive Tier-2 RAM prewarm so Step-1 VRAM
     /// duplicates never lock `A_m` slots in Tier-2 RAM!
     pub fn clear_entries_keep_freq(&mut self) {
@@ -315,15 +357,21 @@ impl SlotCache {
             lru.clear();
         }
         for s in &mut self.slots {
-            *s = Slot::default();
+            if s.pinned {
+                s.leased = false;
+            } else {
+                if let Some(k) = s.key {
+                    self.map[k] = ABSENT;
+                }
+                *s = Slot { generation: s.generation, ..Slot::default() };
+            }
         }
-        self.map.fill(ABSENT);
         self.inflight.fill(ABSENT);
         self.demand_mark.fill(false);
         self.current.clear();
         self.a1_fifo.clear();
         self.am_count = 0;
-        self.free_count = self.slots.len();
+        self.free_count = self.free_or_evictable_capacity();
         self.hand = 0;
     }
 
@@ -340,7 +388,7 @@ impl SlotCache {
         }
         let idx = s_idx as usize;
         let s = &mut self.slots[idx];
-        if s.reading || s.leased {
+        if s.reading || s.leased || s.pinned {
             return None;
         }
         if let Some(lru) = &mut self.layer_lru {
@@ -377,12 +425,20 @@ impl SlotCache {
         let cap = self.slots.len();
         let mut best_slot: Option<usize> = None;
         let mut best_hits: u64 = u64::MAX;
-        let samples = cap.min(96);
-        let step = 37usize;
-        for _ in 0..samples {
+        // With pins, sample dynamic slots only. A fixed stride may miss the entire tail.
+        let step = if self.pinned_count == 0 { 37 } else { 1 };
+        let mut samples = 0;
+        for _ in 0..cap {
+            if samples == 96 {
+                break;
+            }
             let i = self.hand;
             self.hand = (self.hand + step) % cap;
             let s = &self.slots[i];
+            if s.pinned {
+                continue;
+            }
+            samples += 1;
             if s.reading || s.leased {
                 continue;
             }
@@ -425,6 +481,7 @@ impl SlotCache {
             reading: true,
             ready: false,
             leased: self.demand_mark[key],
+            pinned: false,
             freq: 1,
             queue: QueueKind::Protected,
         };
@@ -466,6 +523,7 @@ impl SlotCache {
     }
 
     fn reserve_slot(&mut self, key: usize, is_prefetch: bool, victim: usize) -> (Ticket, Option<usize>) {
+        assert!(!self.slots[victim].pinned);
         let old_key = self.slots[victim].key;
         if let Some(lru) = &mut self.layer_lru {
             if let Some(old) = old_key {
@@ -496,6 +554,7 @@ impl SlotCache {
             reading: true,
             ready: false,
             leased: self.demand_mark[key],
+            pinned: false,
             freq: init_freq,
             queue,
         };
@@ -538,12 +597,16 @@ impl SlotCache {
         match self.policy {
             EvictionPolicy::PlainClock => {
                 let sweeps = if is_prefetch { 1 } else { 4 };
-                for _ in 0..(cap * sweeps) {
+                for pass in 0..(cap * sweeps) {
                     let i = self.hand;
                     self.hand = (i + 1) % cap;
                     let s = &mut self.slots[i];
-                    if s.reading || s.leased {
+                    if s.reading || s.leased || s.pinned {
                         continue;
+                    }
+                    // A fully hot dynamic window must still serve foreground demand.
+                    if self.pinned_count > 0 && !is_prefetch && pass >= 3 * cap {
+                        return Some(i);
                     }
                     if s.freq > 0 {
                         if !is_prefetch {
@@ -566,7 +629,7 @@ impl SlotCache {
                             // Already promoted to Am; drop stale FIFO handle.
                             continue;
                         }
-                        if s.reading || s.leased {
+                        if s.reading || s.leased || s.pinned {
                             self.a1_fifo.push_back(idx);
                             continue;
                         }
@@ -590,7 +653,7 @@ impl SlotCache {
                 let i = self.hand;
                 self.hand = (i + 1) % cap;
                 let s = &mut self.slots[i];
-                if s.reading || s.leased {
+                if s.reading || s.leased || s.pinned {
                     continue;
                 }
                 if only_protected && s.queue != QueueKind::Protected {
@@ -638,7 +701,7 @@ impl SlotCache {
     }
 
     pub fn protected_count(&self) -> usize {
-        self.layer_lru.as_ref().map_or(self.am_count, |lru| lru.pinned_count())
+        self.pinned_count + self.layer_lru.as_ref().map_or(self.am_count, |lru| lru.pinned_count())
     }
 
     /// Seed persistent W-TinyLFU `hist_freq` prior for keys matching `mask` (or all keys if `None`).
@@ -708,8 +771,12 @@ impl SlotCache {
         }
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub fn assert_invariants(&self) {
+        assert_eq!(self.slots.iter().filter(|s| s.pinned).count(), self.pinned_count);
+        assert_eq!(self.slots.iter().filter(|s| s.queue == QueueKind::Protected).count(), self.am_count);
+        assert_eq!(self.slots.iter().filter(|s| s.key.is_none()).count(), self.free_count);
+        assert!(self.slots.iter().all(|s| !s.pinned || (s.ready && s.queue == QueueKind::None)));
         let mut ready_cnt = 0usize;
         let mut reading_cnt = 0usize;
         for (idx, s) in self.slots.iter().enumerate() {
@@ -741,6 +808,7 @@ pub struct SplitSlotCache {
     cold: Option<SlotCache>,
     is_cold: Vec<bool>,
     hot_cap: usize,
+    pinned_count: usize,
     map: Vec<i32>,
     current: Vec<usize>,
     hot_tmp: Vec<usize>,
@@ -767,6 +835,7 @@ impl SplitSlotCache {
             cold,
             is_cold,
             hot_cap,
+            pinned_count: 0,
             map: vec![ABSENT; num_keys],
             current: Vec::with_capacity((hot_cap + cold_cap).min(1024)),
             hot_tmp: Vec::with_capacity(hot_cap.min(512)),
@@ -777,6 +846,41 @@ impl SplitSlotCache {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.hot_cap + self.cold.as_ref().map_or(0, |c| c.capacity())
+    }
+
+    #[inline]
+    pub fn free_or_evictable_capacity(&self) -> usize {
+        self.capacity() - self.pinned_count
+    }
+
+    fn is_pinned(&self, key: usize) -> bool {
+        if self.pinned_count == 0 {
+            return false;
+        }
+        match &self.cold {
+            Some(c) if self.is_cold[key] => c.is_pinned(key),
+            _ => self.hot.is_pinned(key),
+        }
+    }
+
+    pub fn pin_permanent(&mut self, key: usize) -> bool {
+        if key >= self.map.len() {
+            return false;
+        }
+        let cache = match &mut self.cold {
+            Some(c) if self.is_cold[key] => c,
+            _ => &mut self.hot,
+        };
+        let before = cache.pinned_count;
+        let ready = cache.pin_permanent(key);
+        self.pinned_count += cache.pinned_count - before;
+        ready
+    }
+
+    #[inline]
+    fn fits_dynamic(&self, [hot, cold]: [usize; 2]) -> bool {
+        hot <= self.hot.free_or_evictable_capacity()
+            && cold <= self.cold.as_ref().map_or(0, SlotCache::free_or_evictable_capacity)
     }
 
     #[inline]
@@ -907,34 +1011,6 @@ impl SplitSlotCache {
         res
     }
 
-    /// Exchange only the ready source being promoted. Its H2D completes before
-    /// a writeback can overwrite the same host slot. Normal lease release still
-    /// clears the source's demand mark. Other readers keep their original slots.
-    fn reserve_writeback(&mut self, source: usize, displaced: usize) -> io::Result<Option<Ticket>> {
-        let split = self.cold.is_some();
-        if (split && self.is_cold[source] != self.is_cold[displaced])
-            || self.peek(displaced).is_some() || self.pending(displaced).is_some()
-        {
-            return Ok(None);
-        }
-        let (cache, offset) = match &mut self.cold {
-            Some(cold) if self.is_cold[source] => (cold, self.hot_cap),
-            _ => (&mut self.hot, 0),
-        };
-        let slot = cache.peek(source).ok_or_else(|| io::Error::other("missing prefill DMA source"))?;
-        // Only a source exclusively leased by the current staging call reaches here.
-        if !cache.demand_mark[source] || !cache.slots[slot].leased {
-            return Err(io::Error::other("unprotected prefill DMA source"));
-        }
-        cache.slots[slot].leased = false;
-        let removed = cache.evict_key(source);
-        debug_assert_eq!(removed, Some(slot));
-        let (ticket, evicted) = cache.reserve_slot(displaced, true, slot);
-        debug_assert!(evicted.is_none());
-        self.map[source] = ABSENT;
-        Ok(Some(Ticket { slot: ticket.slot + offset, ..ticket }))
-    }
-
     pub fn reserve_if_hotter(
         &mut self,
         key: usize,
@@ -1046,12 +1122,17 @@ impl SplitSlotCache {
         if let Some(c) = self.cold.as_mut() {
             c.clear_entries_keep_freq();
         }
-        self.map.fill(ABSENT);
+        for (k, slot) in self.map.iter_mut().enumerate() {
+            if self.hot.map[k] == ABSENT && self.cold.as_ref().is_none_or(|c| c.map[k] == ABSENT) {
+                *slot = ABSENT;
+            }
+        }
         self.current.clear();
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub fn assert_invariants(&self) {
+        assert_eq!(self.pinned_count, self.hot.pinned_count + self.cold.as_ref().map_or(0, |c| c.pinned_count));
         self.hot.assert_invariants();
         if let Some(c) = self.cold.as_ref() {
             c.assert_invariants();
@@ -1202,6 +1283,665 @@ struct ExpertSlotBudget {
     ram: (usize, usize),
     pin_first: bool,
     keep_hot_in_ram: bool,
+}
+
+const MAX_RAM_BUCKETS: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RamResidency {
+    Legacy,
+    Partial,
+    // All keys outside the two permanent VRAM prefixes have canonical RAM copies.
+    Resident { pins: [usize; 2] },
+}
+
+#[derive(Debug)]
+struct RamClass {
+    strides: [usize; 3],
+    is_vram_cold: bool,
+    live: usize,
+    cap: usize,
+}
+
+impl RamClass {
+    fn bytes(&self) -> usize {
+        self.strides.iter().sum()
+    }
+}
+
+struct RamLayout {
+    bucket_of: Vec<u8>,
+    pruned: Vec<bool>,
+    classes: Vec<RamClass>,
+    residency: RamResidency,
+}
+
+fn ranked_experts(catalog: &PackCatalog, is_cold: &[bool], pin_first: bool) -> [Vec<usize>; 2] {
+    let epl = catalog.experts_per_layer.max(1);
+    let mut groups = [Vec::new(), Vec::new()];
+    for (k, entry) in catalog.entries.iter().enumerate() {
+        if !entry.is_pruned() {
+            groups[usize::from(is_cold[k])].push(k);
+        }
+    }
+    for group in &mut groups {
+        group.sort_unstable_by_key(|&k| {
+            (pin_first && k >= epl, catalog.entries[k].zipf_rank, (k % epl) as u32, (k / epl) as u32)
+        });
+    }
+    groups
+}
+
+/// Minimize the total slab bytes of contiguous size classes independently on each
+/// side of the VRAM split. Each interval must fit all three projections separately.
+fn classify_ram_buckets_dp(
+    catalog: &PackCatalog,
+    is_cold: &[bool],
+    limit: usize,
+) -> RamLayout {
+    let mut layout = RamLayout {
+        bucket_of: vec![0; catalog.total_experts()],
+        pruned: catalog.entries.iter().map(|e| e.is_pruned()).collect(),
+        classes: Vec::new(),
+        residency: RamResidency::Partial,
+    };
+    for cold in [false, true] {
+        let mut keys: Vec<_> = catalog.entries.iter().enumerate()
+            .filter(|&(k, e)| !e.is_pruned() && is_cold[k] == cold)
+            .map(|(k, e)| (e.total_disk_bytes(), e.components.map(|c| c.aligned_len), k))
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        keys.sort_unstable();
+        let mut starts = vec![0];
+        for i in 1..keys.len() {
+            if keys[i].1 != keys[i - 1].1 {
+                starts.push(i);
+            }
+        }
+        // Bound quadratic work on pathological catalogs. Coalesce whole adjacent
+        // tuples, retaining every projection maximum even when totals coincide.
+        let step = starts.len().div_ceil(512);
+        let mut starts: Vec<_> = starts.into_iter().step_by(step).collect();
+        let n = starts.len();
+        starts.push(keys.len());
+        let maxima = |lo: usize, hi: usize| {
+            keys[lo..hi].iter().fold([0usize; 3], |a, &(_, b, _)| {
+                std::array::from_fn(|p| a[p].max(b[p]))
+            })
+        };
+        let sizes: Vec<_> = starts.windows(2).map(|w| maxima(w[0], w[1])).collect();
+        let count = n.min(limit);
+        let mut cost = vec![[u128::MAX; MAX_RAM_BUCKETS / 2 + 1]; n + 1];
+        let mut prev = vec![[0; MAX_RAM_BUCKETS / 2 + 1]; n + 1];
+        cost[0][0] = 0;
+        for end in 1..=n {
+            let mut stride = [0usize; 3];
+            for begin in (0..end).rev() {
+                for p in 0..3 {
+                    stride[p] = stride[p].max(sizes[begin][p]);
+                }
+                let bytes = (starts[end] - starts[begin]) as u128 * stride.iter().sum::<usize>() as u128;
+                for k in 1..=count.min(begin + 1) {
+                    let candidate = cost[begin][k - 1].saturating_add(bytes);
+                    if candidate < cost[end][k] {
+                        cost[end][k] = candidate;
+                        prev[end][k] = begin;
+                    }
+                }
+            }
+        }
+        let mut end = n;
+        for k in (1..=count).rev() {
+            let begin = prev[end][k];
+            let (lo, hi) = (starts[begin], starts[end]);
+            for &(_, _, key) in &keys[lo..hi] {
+                layout.bucket_of[key] = layout.classes.len() as u8;
+            }
+            layout.classes.push(RamClass {
+                strides: maxima(lo, hi),
+                is_vram_cold: cold,
+                live: hi - lo,
+                cap: hi - lo,
+            });
+            end = begin;
+        }
+    }
+    layout
+}
+
+impl RamLayout {
+    fn slab_bytes(&self) -> usize {
+        self.classes.iter().map(|c| c.cap * c.bytes()).sum()
+    }
+
+    fn plan(
+        catalog: &PackCatalog,
+        is_cold: &[bool],
+        cold_strides: [usize; 3],
+        slots: &ExpertSlotBudget,
+        budget: usize,
+        mode: SlotMode,
+    ) -> io::Result<Self> {
+        let native = matches!(catalog.version, m3tis_format::PackVersion::V4Mxfp4 | m3tis_format::PackVersion::V5Mxfp8);
+        let mut distinct = Vec::new();
+        if native {
+            for e in catalog.entries.iter().filter(|e| !e.is_pruned()) {
+                let size = e.components.map(|c| c.aligned_len);
+                if !distinct.contains(&size) {
+                    distinct.push(size);
+                    if distinct.len() > 2 { break; }
+                }
+            }
+        }
+        if distinct.len() <= 2 {
+            let mut classes = vec![RamClass {
+                strides: catalog.max_strides, is_vram_cold: false, live: 0, cap: slots.ram.0,
+            }];
+            if slots.ram.1 > 0 {
+                classes.push(RamClass {
+                    strides: cold_strides, is_vram_cold: true, live: 0, cap: slots.ram.1,
+                });
+            }
+            let mut bucket_of = vec![0; is_cold.len()];
+            for (k, entry) in catalog.entries.iter().enumerate() {
+                if !entry.is_pruned() {
+                    let b = usize::from(is_cold[k] && classes.len() == 2);
+                    classes[b].live += 1;
+                    bucket_of[k] = b as u8;
+                }
+            }
+            return Ok(Self {
+                bucket_of, classes, residency: RamResidency::Legacy,
+                pruned: catalog.entries.iter().map(|e| e.is_pruned()).collect(),
+            });
+        }
+
+        let mut limit = MAX_RAM_BUCKETS / 2;
+        let mut layout = classify_ram_buckets_dp(catalog, is_cold, limit);
+        if layout.slab_bytes() <= budget {
+            layout.residency = RamResidency::Resident { pins: [0, 0] };
+            return Ok(layout);
+        }
+        let pins = [
+            slots.vram.0.saturating_sub(32.max(PREWARM_BATCH_SLOTS)),
+            slots.vram.1.saturating_sub(64.max(PREWARM_BATCH_SLOTS)),
+        ];
+        if pins != [0, 0] && !matches!(mode, SlotMode::Bounded(_) | SlotMode::LayerLru(_)) {
+            let ranked = ranked_experts(catalog, is_cold, false);
+            for (keys, count) in ranked.iter().zip(pins) {
+                for &key in &keys[..count] {
+                    layout.classes[layout.bucket_of[key] as usize].cap -= 1;
+                }
+            }
+            for c in &mut layout.classes {
+                c.cap = c.cap.max(1); // One reusable upload slot even for a fully pinned class.
+            }
+            if layout.slab_bytes() <= budget {
+                layout.residency = RamResidency::Resident { pins };
+                return Ok(layout);
+            }
+        }
+
+        // Tiny budgets can force fewer buckets. For non-bounded modes (`--ram-gib 0`),
+        // match legacy 2-tier minimum staging slots once we collapse to 1 bucket per class.
+        while layout.classes.iter().map(RamClass::bytes).sum::<usize>() > budget {
+            if limit == 1 {
+                if matches!(mode, SlotMode::Bounded(_)) {
+                    let need: usize = layout.classes.iter().map(RamClass::bytes).sum();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "packed RAM budget ({budget} bytes) cannot stage one expert per VRAM class (requires {need} bytes)"
+                        ),
+                    ));
+                }
+                let floor = 16 + MAX_SPEC_INFLIGHT;
+                for c in &mut layout.classes {
+                    c.cap = floor.min(c.live);
+                }
+                return Ok(layout);
+            }
+            limit -= 1;
+            layout = classify_ram_buckets_dp(catalog, is_cold, limit);
+        }
+        let mut remaining = budget;
+        for c in &mut layout.classes {
+            c.cap = 1;
+            remaining -= c.bytes();
+        }
+        for _ in 1..16 + MAX_SPEC_INFLIGHT {
+            for c in &mut layout.classes {
+                if c.cap < c.live && c.bytes() <= remaining {
+                    c.cap += 1;
+                    remaining -= c.bytes();
+                }
+            }
+        }
+        let uncovered: usize = layout.classes.iter().map(|c| (c.live - c.cap) * c.bytes()).sum();
+        let surplus = remaining as u128;
+        for c in &mut layout.classes {
+            let extra = (surplus * (c.live - c.cap) as u128 / uncovered.max(1) as u128) as usize;
+            c.cap += extra;
+            remaining -= extra * c.bytes();
+        }
+        for c in &mut layout.classes {
+            let extra = (remaining / c.bytes()).min(c.live - c.cap);
+            c.cap += extra;
+            remaining -= extra * c.bytes();
+        }
+        Ok(layout)
+    }
+}
+
+struct RamBucket {
+    cache: SlotCache,
+    strides: [usize; 3],
+    is_vram_cold: bool,
+    slot_base: usize,
+    byte_base: [usize; 3],
+    buf_base: [i32; 3],
+    chunk_slots: [usize; 3],
+    demand: Vec<usize>,
+}
+
+/// Each bucket owns its replacement policy. All tickets and published maps use
+/// global slot numbers, including when an I/O completion arrives out of order.
+pub struct MultiBucketRamCache {
+    buckets: Vec<RamBucket>,
+    bucket_of: Vec<u8>,
+    pruned: Vec<bool>,
+    canonical_ready: bool,
+    map: Vec<i32>,
+    current: Vec<usize>,
+    slab_bytes: [usize; 3],
+    residency: RamResidency,
+}
+
+impl MultiBucketRamCache {
+    fn new(layout: RamLayout, policy: EvictionPolicy) -> Self {
+        let n = layout.bucket_of.len();
+        let mut slot_base = 0;
+        let mut slab_bytes = [0; 3];
+        let mut buckets = Vec::with_capacity(layout.classes.len());
+        for c in layout.classes {
+            buckets.push(RamBucket {
+                cache: SlotCache::new(n, c.cap, policy),
+                strides: c.strides,
+                is_vram_cold: c.is_vram_cold,
+                slot_base,
+                byte_base: slab_bytes,
+                buf_base: [-1; 3],
+                chunk_slots: [1; 3],
+                demand: Vec::with_capacity(c.cap.min(64)),
+            });
+            slot_base += c.cap;
+            for p in 0..3 {
+                slab_bytes[p] += c.strides[p] * c.cap;
+            }
+        }
+        Self {
+            buckets, bucket_of: layout.bucket_of, pruned: layout.pruned,
+            canonical_ready: false, map: vec![ABSENT; n],
+            current: Vec::with_capacity(slot_base.min(1024)), slab_bytes, residency: layout.residency,
+        }
+    }
+
+    fn keep_all_unpinned_in_ram(&self) -> bool {
+        matches!(self.residency, RamResidency::Resident { .. })
+    }
+
+    fn covers_all(&self, vram: &SplitSlotCache) -> bool {
+        (0..self.map.len()).all(|k| {
+            self.pruned[k] || self.peek(k).is_some() || if self.keep_all_unpinned_in_ram() {
+                vram.is_pinned(k)
+            } else {
+                vram.peek(k).is_some()
+            }
+        })
+    }
+
+    fn finish_prewarm(&mut self, vram: &SplitSlotCache) -> io::Result<()> {
+        if self.keep_all_unpinned_in_ram() {
+            if !self.covers_all(vram) {
+                return Err(io::Error::other("incomplete packed RAM prewarm"));
+            }
+            self.canonical_ready = true;
+        }
+        Ok(())
+    }
+
+    fn checked_bucket(&self, key: usize) -> io::Result<usize> {
+        if self.pruned.get(key) != Some(&false) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid or pruned RAM expert"));
+        }
+        Ok(self.bucket_of[key] as usize)
+    }
+
+    fn bucket(&self, key: usize) -> &RamBucket {
+        &self.buckets[self.bucket_of[key] as usize]
+    }
+
+    fn slot_bucket(&self, slot: usize) -> &RamBucket {
+        self.buckets.iter().rev().find(|b| b.slot_base <= slot).unwrap()
+    }
+
+    fn append_fixed_buffers(
+        &mut self,
+        comp: usize,
+        base: *mut u8,
+        max_bytes: usize,
+        slices: &mut Vec<(*mut u8, usize)>,
+    ) {
+        for b in &mut self.buckets {
+            let stride = b.strides[comp];
+            let chunk = (max_bytes / stride).max(1);
+            b.chunk_slots[comp] = chunk;
+            b.buf_base[comp] = slices.len() as i32;
+            for start in (0..b.cache.capacity()).step_by(chunk) {
+                let count = chunk.min(b.cache.capacity() - start);
+                let ptr = base.wrapping_add(b.byte_base[comp] + start * stride);
+                slices.push((ptr, count * stride));
+            }
+        }
+    }
+
+    fn slot_byte_offset(&self, comp: usize, slot: usize) -> usize {
+        let b = self.slot_bucket(slot);
+        b.byte_base[comp] + (slot - b.slot_base) * b.strides[comp]
+    }
+
+    fn slot_fixed_buf_idx(&self, comp: usize, slot: usize) -> i32 {
+        let b = self.slot_bucket(slot);
+        let base = b.buf_base[comp];
+        if base < 0 { -1 } else { base + ((slot - b.slot_base) / b.chunk_slots[comp]) as i32 }
+    }
+
+    /// Once canonical coverage is verified the RAM map cannot lose an entry,
+    /// so every dynamic replacement already has a backing copy.
+    fn reserve_upload(
+        &self, vram: &mut SplitSlotCache, key: usize, prefetch: bool,
+    ) -> io::Result<Option<(Ticket, Option<usize>)>> {
+        let result = match vram.reserve_evict(key, prefetch) {
+            Err(e) if prefetch && e.kind() == io::ErrorKind::WouldBlock => None,
+            result => result?,
+        };
+        if let Some((_, Some(old))) = result {
+            debug_assert!(!self.canonical_ready || self.peek(old).is_some());
+        }
+        Ok(result)
+    }
+
+    fn fits(&self, used: [usize; MAX_RAM_BUCKETS]) -> bool {
+        self.buckets.iter().zip(used).all(|(b, n)| n <= b.cache.capacity())
+    }
+
+    fn can_demand(&self, vram: &SplitSlotCache, keys: &[usize], pending: &[Option<Ticket>]) -> bool {
+        let mut dynamic = [0; 2];
+        let mut ram = [0; MAX_RAM_BUCKETS];
+        for &key in keys {
+            if !vram.is_pinned(key) {
+                dynamic[vram.is_cold[key] as usize] += 1;
+            }
+            if vram.peek(key).is_none() {
+                ram[self.bucket_of[key] as usize] += 1;
+            }
+        }
+        // Pending reads still occupy a slot unless already counted as a miss.
+        for t in pending.iter().flatten() {
+            if self.pending(t.key).is_some() && (vram.peek(t.key).is_some() || !keys.contains(&t.key)) {
+                ram[self.bucket_of[t.key] as usize] += 1;
+            }
+        }
+        vram.fits_dynamic(dynamic) && self.fits(ram)
+    }
+
+    fn capacities(&self) -> [usize; MAX_RAM_BUCKETS] {
+        let mut caps = [0; MAX_RAM_BUCKETS];
+        for (cap, b) in caps.iter_mut().zip(&self.buckets) {
+            *cap = b.cache.capacity();
+        }
+        caps
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.buckets.iter().map(|b| b.cache.capacity()).sum()
+    }
+
+    pub fn protected_count(&self) -> usize {
+        self.buckets.iter().map(|b| b.cache.protected_count()).sum()
+    }
+
+    pub fn current_keys(&self) -> &[usize] { &self.current }
+
+    pub fn map_slice(&self) -> &[i32] { &self.map }
+
+    pub fn peek(&self, key: usize) -> Option<usize> {
+        usize::try_from(self.map[key]).ok()
+    }
+
+    pub fn hist_freq(&self, key: usize) -> u16 {
+        self.bucket(key).cache.hist_freq(key)
+    }
+
+    pub fn touch_hit(&mut self, key: usize) {
+        self.buckets[self.bucket_of[key] as usize].cache.touch_hit(key);
+    }
+
+    pub fn promote_prewarm_soft(&mut self, key: usize) {
+        self.buckets[self.bucket_of[key] as usize].cache.promote_prewarm_soft(key);
+    }
+
+    pub fn pending(&self, key: usize) -> Option<Ticket> {
+        let b = self.bucket(key);
+        b.cache.pending(key).map(|t| Ticket { slot: t.slot + b.slot_base, ..t })
+    }
+
+    pub fn has_free_slot_for(&self, key: usize) -> bool {
+        self.bucket(key).cache.free_slots() > 0
+    }
+
+    pub fn release(&mut self) {
+        for b in &mut self.buckets {
+            b.cache.release();
+        }
+        self.current.clear();
+    }
+
+    pub fn protect(&mut self, keys: &[usize]) -> io::Result<()> {
+        for b in &mut self.buckets {
+            b.demand.clear();
+        }
+        for &key in keys {
+            let i = self.checked_bucket(key)?;
+            self.buckets[i].demand.push(key);
+        }
+        for b in &mut self.buckets {
+            if let Err(e) = b.cache.protect(&b.demand) {
+                self.release();
+                return Err(e);
+            }
+            self.current.extend_from_slice(b.cache.current_keys());
+        }
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, key: usize, prefetch: bool) -> io::Result<Option<Ticket>> {
+        Ok(self.reserve_evict(key, prefetch)?.map(|(t, _)| t))
+    }
+
+    pub fn reserve_evict(&mut self, key: usize, prefetch: bool) -> io::Result<Option<(Ticket, Option<usize>)>> {
+        let i = self.checked_bucket(key)?;
+        if self.canonical_ready && self.peek(key).is_none() {
+            return Err(io::Error::other("cannot overwrite a canonical RAM slot"));
+        }
+        let b = &mut self.buckets[i];
+        let Some((t, old)) = b.cache.reserve_evict(key, prefetch)? else { return Ok(None) };
+        if let Some(k) = old {
+            self.map[k] = ABSENT;
+        }
+        Ok(Some((Ticket { slot: t.slot + b.slot_base, ..t }, old)))
+    }
+
+    /// A writeback may reuse only the leased source of the same size class,
+    /// after its H2D completes. Canonical RAM copies never participate in swaps.
+    pub fn reserve_writeback(&mut self, source: usize, displaced: usize) -> io::Result<Option<Ticket>> {
+        if self.keep_all_unpinned_in_ram() || self.checked_bucket(source)? != self.checked_bucket(displaced)?
+            || self.peek(displaced).is_some() || self.pending(displaced).is_some()
+        {
+            return Ok(None);
+        }
+        let b = &mut self.buckets[self.bucket_of[source] as usize];
+        let cache = &mut b.cache;
+        let slot = cache.peek(source).ok_or_else(|| io::Error::other("missing prefill DMA source"))?;
+        if !cache.demand_mark[source] || !cache.slots[slot].leased {
+            return Err(io::Error::other("unprotected prefill DMA source"));
+        }
+        cache.slots[slot].leased = false;
+        if cache.evict_key(source).is_none() {
+            return Ok(None);
+        }
+        self.map[source] = ABSENT;
+        let (ticket, _) = cache.reserve_slot(displaced, true, slot);
+        Ok(Some(Ticket { slot: ticket.slot + b.slot_base, ..ticket }))
+    }
+
+    fn reserve_exclusive_writeback(&mut self, victim: usize) -> io::Result<Option<Ticket>> {
+        if self.peek(victim).is_some() {
+            return Ok(None);
+        }
+        if self.keep_all_unpinned_in_ram() {
+            return Err(io::Error::other("dynamic VRAM victim missing its canonical RAM copy"));
+        }
+        if !self.has_free_slot_for(victim) {
+            return Err(io::Error::other("no free slot for exclusive VRAM victim"));
+        }
+        self.reserve(victim, true)
+    }
+
+    fn local_ticket(&self, ticket: Ticket) -> io::Result<Ticket> {
+        let b = &self.buckets[self.checked_bucket(ticket.key)?];
+        let slot = ticket.slot.checked_sub(b.slot_base).filter(|&s| s < b.cache.capacity())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wrong RAM ticket bucket"))?;
+        Ok(Ticket { slot, ..ticket })
+    }
+
+    pub fn publish(&mut self, ticket: Ticket) -> io::Result<()> {
+        let local = self.local_ticket(ticket)?;
+        self.buckets[self.bucket_of[ticket.key] as usize].cache.publish(local)?;
+        self.map[ticket.key] = ticket.slot as i32;
+        Ok(())
+    }
+
+    pub fn abort(&mut self, ticket: Ticket) -> io::Result<()> {
+        let local = self.local_ticket(ticket)?;
+        self.buckets[self.bucket_of[ticket.key] as usize].cache.abort(local)
+    }
+
+    pub fn evict_key(&mut self, key: usize) -> Option<usize> {
+        let b = &mut self.buckets[self.bucket_of[key] as usize];
+        if self.canonical_ready {
+            return None;
+        }
+        let slot = b.cache.evict_key(key)?;
+        self.map[key] = ABSENT;
+        Some(slot + b.slot_base)
+    }
+
+    pub fn clear_entries_keep_freq(&mut self) {
+        self.canonical_ready = false;
+        for b in &mut self.buckets {
+            b.cache.clear_entries_keep_freq();
+        }
+        self.map.fill(ABSENT);
+        self.current.clear();
+    }
+
+    pub fn seed_zipf_prior(&mut self, ranks: &[u32]) {
+        for (i, b) in self.buckets.iter_mut().enumerate() {
+            let mask: Vec<_> = self.bucket_of.iter().map(|&id| id as usize == i).collect();
+            b.cache.seed_zipf_prior_filtered(ranks, Some(&mask), true);
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn assert_invariants(&self) {
+        for b in &self.buckets {
+            b.cache.assert_invariants();
+        }
+        for key in 0..self.map.len() {
+            let b = self.bucket(key);
+            assert_eq!(self.peek(key), b.cache.peek(key).map(|slot| slot + b.slot_base));
+        }
+    }
+}
+
+struct PrewarmPlan {
+    pins: Vec<usize>,
+    dynamic: Vec<usize>,
+    ram: Vec<usize>,
+    soft_vram: Vec<usize>,
+    soft_ram: Vec<usize>,
+}
+
+impl MultiBucketRamCache {
+    fn prewarm_plan(
+        &self, catalog: &PackCatalog, vram: &SplitSlotCache,
+        fill_cold: bool, keep_hot: bool,
+    ) -> PrewarmPlan {
+        let lru = vram.hot.layer_lru.as_ref();
+        let ranked = ranked_experts(catalog, &vram.is_cold, lru.is_some_and(|l| l.pin_first));
+        let mut pins = Vec::new();
+        let mut dynamic = Vec::new();
+        let mut soft_vram = Vec::new();
+        let mut per_bucket = vec![Vec::new(); self.buckets.len()];
+        for (side, keys) in ranked.iter().enumerate() {
+            if side == 1 && !fill_cold { continue; }
+            let take = keys.len().min([vram.hot_capacity(), vram.cold_capacity()][side]);
+            let fixed = match self.residency {
+                RamResidency::Resident { pins } => pins[side],
+                _ => 0,
+            };
+            pins.extend_from_slice(&keys[..fixed]);
+            dynamic.extend_from_slice(&keys[fixed..take]);
+            soft_vram.extend_from_slice(&keys[fixed..fixed + (take - fixed) / 2]);
+            let start = if self.keep_all_unpinned_in_ram() || (keep_hot && side == 0) {
+                fixed
+            } else {
+                take
+            };
+            for &k in &keys[start..] {
+                let i = self.bucket_of[k] as usize;
+                if per_bucket[i].len() < self.buckets[i].cache.capacity() {
+                    per_bucket[i].push(k);
+                }
+            }
+        }
+        let mut ram = Vec::new();
+        let mut soft_ram = Vec::new();
+        for keys in per_bucket {
+            soft_ram.extend_from_slice(&keys[..keys.len() / 2]);
+            ram.extend(keys);
+        }
+        let offset = |&k: &usize| catalog.entries[k].components[0].offset;
+        pins.sort_unstable_by_key(offset);
+        if lru.is_some() || self.residency != RamResidency::Legacy {
+            dynamic.sort_unstable_by_key(offset);
+        }
+        ram.sort_unstable_by_key(offset);
+        PrewarmPlan { pins, dynamic, ram, soft_vram, soft_ram }
+    }
+
+    fn batch_len(&self, keys: &[usize]) -> usize {
+        let mut room = self.capacities();
+        keys.iter().take(PREWARM_BATCH_SLOTS).take_while(|&&key| {
+            let left = &mut room[self.bucket_of[key] as usize];
+            if *left == 0 { return false; }
+            *left -= 1;
+            true
+        }).count()
+    }
 }
 
 fn bounded_slab_bytes(
@@ -1548,7 +2288,7 @@ pub struct TieredExpertPool {
     file: DirectFile,
     pub io: DualRingIo,
     pub vram_cache: SplitSlotCache,
-    pub ram_cache: SplitSlotCache,
+    pub ram_cache: MultiBucketRamCache,
     hot_strides: [usize; 3],
     cold_strides: [usize; 3],
     vram_hot_slots: usize,
@@ -1558,11 +2298,6 @@ pub struct TieredExpertPool {
     keep_hot_in_ram: bool,
     vram_slabs: [DeviceBuf; 3],
     ram_slabs: [PinnedHostBuf; 3],
-    // Registered io_uring fixed-buffer chunk maps (`-1` if unregistered)
-    ram_hot_buf_base: [i32; 3],
-    ram_hot_chunk_slots: [usize; 3],
-    ram_cold_buf_base: [i32; 3],
-    ram_cold_chunk_slots: [usize; 3],
     host_map: PinnedHostBuf,
     dev_map: DeviceBuf,
     h_k2: [PinnedHostBuf; 3],
@@ -1752,15 +2487,24 @@ impl TieredExpertPool {
         } else {
             slot_mode
         };
-        let ExpertSlotBudget {
-            vram: (vram_hot_slots, vram_cold_slots),
-            ram: (ram_hot_slots, ram_cold_slots),
-            pin_first,
-            keep_hot_in_ram,
-        } = budget_expert_slots(
+        let slots = budget_expert_slots(
             &hot_by_layer, &cold_by_layer, hot_per_exp, cold_per_exp,
             vram_bytes_budget, ram_bytes_budget, budget_mode,
         );
+        let (vram_hot_slots, vram_cold_slots) = slots.vram;
+        let pin_first = slots.pin_first;
+        let layout = RamLayout::plan(&catalog, &is_cold, cold_strides, &slots, ram_bytes_budget, budget_mode)?;
+        let keep_hot_in_ram = slots.keep_hot_in_ram && layout.residency == RamResidency::Legacy;
+        let mut ram_cache = MultiBucketRamCache::new(layout, policy);
+        let mut ram_hot_slots = 0;
+        let mut ram_cold_slots = 0;
+        for b in &ram_cache.buckets {
+            if b.is_vram_cold {
+                ram_cold_slots += b.cache.capacity();
+            } else {
+                ram_hot_slots += b.cache.capacity();
+            }
+        }
         let vram_slots = vram_hot_slots + vram_cold_slots;
 
         let file = DirectFile::open(pack_path)?;
@@ -1773,7 +2517,7 @@ impl TieredExpertPool {
         let mut ram_slabs_v = Vec::with_capacity(3);
         for p in 0..3 {
             let vb = vram_hot_slots * hot_strides[p] + vram_cold_slots * cold_strides[p];
-            let rb = ram_hot_slots * hot_strides[p] + ram_cold_slots * cold_strides[p];
+            let rb = ram_cache.slab_bytes[p];
             vram_slabs_v.push(ctx.alloc_device(vb)?);
             ram_slabs_v.push(ctx.alloc_pinned(rb)?);
         }
@@ -1794,44 +2538,18 @@ impl TieredExpertPool {
         // Register pinned RAM slabs + streaming prefill bounce slabs in <= 1 GiB chunks for zero-copy io_uring read_fixed!
         const MAX_IOVEC_BYTES: usize = 1008 * 1024 * 1024; // strictly < 1 GiB, multiple of 6 MiB
         let mut reg_slices: Vec<(*mut u8, usize)> = Vec::new();
-        let mut ram_hot_buf_base = [-1i32; 3];
-        let mut ram_hot_chunk_slots = [1usize; 3];
-        let mut ram_cold_buf_base = [-1i32; 3];
-        let mut ram_cold_chunk_slots = [1usize; 3];
         let mut pf_stage_ram_buf_idx = [-1i32; 3];
         for p in 0..3 {
-            let base_ptr = ram_slabs[p].as_mut_ptr();
-            let h_chunk = (MAX_IOVEC_BYTES / hot_strides[p]).max(1);
-            ram_hot_chunk_slots[p] = h_chunk;
-            ram_hot_buf_base[p] = reg_slices.len() as i32;
-            let mut s0 = 0usize;
-            while s0 < ram_hot_slots {
-                let ns = h_chunk.min(ram_hot_slots - s0);
-                let ptr = unsafe { base_ptr.add(s0 * hot_strides[p]) };
-                reg_slices.push((ptr, ns * hot_strides[p]));
-                s0 += ns;
-            }
-            if ram_cold_slots > 0 {
-                let cold_off = ram_hot_slots * hot_strides[p];
-                let c_chunk = (MAX_IOVEC_BYTES / cold_strides[p]).max(1);
-                ram_cold_chunk_slots[p] = c_chunk;
-                ram_cold_buf_base[p] = reg_slices.len() as i32;
-                let mut c0 = 0usize;
-                while c0 < ram_cold_slots {
-                    let ns = c_chunk.min(ram_cold_slots - c0);
-                    let ptr = unsafe { base_ptr.add(cold_off + c0 * cold_strides[p]) };
-                    reg_slices.push((ptr, ns * cold_strides[p]));
-                    c0 += ns;
-                }
-            }
+            ram_cache.append_fixed_buffers(p, ram_slabs[p].as_mut_ptr(), MAX_IOVEC_BYTES, &mut reg_slices);
             pf_stage_ram_buf_idx[p] = reg_slices.len() as i32;
             reg_slices.push((pf_stage_ram[p].as_mut_ptr(), pf_stage_ram[p].len()));
         }
         let reg_ok = io.demand.register_buffers(&reg_slices).is_ok()
             && io.prefetch.register_buffers(&reg_slices).is_ok();
         if !reg_ok {
-            ram_hot_buf_base = [-1; 3];
-            ram_cold_buf_base = [-1; 3];
+            for b in &mut ram_cache.buckets {
+                b.buf_base = [-1; 3];
+            }
             pf_stage_ram_buf_idx = [-1; 3];
         }
 
@@ -1937,14 +2655,13 @@ impl TieredExpertPool {
         };
 
         let vram_policy = if layer_lru { EvictionPolicy::PlainClock } else { policy };
-        let mut vram_cache = SplitSlotCache::new(total, vram_hot_slots, vram_cold_slots, is_cold.clone(), vram_policy);
+        let mut vram_cache = SplitSlotCache::new(total, vram_hot_slots, vram_cold_slots, is_cold, vram_policy);
         if let Some(decode_width) = layer_decode_width {
             vram_cache.hot.layer_lru = Some(layer_lru::LayerLru::new(&hot_by_layer, epl, vram_hot_slots, pin_first, decode_width));
             if let Some(cold) = &mut vram_cache.cold {
                 cold.layer_lru = Some(layer_lru::LayerLru::new(&cold_by_layer, epl, vram_cold_slots, pin_first, decode_width));
             }
         }
-        let mut ram_cache = SplitSlotCache::new(total, ram_hot_slots, ram_cold_slots, is_cold, policy);
         if catalog.version != m3tis_format::PackVersion::V1Uniform {
             let ranks: Vec<u32> = catalog.entries.iter().map(|e| e.zipf_rank).collect();
             vram_cache.seed_zipf_prior(&ranks);
@@ -1966,10 +2683,6 @@ impl TieredExpertPool {
             keep_hot_in_ram,
             vram_slabs,
             ram_slabs,
-            ram_hot_buf_base,
-            ram_hot_chunk_slots,
-            ram_cold_buf_base,
-            ram_cold_chunk_slots,
             host_map,
             dev_map,
             h_k2,
@@ -2027,26 +2740,36 @@ impl TieredExpertPool {
 
     #[inline]
     fn ram_slot_byte_offset(&self, comp: usize, rslot: usize) -> usize {
-        if rslot < self.ram_hot_slots {
-            rslot * self.hot_strides[comp]
-        } else {
-            self.ram_hot_slots * self.hot_strides[comp]
-                + (rslot - self.ram_hot_slots) * self.cold_strides[comp]
-        }
+        self.ram_cache.slot_byte_offset(comp, rslot)
     }
 
     #[inline]
     fn ram_slot_fixed_buf_idx(&self, comp: usize, rslot: usize) -> i32 {
-        if rslot < self.ram_hot_slots {
-            let base = self.ram_hot_buf_base[comp];
-            if base < 0 { -1 } else { base + (rslot / self.ram_hot_chunk_slots[comp]) as i32 }
-        } else {
-            let base = self.ram_cold_buf_base[comp];
-            if base < 0 {
-                -1
-            } else {
-                base + ((rslot - self.ram_hot_slots) / self.ram_cold_chunk_slots[comp]) as i32
+        self.ram_cache.slot_fixed_buf_idx(comp, rslot)
+    }
+
+    /// Verify actual coverage after prewarm. Dynamic VRAM copies may overlap RAM.
+    pub fn all_experts_resident(&self) -> bool {
+        self.ram_cache.covers_all(&self.vram_cache)
+    }
+
+    pub fn ram_bucket_count(&self) -> usize {
+        self.ram_cache.buckets.len()
+    }
+
+    pub fn ram_slab_bytes(&self) -> usize {
+        self.ram_cache.slab_bytes.iter().sum()
+    }
+
+    pub fn fits_exclusive_vram_plus_ram(&self) -> bool {
+        match self.ram_cache.residency {
+            RamResidency::Legacy => {
+                let (hot, cold) = self.live_hot_cold_counts();
+                self.vram_hot_slots + self.ram_hot_slots >= hot
+                    && self.vram_cold_slots + self.ram_cold_slots >= cold
             }
+            RamResidency::Partial => false,
+            RamResidency::Resident { .. } => true,
         }
     }
 
@@ -2070,7 +2793,7 @@ impl TieredExpertPool {
         let mut cold = 0;
         for l in [Some(current), Some(next), (first_pinned && current != 0 && next != 0).then_some(0)].into_iter().flatten() {
             for k in l * n..(l + 1) * n {
-                if self.catalog.entries[k].is_pruned() {
+                if self.catalog.entries[k].is_pruned() || self.vram_cache.is_pinned(k) {
                     continue;
                 }
                 if self.vram_cache.cold.is_some() && self.vram_cache.is_cold[k] {
@@ -2080,7 +2803,7 @@ impl TieredExpertPool {
                 }
             }
         }
-        if hot > self.vram_hot_slots || cold > self.vram_cold_slots { return Ok(0); }
+        if !self.vram_cache.fits_dynamic([hot, cold]) { return Ok(0); }
         let next_live_keys: Vec<usize> = (next * n..(next + 1) * n)
             .filter(|&k| !self.catalog.entries[k].is_pruned())
             .collect();
@@ -2200,27 +2923,20 @@ impl TieredExpertPool {
     pub fn can_lease_layer(&self, layer: usize) -> bool {
         let n = self.catalog.experts_per_layer;
         let first_pinned = layer > 0 && self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
-        let fits = |cache: &SplitSlotCache, pinned: bool| {
-            let counts = |l: usize| {
-                let mut hot = 0usize;
-                let mut cold = 0usize;
-                for k in l * n..(l + 1) * n {
-                    if self.catalog.entries[k].is_pruned() {
-                        continue;
-                    }
-                    if cache.cold.is_some() && cache.is_cold[k] {
-                        cold += 1;
-                    } else {
-                        hot += 1;
-                    }
+        let mut vram = [0; 2];
+        let mut ram = [0; MAX_RAM_BUCKETS];
+        for l in [Some(layer), first_pinned.then_some(0)].into_iter().flatten() {
+            for k in l * n..(l + 1) * n {
+                if self.catalog.entries[k].is_pruned() || self.vram_cache.is_pinned(k) {
+                    continue;
                 }
-                (hot, cold)
-            };
-            let (h, c) = counts(layer);
-            let (ph, pc) = if pinned { counts(0) } else { (0, 0) };
-            h + ph <= cache.hot_capacity() && c + pc <= cache.cold_capacity()
-        };
-        fits(&self.vram_cache, first_pinned) && fits(&self.ram_cache, false)
+                vram[self.vram_cache.is_cold[k] as usize] += 1;
+                if l == layer {
+                    ram[self.ram_cache.bucket_of[k] as usize] += 1;
+                }
+            }
+        }
+        self.vram_cache.fits_dynamic(vram) && self.ram_cache.fits(ram)
     }
 
     /// Read cold experts for a long layer-major prefill while earlier layers compute.
@@ -2760,6 +3476,7 @@ impl TieredExpertPool {
             let ticket = match self.ram_cache.reserve(key, true) {
                 Ok(Some(t)) => t,
                 Ok(None) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(_) => break,
             };
             let entry = &self.catalog.entries[key];
@@ -3254,29 +3971,8 @@ impl TieredExpertPool {
 
     /// Whether a unique key set can be leased in VRAM and its misses backed in RAM.
     pub fn can_demand(&self, keys: &[usize]) -> bool {
-        let mut vram = [0; 2];
-        let mut ram = [0; 2];
-        for &key in keys {
-            if self.catalog.entries.get(key).is_none_or(|e| e.is_pruned()) {
-                return false;
-            }
-            let cold = usize::from(self.vram_cache.is_cold[key]);
-            vram[cold] += 1;
-            if self.vram_cache.peek(key).is_none() {
-                ram[usize::from(self.ram_cache.is_cold[key])] += 1;
-            }
-        }
-        // Pending reads for other keys still occupy slots and cannot be evicted.
-        for ticket in self.spec.tickets.iter().flatten() {
-            let key = ticket.key;
-            if self.ram_cache.pending(key).is_some()
-                && (self.vram_cache.peek(key).is_some() || !keys.contains(&key))
-            {
-                ram[usize::from(self.ram_cache.is_cold[key])] += 1;
-            }
-        }
-        vram[0] <= self.vram_hot_slots && vram[1] <= self.vram_cold_slots
-            && ram[0] <= self.ram_hot_slots && ram[1] <= self.ram_cold_slots
+        keys.iter().all(|&k| self.catalog.entries.get(k).is_some_and(|e| !e.is_pruned()))
+            && self.ram_cache.can_demand(&self.vram_cache, keys, &self.spec.tickets)
     }
 
     /// Same as `demand`, and also mirrors any missing `Exl3ScaleBank` (`suh`/`svh`) scales into the
@@ -3391,7 +4087,7 @@ impl TieredExpertPool {
                 let key = self.miss_buf[i];
                 if let Some(ram_slot) = self.ram_cache.peek(key) {
                     ready_hits += 1;
-                    if let Some(vticket) = self.vram_cache.reserve(key, false)? {
+                    if let Some((vticket, _)) = self.ram_cache.reserve_upload(&mut self.vram_cache, key, false)? {
                         self.promote_demand(ram_slot, vticket, scales.as_deref_mut())?;
                     }
                 } else {
@@ -3440,7 +4136,7 @@ impl TieredExpertPool {
             // 7. Promote freshly loaded cold misses from Pinned RAM -> VRAM
             for i in 0..self.cold_buf.len() {
                 let key = self.cold_buf[i];
-                if let Some(vticket) = self.vram_cache.reserve(key, false)? {
+                if let Some((vticket, _)) = self.ram_cache.reserve_upload(&mut self.vram_cache, key, false)? {
                     let ram_slot = self.ram_cache.peek(key).ok_or("expert not ready in RAM")?;
                     self.promote_demand(ram_slot, vticket, scales.as_deref_mut())?;
                 }
@@ -3617,7 +4313,7 @@ impl TieredExpertPool {
         let mut promoted = 0usize;
         for &key in &cands[..n_cands] {
             if let Some(rslot) = self.ram_cache.peek(key) {
-                if let Some(vticket) = self.vram_cache.reserve(key, true)? {
+                if let Some((vticket, _)) = self.ram_cache.reserve_upload(&mut self.vram_cache, key, true)? {
                     self.enqueue_htod(key, rslot, vticket.slot)?;
                     if let Some(sb) = scales.as_deref_mut() {
                         sb.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
@@ -4205,12 +4901,8 @@ impl TieredExpertPool {
         Ok(())
     }
 
-    /// Boot-time Exclusive Tier-1 VRAM + Tier-2 RAM Pre-Warming:
-    /// 1. Sequentially streams the hottest Zipf experts evenly across all MoE layers straight from NVMe
-    ///    into Tier-1 VRAM + scales + `dev_map` (~2.5s), then promotes the hottest 85% into scan-resistant `A_m`.
-    /// 2. When `fill_ram` is true, streams the NEXT exclusive Zipf tier (disjoint from VRAM -> 0 duplication!)
-    ///    straight into Tier-2 Pinned RAM (~3-4s at ~6.5 GB/s NVMe) and locks its hottest 85% in `A_m`.
-    /// Together, Tier-1 VRAM + Tier-2 RAM hold ~45-50% of the entire 320B model hot from token #0!
+    /// Warm VRAM by Zipf rank, then fill RAM in physical read order. Fully
+    /// resident packed layouts retain the RAM copies of dynamic VRAM keys.
     pub fn prewarm_vram(
         &mut self,
         compute_stream: &Stream,
@@ -4232,6 +4924,50 @@ impl TieredExpertPool {
         self.prewarm_vram_inner(compute_stream, None, fill_cold, fill_ram)
     }
 
+    fn prewarm_read(&mut self, keys: &[usize], prefetch: bool) -> io::Result<()> {
+        self.demand_jobs.clear();
+        self.demand_ops.clear();
+        for &key in keys {
+            if !prefetch && self.vram_cache.peek(key).is_some() { continue; }
+            let Some(t) = self.ram_cache.reserve(key, prefetch)? else { continue };
+            for p in 0..3 {
+                let comp = self.catalog.entries[key].components[p];
+                let offset = self.ram_slot_byte_offset(p, t.slot);
+                self.demand_ops.push(ReadOp {
+                    fd: self.file.fd(),
+                    offset: comp.offset,
+                    dst: unsafe { self.ram_slabs[p].as_mut_ptr().add(offset) },
+                    len: comp.aligned_len,
+                    user_data: (self.demand_jobs.len() * 3 + p) as u64,
+                    fixed_buf_idx: self.ram_slot_fixed_buf_idx(p, t.slot),
+                });
+            }
+            self.demand_jobs.push(t);
+        }
+        self.read_demand_and_publish()
+    }
+
+    fn prewarm_upload(
+        &mut self, keys: &[usize], mut scales: Option<&mut scales::Exl3ScaleBank>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        self.vram_cache.protect(keys)?;
+        let mut loaded = 0;
+        for &key in keys {
+            if self.vram_cache.peek(key).is_some() { continue; }
+            let source = self.ram_cache.peek(key).ok_or("missing RAM prewarm source")?;
+            if let Some(t) = self.vram_cache.reserve(key, false)? {
+                self.enqueue_htod(key, source, t.slot)?;
+                if let Some(sb) = scales.as_deref_mut() {
+                    sb.sync_slot_async(&self.copy_stream, key, t.slot)?;
+                }
+                self.vram_cache.publish(t)?;
+                loaded += 1;
+            }
+        }
+        self.vram_cache.release();
+        Ok(loaded)
+    }
+
     fn prewarm_vram_inner(
         &mut self,
         compute_stream: &Stream,
@@ -4243,127 +4979,100 @@ impl TieredExpertPool {
             return Err("expert cache copy_stream poisoned after unrecoverable DMA drain failure".into());
         }
         let t0 = std::time::Instant::now();
-        let total = self.catalog.total_experts();
-        let mut hot_keys: Vec<((bool, u32, u32, u32), usize)> = Vec::new();
-        let mut cold_keys: Vec<((bool, u32, u32, u32), usize)> = Vec::new();
-        let epl = self.catalog.experts_per_layer.max(1);
-        let pin_first = self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
-        for k in 0..total {
-            let e = &self.catalog.entries[k];
-            if e.is_pruned() {
-                continue;
-            }
-            let is_c = self.vram_cache.is_cold[k];
-            // Tie-break equal zipf_rank by expert_idx-major so every layer receives an equal share of VRAM!
-            let sort_key = (pin_first && k >= epl, e.zipf_rank, (k % epl) as u32, (k / epl) as u32);
-            if is_c {
-                cold_keys.push((sort_key, k));
-            } else {
-                hot_keys.push((sort_key, k));
-            }
-        }
-        hot_keys.sort_unstable();
-        cold_keys.sort_unstable();
-
-        let take_hot = hot_keys.len().min(self.vram_hot_slots);
-        let take_cold = if fill_cold { cold_keys.len().min(self.vram_cold_slots) } else { 0 };
-        let mut plan: Vec<usize> = Vec::with_capacity(take_hot + take_cold);
-        for &(_, k) in &hot_keys[..take_hot] {
-            plan.push(k);
-        }
-        for &(_, k) in &cold_keys[..take_cold] {
-            plan.push(k);
-        }
-
-        if self.vram_cache.hot.layer_lru.is_some() {
-            // Selection uses training ranks. Physical read order can follow file offsets.
-            plan.sort_unstable_by_key(|&k| self.catalog.entries[k].components[0].offset);
-        }
-
-        // Batch-load up to 16 experts at a time, with each class fitting its RAM scratch slots.
-        let fd = self.file.fd();
-        let mut vram_loaded = 0usize;
-        let mut remaining = plan.as_slice();
-        while !remaining.is_empty() {
-            let mut room = [self.ram_hot_slots, self.ram_cold_slots];
-            let count = remaining.iter().take(PREWARM_BATCH_SLOTS).take_while(|&&key| {
-                let slots = &mut room[usize::from(self.ram_cache.is_cold[key])];
-                let fits = *slots > 0;
-                *slots = slots.saturating_sub(1);
-                fits
-            }).count();
-            let (chunk, rest) = remaining.split_at(count);
-            remaining = rest;
-            self.ram_cache.release();
-            self.vram_cache.release();
-            self.ram_cache.protect(chunk)?;
-            self.vram_cache.protect(chunk)?;
-            self.demand_jobs.clear();
-            self.demand_ops.clear();
-            let mut batch_keys = Vec::with_capacity(chunk.len());
-            for &key in chunk {
-                if self.vram_cache.peek(key).is_some() {
-                    continue;
-                }
-                batch_keys.push(key);
-                if let Some(rticket) = self.ram_cache.reserve(key, false)? {
-                    let entry = &self.catalog.entries[key];
-                    for p in 0..3 {
-                        let comp = entry.components[p];
-                        let off = self.ram_slot_byte_offset(p, rticket.slot);
-                        let fidx = self.ram_slot_fixed_buf_idx(p, rticket.slot);
-                        let dst = unsafe { self.ram_slabs[p].as_mut_ptr().add(off) };
-                        self.demand_ops.push(ReadOp {
-                            fd,
-                            offset: comp.offset,
-                            dst,
-                            len: comp.aligned_len,
-                            user_data: (self.demand_jobs.len() * 3 + p) as u64,
-                            fixed_buf_idx: fidx,
-                        });
-                    }
-                    self.demand_jobs.push(rticket);
-                }
-            }
-            self.read_demand_and_publish()?;
-            for &key in &batch_keys {
-                if let Some(rslot) = self.ram_cache.peek(key) {
-                    if let Some(vticket) = self.vram_cache.reserve(key, false)? {
-                        self.enqueue_htod(key, rslot, vticket.slot)?;
-                        if let Some(sb) = scales.as_deref_mut() {
-                            sb.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
-                        }
-                        self.vram_cache.publish(vticket)?;
-                        vram_loaded += 1;
-                    }
-                }
-            }
-            // Wait for copy_stream to finish reading this chunk's ram_slabs before the next chunk can evict/overwrite them!
-            self.copy_stream.synchronize()?;
-        }
-        self.ram_cache.release();
+        let plan = self.ram_cache.prewarm_plan(&self.catalog, &self.vram_cache, fill_cold, self.keep_hot_in_ram);
+        let canonical = fill_ram && self.ram_cache.keep_all_unpinned_in_ram();
+        let mut vram_loaded = 0;
+        let mut ram_loaded = 0;
         self.vram_cache.release();
+        self.ram_cache.release();
 
-        // Soft-promote top 50% of pre-warmed VRAM experts into Protected (A_m) at hist_freq=2
-        // (leaving 35% of A_m + 15% A1 immediately open for the active prompt's working set, and letting
-        // any expert hit >=3 times cleanly displace stale prewarmed entries!).
-        let v_hot_am = (take_hot * 50) / 100;
-        for &(_, k) in &hot_keys[..v_hot_am] {
+        // Finish each upload before reusing even a one-slot bounce bucket.
+        for (keys, pin) in [(&plan.pins, true), (&plan.dynamic, false)] {
+            if canonical && !pin { break; }
+            let mut remaining = keys.as_slice();
+            while !remaining.is_empty() {
+                let n = self.ram_cache.batch_len(remaining);
+                let (chunk, rest) = remaining.split_at(n);
+                remaining = rest;
+                self.ram_cache.protect(chunk)?;
+                self.prewarm_read(chunk, false)?;
+                vram_loaded += self.prewarm_upload(chunk, scales.as_deref_mut())?;
+                self.copy_stream.synchronize()?;
+                self.ram_cache.release();
+                if pin {
+                    for &key in chunk {
+                        if !self.vram_cache.pin_permanent(key) {
+                            return Err("missing prewarmed VRAM pin".into());
+                        }
+                        self.ram_cache.evict_key(key);
+                    }
+                }
+            }
+        }
+
+        if fill_ram {
+            if self.keep_hot_in_ram {
+                for &key in &plan.dynamic {
+                    if self.vram_cache.is_cold[key] {
+                        self.ram_cache.evict_key(key);
+                    }
+                }
+            } else if let Some(lru) = self.vram_cache.hot.layer_lru.as_ref()
+                .filter(|_| self.ram_cache.residency == RamResidency::Legacy)
+            {
+                // Only retain LRU bounce copies in space unused by the exclusive tier.
+                let mut spare = self.ram_cache.capacities();
+                for &key in &plan.ram {
+                    spare[self.ram_cache.bucket_of[key] as usize] -= 1;
+                }
+                // Prefer the original training ranks when deciding which copies to retain.
+                let ranked = ranked_experts(&self.catalog, &self.vram_cache.is_cold, lru.pin_first);
+                for &key in ranked.iter().flatten() {
+                    if self.vram_cache.peek(key).is_none() || self.ram_cache.peek(key).is_none() {
+                        continue;
+                    }
+                    let room = &mut spare[self.ram_cache.bucket_of[key] as usize];
+                    if *room > 0 && !(lru.pin_first && key < self.catalog.experts_per_layer) {
+                        *room -= 1;
+                        ram_loaded += 1;
+                    } else {
+                        self.ram_cache.evict_key(key);
+                    }
+                }
+            } else {
+                self.ram_cache.clear_entries_keep_freq();
+            }
+            for chunk in plan.ram.chunks(PREWARM_BATCH_SLOTS) {
+                self.prewarm_read(chunk, true)?;
+                ram_loaded += chunk.len();
+            }
+            if fill_cold {
+                self.ram_cache.finish_prewarm(&self.vram_cache)?;
+            }
+            if canonical {
+                // The dynamic prefix is already in RAM. Warm VRAM without a second disk pass.
+                for chunk in plan.dynamic.chunks(PREWARM_BATCH_SLOTS) {
+                    vram_loaded += self.prewarm_upload(chunk, scales.as_deref_mut())?;
+                }
+            }
+            for &k in &plan.soft_ram {
+                self.ram_cache.promote_prewarm_soft(k);
+            }
+        }
+        for &k in &plan.soft_vram {
             self.vram_cache.promote_prewarm_soft(k);
         }
-        let v_cold_am = (take_cold * 50) / 100;
-        for &(_, k) in &cold_keys[..v_cold_am] {
-            self.vram_cache.promote_prewarm_soft(k);
-        }
 
-        // Sync global dev_map + mixed k2 tables once
-        let slice_map = self.vram_cache.map_slice();
-        self.host_map.as_i32_mut()[..slice_map.len()].copy_from_slice(slice_map);
+        if fill_ram {
+            self.fill_host_map_tiered();
+        } else {
+            self.host_map.as_i32_mut().copy_from_slice(self.vram_cache.map_slice());
+        }
         unsafe {
             self.copy_stream.htod_async(
                 self.dev_map.ptr(),
                 self.host_map.as_ptr(),
-                slice_map.len() * std::mem::size_of::<i32>(),
+                self.vram_cache.map_slice().len() * std::mem::size_of::<i32>(),
             )?;
         }
         if self.k2_dirty {
@@ -4378,105 +5087,6 @@ impl TieredExpertPool {
         self.copy_done.record(&self.copy_stream)?;
         compute_stream.wait(&self.copy_done)?;
         self.copy_stream.synchronize()?;
-
-        // Fill RAM from the next Zipf tier in file order. When RAM backs the
-        // whole hot class, include hot VRAM keys so their evictions stay off disk.
-        let mut ram_loaded = 0usize;
-        if fill_ram {
-            let rem_hot = if self.keep_hot_in_ram { &hot_keys[..] } else { &hot_keys[take_hot..] };
-            let rem_cold = &cold_keys[take_cold..];
-            if self.keep_hot_in_ram {
-                for &(_, key) in &cold_keys[..take_cold] {
-                    self.ram_cache.evict_key(key);
-                }
-                ram_loaded = hot_keys.iter().filter(|&&(_, key)| self.ram_cache.peek(key).is_some()).count();
-            } else if self.vram_cache.hot.layer_lru.is_some() {
-                // Keep existing bounce copies only in space the exclusive tier cannot use.
-                // Permanent layer-zero weights never need a second copy.
-                for (selected, spare) in [
-                    (&hot_keys[..take_hot], self.ram_hot_slots.saturating_sub(rem_hot.len())),
-                    (&cold_keys[..take_cold], self.ram_cold_slots.saturating_sub(rem_cold.len())),
-                ] {
-                    let mut kept = 0;
-                    for &(_, key) in selected {
-                        if self.ram_cache.peek(key).is_none() { continue; }
-                        if kept < spare && !(pin_first && key < epl) {
-                            kept += 1;
-                        } else {
-                            self.ram_cache.evict_key(key);
-                        }
-                    }
-                    ram_loaded += kept;
-                }
-            } else {
-                self.ram_cache.clear_entries_keep_freq();
-            }
-            let r_take_hot = rem_hot.len().min(self.ram_hot_slots);
-            let r_take_cold = if fill_cold { rem_cold.len().min(self.ram_cold_slots) } else { 0 };
-            let mut ram_plan: Vec<usize> = Vec::with_capacity(r_take_hot + r_take_cold);
-            for &(_, k) in &rem_hot[..r_take_hot] {
-                ram_plan.push(k);
-            }
-            for &(_, k) in &rem_cold[..r_take_cold] {
-                ram_plan.push(k);
-            }
-            ram_plan.sort_unstable_by_key(|&k| self.catalog.entries[k].components[0].offset);
-            for chunk in ram_plan.chunks(PREWARM_BATCH_SLOTS) {
-                self.demand_jobs.clear();
-                self.demand_ops.clear();
-                for &key in chunk {
-                    if self.ram_cache.peek(key).is_some() {
-                        continue;
-                    }
-                    if let Some(rticket) = self.ram_cache.reserve(key, true)? {
-                        let entry = &self.catalog.entries[key];
-                        for p in 0..3 {
-                            let comp = entry.components[p];
-                            let off = self.ram_slot_byte_offset(p, rticket.slot);
-                            let fidx = self.ram_slot_fixed_buf_idx(p, rticket.slot);
-                            let dst = unsafe { self.ram_slabs[p].as_mut_ptr().add(off) };
-                            self.demand_ops.push(ReadOp {
-                                fd,
-                                offset: comp.offset,
-                                dst,
-                                len: comp.aligned_len,
-                                user_data: (self.demand_jobs.len() * 3 + p) as u64,
-                                fixed_buf_idx: fidx,
-                            });
-                        }
-                        self.demand_jobs.push(rticket);
-                    }
-                }
-                if !self.demand_ops.is_empty() {
-                    let added = self.demand_jobs.len();
-                    self.read_demand_and_publish()?;
-                    ram_loaded += added;
-                }
-            }
-
-            // Soft-promote top 50% of exclusive Tier-2 RAM experts into Protected (A_m) at hist_freq=2
-            // so the active session's full working set locks into RAM A_m with zero warm-run thrashing!
-            let r_hot_am = (r_take_hot * 50) / 100;
-            for &(_, k) in &rem_hot[..r_hot_am] {
-                self.ram_cache.promote_prewarm_soft(k);
-            }
-            let r_cold_am = (r_take_cold * 50) / 100;
-            for &(_, k) in &rem_cold[..r_cold_am] {
-                self.ram_cache.promote_prewarm_soft(k);
-            }
-            // Sync tiered dev_map (>=0 VRAM, -2 RAM, -1 cold) after Step-2 exclusive RAM prewarm!
-            self.fill_host_map_tiered();
-            unsafe {
-                self.copy_stream.htod_async(
-                    self.dev_map.ptr(),
-                    self.host_map.as_ptr(),
-                    self.vram_cache.map_slice().len() * std::mem::size_of::<i32>(),
-                )?;
-            }
-            self.copy_done.record(&self.copy_stream)?;
-            compute_stream.wait(&self.copy_done)?;
-            self.copy_stream.synchronize()?;
-        }
 
         self.stats.disk_bytes = self.io.demand_stats.bytes + self.io.prefetch_stats.bytes + self.ahead_disk_bytes;
         Ok((vram_loaded, ram_loaded, t0.elapsed().as_secs_f64()))
@@ -4693,12 +5303,8 @@ impl TieredExpertPool {
         Ok((vram_hits, ram_misses))
     }
 
-    /// Exclusive Zero-NVMe Split-Wave Phase 2 (called immediately after Wave-1 + shared_mlp launch!):
-    /// Promotes up to `max_promote` genuinely hot RAM experts (`expert_hits[k] >= min_hits`) into VRAM
-    /// via FIFO-safe exclusive `DtoH(victim -> free_ram_slot)` + `HtoD(src_ram_slot -> vslot)` so ZERO
-    /// experts ever fall out of `VRAM ∪ RAM` (`NVMe = 0` forever!).
-    /// Remaining cold RAM misses are returned in `stream_keys` to stream directly through `pf_stage`
-    /// with ZERO VRAM eviction and ZERO DtoH!
+    /// Promote from canonical RAM without writeback. Legacy exclusive pools
+    /// swap the victim into a free RAM slot. Stream the remaining keys directly.
     pub fn finish_exclusive_promote(
         &mut self,
         compute_stream: &Stream,
@@ -4759,7 +5365,7 @@ impl TieredExpertPool {
 
         let mut did_copy = false;
         for &(in_hits, k_in) in &candidates {
-            if !self.ram_cache.has_free_slot_for(k_in) {
+            if !self.ram_cache.keep_all_unpinned_in_ram() && !self.ram_cache.has_free_slot_for(k_in) {
                 continue;
             }
             let Some(src_rslot) = self.ram_cache.peek(k_in) else {
@@ -4780,14 +5386,11 @@ impl TieredExpertPool {
                     did_copy = true;
                 }
                 if let Some(k_vic) = victim_opt {
-                    if self.ram_cache.peek(k_vic).is_none() && self.ram_cache.has_free_slot_for(k_vic) {
-                        if let Some((rticket, ram_ev)) = self.ram_cache.reserve_evict(k_vic, true)? {
-                            debug_assert!(ram_ev.is_none());
-                            pending_rticket = Some(rticket);
-                            self.enqueue_dtoh(k_vic, vticket.slot, rticket.slot)?;
-                            self.ram_cache.publish(rticket)?;
-                            pending_rticket = None;
-                        }
+                    if let Some(rticket) = self.ram_cache.reserve_exclusive_writeback(k_vic)? {
+                        pending_rticket = Some(rticket);
+                        self.enqueue_dtoh(k_vic, vticket.slot, rticket.slot)?;
+                        self.ram_cache.publish(rticket)?;
+                        pending_rticket = None;
                     }
                 }
                 self.enqueue_htod(k_in, src_rslot, vticket.slot)?;
@@ -4831,11 +5434,13 @@ impl TieredExpertPool {
             }
         }
 
-        // Release RAM leases and free promoted keys' old RAM slots (FIFO on copy_stream guarantees
-        // our HtoD completes before any subsequent layer's DtoH can reuse that RAM slot!).
+        // Only legacy exclusive swaps release the source after promotion.
+        // Stream order keeps the upload ahead of any reuse of its RAM slot.
         self.ram_cache.release();
         for &k_in in &promoted {
-            if !self.keep_hot_in_ram || self.ram_cache.is_cold[k_in] {
+            if !self.ram_cache.keep_all_unpinned_in_ram()
+                && (!self.keep_hot_in_ram || self.vram_cache.is_cold[k_in])
+            {
                 self.ram_cache.evict_key(k_in);
             }
         }
@@ -4934,6 +5539,402 @@ mod tests {
 
     const GIB: usize = 1 << 30;
     const INKLING_BIT_BYTES: usize = 4608 * 2304 / 8;
+
+    fn synthetic_mx(sizes: impl IntoIterator<Item = [usize; 3]>, epl: usize) -> PackCatalog {
+        let mut max_strides = [0usize; 3];
+        let mut offset = 4096u64;
+        let entries: Vec<_> = sizes.into_iter().enumerate().map(|(key, size)| {
+            let components = std::array::from_fn(|p| {
+                let len = size[p];
+                max_strides[p] = max_strides[p].max(len);
+                let c = m3tis_format::ComponentSpan { offset, len, aligned_len: len, k2: 8 };
+                offset += len as u64;
+                c
+            });
+            m3tis_format::ExpertEntry {
+                key, components, layer: (key / epl) as u16, expert: (key % epl) as u16, zipf_rank: 0,
+            }
+        }).collect();
+        PackCatalog {
+            version: m3tis_format::PackVersion::V4Mxfp4,
+            layers: entries.len().div_ceil(epl), experts_per_layer: epl, max_strides,
+            file_bytes: offset, entries, pruned_provenance: None,
+        }
+    }
+
+    #[test]
+    fn dp_ram_buckets_eliminates_flash_422b_ragged_fragmentation() {
+        // Synthetic counts, each unit is 256 channels at 1024 * 17/32 bytes per projection.
+        let histogram = [
+            (1, 500), (2, 700), (3, 1000), (4, 2000), (6, 3036), (8, 5658),
+            (10, 1400), (12, 1600), (14, 1300), (16, 1000), (18, 50), (19, 600), (28, 100),
+        ];
+        let unit = 136 * 1024;
+        let catalog = synthetic_mx(histogram.into_iter().flat_map(|(w, n)| {
+            std::iter::repeat_n([w * unit; 3], n)
+        }), 256);
+        assert_eq!(catalog.live_experts(), 18_944);
+        let (cold, strides) = classify_cold_experts_mxfp4(
+            catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)), catalog.max_strides,
+        );
+        assert_eq!(strides, [8 * unit; 3]);
+        let slots = ExpertSlotBudget {
+            vram: (0, 0), ram: (6050, 12894), pin_first: false, keep_hot_in_ram: false,
+        };
+        let old: usize = cold.iter().map(|&c| if c { 8 } else { 28 }).sum::<usize>() * 3 * unit;
+        let payload: usize = catalog.entries.iter().map(|e| e.total_disk_bytes()).sum();
+        let layout = RamLayout::plan(&catalog, &cold, strides, &slots, old, SlotMode::ProportionalMxfp4).unwrap();
+        let packed = layout.slab_bytes();
+        assert_eq!(layout.classes.len(), 12);
+        assert_eq!(layout.classes.iter().map(|c| c.cap).sum::<usize>(), 18_944);
+        assert!(old * 10 > payload * 17);
+        assert!(packed >= payload && (packed - payload) * 1000 < payload);
+        assert_eq!(packed - payload, 50 * 3 * unit);
+        for (key, entry) in catalog.entries.iter().enumerate() {
+            let class = &layout.classes[layout.bucket_of[key] as usize];
+            assert_eq!(class.is_vram_cold, cold[key]);
+            assert!((0..3).all(|p| class.strides[p] >= entry.components[p].aligned_len));
+        }
+        eprintln!("Flash synthetic: 18944 slots, payload={payload}, dual={old}, packed={packed}, saved={}", old - packed);
+
+        for (version, sizes, expected) in [
+            (m3tis_format::PackVersion::V4Mxfp4, vec![[8192; 3], [0; 3]], 1),
+            (m3tis_format::PackVersion::V5Mxfp8, vec![[8192; 3], [4096; 3]], 2),
+            (m3tis_format::PackVersion::V2MixedZipf, vec![[12288; 3], [8192; 3], [4096; 3]], 2),
+        ] {
+            let mut fixture = synthetic_mx(sizes, 2);
+            fixture.version = version;
+            let (mask, small) = classify_cold_experts(
+                fixture.entries.iter().map(|e| e.components.map(|c| c.aligned_len)), fixture.max_strides,
+            );
+            let slots = ExpertSlotBudget { ram: (1, expected - 1), ..slots };
+            let layout = RamLayout::plan(&fixture, &mask, small, &slots, GIB, SlotMode::LayerWide).unwrap();
+            assert_eq!(layout.residency, RamResidency::Legacy);
+            assert_eq!(layout.classes.len(), expected);
+            assert_eq!(layout.classes[0].strides, fixture.max_strides);
+            if expected == 2 { assert_eq!(layout.classes[1].strides, small); }
+        }
+    }
+
+    #[test]
+    fn dp_cost_matches_exhaustive_partition_and_bounds_pathological_catalogs() {
+        let sizes = [[1, 1, 8], [2, 2, 7], [2, 2, 7], [5, 5, 2], [4, 4, 6], [7, 7, 1], [8, 8, 4]];
+        let catalog = synthetic_mx(sizes, sizes.len());
+        let layout = classify_ram_buckets_dp(&catalog, &[false; 7], 3);
+        let interval = |a: usize, b: usize| {
+            (b - a) * (0..3).map(|p| sizes[a..b].iter().map(|s| s[p]).max().unwrap()).sum::<usize>()
+        };
+        let mut best = usize::MAX;
+        for i in 1..sizes.len() {
+            for j in i + 1..sizes.len() {
+                best = best.min(interval(0, i) + interval(i, j) + interval(j, sizes.len()));
+            }
+        }
+        assert_eq!(layout.slab_bytes(), best);
+
+        let catalog = synthetic_mx((0..1025).map(|i| [i, i, 2050 - i]), 32);
+        let layout = classify_ram_buckets_dp(&catalog, &[false; 1025], 6);
+        assert_eq!(layout.bucket_of[0], 0);
+        assert_eq!(layout.classes.iter().map(|c| c.live).sum::<usize>(), 1024);
+        for i in 1..1025 {
+            let class = &layout.classes[layout.bucket_of[i] as usize];
+            assert!(class.strides[0] >= i && class.strides[2] >= 2050 - i);
+        }
+    }
+
+    #[test]
+    fn packed_ram_flat_tickets_and_fixed_buffers_cover_exactly_one_slot() {
+        let mut catalog = synthetic_mx((1..=12).cycle().take(120)
+            .map(|w| [w * 4, w * 4, w * 8]).chain([[0; 3]]), 12);
+        catalog.version = m3tis_format::PackVersion::V5Mxfp8;
+        let (cold, small) = classify_cold_experts_mxfp4(
+            catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)), catalog.max_strides,
+        );
+        let slots = ExpertSlotBudget {
+            vram: (0, 0), ram: (0, 0), pin_first: false, keep_hot_in_ram: false,
+        };
+        let layout = RamLayout::plan(&catalog, &cold, small, &slots, GIB, SlotMode::LayerWide).unwrap();
+        let mut ram = MultiBucketRamCache::new(layout, EvictionPolicy::PlainClock);
+        assert!(ram.reserve(120, true).is_err());
+        assert!(ram.protect(&[0, 120]).is_err());
+        let mut tickets: Vec<_> = (0..120).map(|k| ram.reserve(k, true).unwrap().unwrap()).collect();
+        assert!(ram.publish(Ticket { slot: tickets[1].slot, ..tickets[0] }).is_err());
+        tickets.reverse();
+        for &t in &tickets {
+            assert_eq!(ram.pending(t.key).unwrap().slot, t.slot);
+            ram.publish(t).unwrap();
+            assert_eq!(ram.peek(t.key), Some(t.slot));
+        }
+        tickets.sort_unstable_by_key(|t| t.slot);
+        let mut buffers = Vec::new();
+        let mut slabs = ram.slab_bytes.map(|len| vec![0u8; len]);
+        for p in 0..3 {
+            assert_eq!(ram.slot_fixed_buf_idx(p, 119), -1);
+            let base = slabs[p].as_mut_ptr();
+            ram.append_fixed_buffers(p, base, 128, &mut buffers);
+            let mut offset = 0;
+            for (slot, t) in tickets.iter().enumerate() {
+                assert_eq!(t.slot, slot);
+                assert_eq!(ram.slot_byte_offset(p, slot), offset);
+                let len = catalog.entries[t.key].components[p].aligned_len;
+                let (ptr, span) = buffers[ram.slot_fixed_buf_idx(p, slot) as usize];
+                assert!(ptr >= base && ptr <= base.wrapping_add(offset));
+                assert!(base.wrapping_add(offset + len) <= ptr.wrapping_add(span));
+                assert!(span <= 128);
+                offset += len;
+            }
+            assert_eq!(offset, slabs[p].len());
+        }
+        ram.clear_entries_keep_freq();
+        let next = ram.reserve(tickets[0].key, true).unwrap().unwrap();
+        assert!(ram.publish(tickets[0]).is_err());
+        ram.abort(next).unwrap();
+        ram.assert_invariants();
+    }
+
+    #[test]
+    fn multi_bucket_ram_cache_regimes_1_2_3_and_zero_writeback() {
+        // Equal ranks exercise the expert-major tie break. Entire widths 1 and
+        // 7 are pinned, plus the first 32 experts of width 2.
+        let unit = 3 * 4096;
+        let catalog = synthetic_mx((1..=12).cycle().take(768).map(|w| [w * 4096; 3]), 12);
+        let (cold, small) = classify_cold_experts_mxfp4(
+            catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)), catalog.max_strides,
+        );
+        assert_eq!(small, [6 * 4096; 3]);
+        let slots = ExpertSlotBudget {
+            vram: (96, 160), ram: (0, 0), pin_first: false, keep_hot_in_ram: false,
+        };
+        let full = 64 * 78 * unit;
+        let exclusive = full - (63 * (7 + 1) + 32 * 2) * unit;
+        let layout = |budget, mode| RamLayout::plan(&catalog, &cold, small, &slots, budget, mode);
+        let mode = SlotMode::ProportionalMxfp4;
+        for (budget, pins) in [(full, [0, 0]), (exclusive, [64, 96])] {
+            let layout = layout(budget, mode).unwrap();
+            assert_eq!(layout.slab_bytes(), budget);
+            assert_eq!(layout.residency, RamResidency::Resident { pins });
+            let mut ram = MultiBucketRamCache::new(layout, EvictionPolicy::TwoQLfu);
+            let mut vram = SplitSlotCache::new(768, 96, 160, cold.clone(), EvictionPolicy::TwoQLfu);
+            let plan = ram.prewarm_plan(&catalog, &vram, true, false);
+            assert_eq!(ram.buckets.len(), 12);
+            assert_eq!(plan.pins.len(), pins.iter().sum::<usize>());
+            assert_eq!(plan.ram.len() + plan.pins.len(), 768);
+            assert!(plan.ram.windows(2).all(|w| w[0] < w[1]));
+            let mut left = plan.pins.as_slice();
+            while !left.is_empty() {
+                let (chunk, rest) = left.split_at(ram.batch_len(left));
+                assert!(!chunk.is_empty());
+                left = rest;
+                ram.protect(chunk).unwrap();
+                vram.protect(chunk).unwrap();
+                for &k in chunk {
+                    let r = ram.reserve(k, false).unwrap().unwrap();
+                    ram.publish(r).unwrap();
+                    let v = vram.reserve(k, false).unwrap().unwrap();
+                    vram.publish(v).unwrap();
+                    assert!(vram.pin_permanent(k) && vram.pin_permanent(k));
+                }
+                ram.release();
+                vram.release();
+                for &k in chunk { assert!(ram.evict_key(k).is_some()); }
+            }
+            ram.clear_entries_keep_freq();
+            assert!(ram.finish_prewarm(&vram).is_err());
+            for &k in &plan.ram {
+                let t = ram.reserve(k, true).unwrap().unwrap();
+                assert_eq!(ram.pending(k).unwrap().slot, t.slot);
+                ram.publish(t).unwrap();
+            }
+            ram.finish_prewarm(&vram).unwrap();
+            assert!(ram.covers_all(&vram));
+            assert!(ram.evict_key(plan.ram[0]).is_none());
+            if !plan.pins.is_empty() {
+                assert!(ram.reserve(plan.pins[0], true).is_err());
+            }
+            for &k in &plan.dynamic {
+                assert!(ram.peek(k).is_some());
+                let v = vram.reserve(k, true).unwrap().unwrap();
+                vram.publish(v).unwrap();
+            }
+            for &k in &plan.soft_vram { vram.promote_prewarm_soft(k); }
+            for &k in &plan.soft_ram { ram.promote_prewarm_soft(k); }
+            assert_eq!(vram.free_or_evictable_capacity(), plan.dynamic.len());
+            if budget == exclusive {
+                for k in 0..768 {
+                    assert_eq!(vram.is_pinned(k), matches!(k % 12, 0 | 6) || (k % 12 == 1 && k / 12 < 32));
+                }
+                for (is_cold, limit) in [(false, 32), (true, 64)] {
+                    let mut keys = plan.pins.clone();
+                    let mut others = plan.ram.iter().copied().filter(|&k| cold[k] == is_cold);
+                    keys.extend(others.by_ref().take(limit));
+                    assert!(ram.can_demand(&vram, &keys, &[]));
+                    vram.protect(&keys).unwrap();
+                    vram.release();
+                    keys.push(others.next().unwrap());
+                    assert!(!ram.can_demand(&vram, &keys, &[]));
+                    assert!(vram.protect(&keys).is_err());
+                }
+            }
+
+            // Background promotion is optional when every dynamic slot is leased.
+            vram.protect(&plan.dynamic).unwrap();
+            let key = plan.ram.iter().copied().find(|&k| vram.peek(k).is_none()).unwrap();
+            assert!(ram.reserve_upload(&mut vram, key, true).unwrap().is_none());
+            vram.release();
+            let canonical = ram.map_slice().to_vec();
+            let mut state = 98765u32;
+            let (mut misses, mut writes, mut replacements) = (0, 0, 0);
+            for step in 0..5000 {
+                let mut keys = Vec::new();
+                while keys.len() < 10 {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let k = (state >> 8) as usize % 768;
+                    if !keys.contains(&k) { keys.push(k); }
+                }
+                assert!(ram.can_demand(&vram, &keys, &[]));
+                vram.protect(&keys).unwrap();
+                let needed: Vec<_> = keys.iter().copied().filter(|&k| vram.peek(k).is_none()).collect();
+                ram.protect(&needed).unwrap();
+                for k in needed {
+                    if ram.reserve(k, false).unwrap().is_some() { misses += 1; }
+                    let (v, old) = if step % 3 == 0 {
+                        vram.reserve_if_hotter(k, 1, &[]).unwrap().unwrap()
+                    } else {
+                        ram.reserve_upload(&mut vram, k, false).unwrap().unwrap()
+                    };
+                    if let Some(key) = old {
+                        replacements += 1;
+                        assert!(ram.peek(key).is_some());
+                        if ram.reserve_writeback(k, key).unwrap().is_some() { writes += 1; }
+                        if ram.reserve_exclusive_writeback(key).unwrap().is_some() { writes += 1; }
+                    }
+                    vram.publish(v).unwrap();
+                }
+                ram.release();
+                vram.release();
+                assert_eq!(ram.map_slice(), canonical);
+                vram.assert_invariants();
+            }
+            assert!(replacements > 10_000);
+            assert_eq!((misses, writes), (0, 0));
+            assert!(ram.buckets.iter().all(|b| b.cache.evictions == 0));
+            ram.assert_invariants();
+            let before = vram.map_slice().to_vec();
+            vram.clear_entries_keep_freq();
+            for &k in &plan.pins { assert_eq!(vram.map_slice()[k], before[k]); }
+            vram.assert_invariants();
+            eprintln!("pins={pins:?} replacements={replacements} disk_misses={misses} writebacks={writes}");
+        }
+
+        for guarded in [SlotMode::Bounded(10), SlotMode::LayerLru(10)] {
+            assert_eq!(layout(exclusive, guarded).unwrap().residency, RamResidency::Partial);
+        }
+        assert_eq!(layout(exclusive - 1, mode).unwrap().residency, RamResidency::Partial);
+        assert!(layout(18 * unit - 1, SlotMode::Bounded(10)).is_err());
+        let zero_ram = layout(0, mode).unwrap();
+        assert_eq!(zero_ram.residency, RamResidency::Partial);
+        assert_eq!(zero_ram.classes.len(), 2);
+        assert!(zero_ram.classes.iter().all(|c| c.cap == (16 + MAX_SPEC_INFLIGHT).min(c.live)));
+        for bytes in [18 * unit, 60 * unit, 78 * unit, full / 4, full / 2, exclusive - 1] {
+            let l = layout(bytes, mode).unwrap();
+            assert_eq!(l.residency, RamResidency::Partial);
+            assert!(l.slab_bytes() <= bytes);
+            assert!(l.classes.iter().all(|c| (1..=c.live).contains(&c.cap)));
+            assert!(l.classes.iter().all(|c| c.cap == c.live || c.bytes() > bytes - l.slab_bytes()));
+        }
+        let mut ram = MultiBucketRamCache::new(layout(full / 2, mode).unwrap(), EvictionPolicy::TwoQLfu);
+        let mut vram = SplitSlotCache::new(768, 96, 160, cold, EvictionPolicy::TwoQLfu);
+        // S1 regression: prefetch reserve_upload returns Ok(None) on WouldBlock even when canonical_ready is false.
+        let lease_hot: Vec<_> = (0..768).filter(|&k| !vram.is_cold[k]).take(96).collect();
+        let extra_hot = (0..768).filter(|&k| !vram.is_cold[k]).nth(96).unwrap();
+        vram.protect(&lease_hot).unwrap();
+        for &k in &lease_hot {
+            let t = vram.reserve(k, false).unwrap().unwrap();
+            vram.publish(t).unwrap();
+        }
+        assert!(ram.reserve_upload(&mut vram, extra_hot, true).unwrap().is_none());
+        vram.release();
+        vram.clear_entries_keep_freq();
+        let plan = ram.prewarm_plan(&catalog, &vram, true, false);
+        assert!(plan.pins.is_empty());
+        assert!(plan.ram.windows(2).all(|w| w[0] < w[1]));
+        assert!(plan.ram.iter().all(|k| !plan.dynamic.contains(k)));
+        assert_eq!(ram.buckets.len(), 12);
+        for i in 0..12 {
+            let keys: Vec<_> = (0..768).filter(|&k| ram.bucket_of[k] as usize == i).collect();
+            let cap = ram.buckets[i].cache.capacity();
+            assert_eq!(cap, 32);
+            assert!(ram.can_demand(&vram, &keys[..cap], &[]));
+            assert!(!ram.can_demand(&vram, &keys[..=cap], &[]));
+            assert!(ram.protect(&keys[..=cap]).is_err());
+            let pending = ram.reserve(keys[cap], true).unwrap().unwrap();
+            assert!(!ram.can_demand(&vram, &keys[..cap], &[Some(pending)]));
+            assert!(ram.can_demand(&vram, &keys[1..=cap], &[Some(pending)]));
+            ram.abort(pending).unwrap();
+            assert!(ram.publish(pending).is_err());
+            ram.protect(&keys[..cap]).unwrap();
+            for &key in &keys[..cap] {
+                let t = ram.reserve(key, false).unwrap().unwrap();
+                ram.publish(t).unwrap();
+            }
+            ram.release();
+            ram.protect(&keys[cap..=cap]).unwrap();
+            let (t, displaced) = ram.reserve_evict(keys[cap], false).unwrap().unwrap();
+            assert!(ram.peek(displaced.unwrap()).is_none());
+            ram.publish(t).unwrap();
+            ram.release();
+        }
+        ram.assert_invariants();
+    }
+
+    #[test]
+    fn slot_cache_pin_permanent_never_evicted() {
+        for policy in [EvictionPolicy::TwoQLfu, EvictionPolicy::PlainClock] {
+            let mut cache = SlotCache::new(200, 32, policy);
+            for k in 0..32 {
+                let t = cache.reserve(k, true).unwrap().unwrap();
+                assert!(!cache.pin_permanent(k));
+                cache.publish(t).unwrap();
+                if k < 10 {
+                    cache.promote_prewarm_soft(k);
+                }
+                if k < 20 {
+                    assert!(cache.pin_permanent(k) && cache.pin_permanent(k));
+                }
+            }
+            assert_eq!(cache.protected_count(), 20);
+            assert_eq!(cache.free_or_evictable_capacity(), 12);
+            assert_eq!(cache.am_cap, SlotCache::am_cap_for(12));
+            assert!(cache.protect(&(20..33).collect::<Vec<_>>()).is_err());
+            cache.protect(&(0..32).collect::<Vec<_>>()).unwrap();
+            cache.release();
+            let mut state = 41u32;
+            for step in 0..5000 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let key = (state >> 8) as usize % 200;
+                cache.protect(&[key, key]).unwrap();
+                let next = if step % 3 == 0 {
+                    cache.reserve_if_hotter(key, 1, &[]).unwrap()
+                } else {
+                    cache.reserve_evict(key, false).unwrap()
+                };
+                if let Some((t, old)) = next {
+                    assert!(old.is_none_or(|k| k >= 20));
+                    cache.publish(t).unwrap();
+                }
+                cache.release();
+                if step % 701 == 0 {
+                    cache.clear_entries_keep_freq();
+                    assert_eq!(cache.free_slots(), 12);
+                }
+                for k in 0..20 {
+                    assert_eq!(cache.evict_key(k), None);
+                    assert_eq!(cache.peek(k), Some(k));
+                }
+                cache.assert_invariants();
+            }
+        }
+    }
 
     #[test]
     fn cold_class_can_share_the_down_stride() {
@@ -5117,8 +6118,15 @@ mod tests {
 
     #[test]
     fn prefill_writeback_reuses_only_its_promoted_source() {
-        let mut cache = SplitSlotCache::new(6, 2, 2, vec![false, false, true, true, true, false],
-                                            EvictionPolicy::TwoQLfu);
+        let mut cache = MultiBucketRamCache::new(RamLayout {
+            bucket_of: vec![0, 0, 1, 1, 1, 0],
+            pruned: vec![false; 6],
+            classes: vec![
+                RamClass { strides: [8; 3], is_vram_cold: false, live: 3, cap: 2 },
+                RamClass { strides: [4; 3], is_vram_cold: true, live: 3, cap: 2 },
+            ],
+            residency: RamResidency::Legacy,
+        }, EvictionPolicy::TwoQLfu);
         cache.protect(&[0, 1, 2, 3]).unwrap();
         let tickets: Vec<_> = (0..4).map(|key| {
             let t = cache.reserve(key, false).unwrap().unwrap();
