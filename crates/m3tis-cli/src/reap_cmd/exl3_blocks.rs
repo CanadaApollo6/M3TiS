@@ -152,7 +152,7 @@ impl Args {
     }
 
     fn can_refit(&self, rows: usize, down_k2: usize) -> bool {
-        self.refit && rows >= self.min_tokens.max(5) && matches!(down_k2, 4 | 5 | 6 | 8)
+        self.refit && rows >= self.min_tokens.max(5) && matches!(down_k2, 4 | 5 | 6 | 7 | 8 | 10)
     }
 }
 
@@ -3040,10 +3040,10 @@ mod tests {
             let dst = dir.join(score);
             let mut flags = vec!["--score", score];
             if score == "trace-energy" {
-                // Both visited experts have unsupported down widths. Expert 2 has no routes.
                 flags.extend([
                     "--traces-dir",
                     dir.to_str().unwrap(),
+                    "--no-refit",
                     "--min-cal-toks",
                     "5",
                     "--control-weight",

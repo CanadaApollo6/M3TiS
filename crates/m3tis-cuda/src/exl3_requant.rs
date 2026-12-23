@@ -38,7 +38,7 @@ impl Exl3RequantKernels {
         k2: usize,
         cb: Codebook,
     ) -> Result<()> {
-        if !matches!(k2, 4 | 5 | 6 | 8) || num_tiles > i32::MAX as usize {
+        if !matches!(k2, 4 | 5 | 6 | 7 | 8 | 10) || num_tiles > i32::MAX as usize {
             return Err(crate::CudaError {
                 op: "encode_fp32_cb",
                 code: 1,
@@ -120,10 +120,10 @@ mod tests {
             (seed as i32 as f32) * (1.5 / i32::MAX as f32)
         }).collect();
         let src = ctx.alloc_device(input.len() * 4)?;
-        let dst = ctx.alloc_device(tiles * 128)?;
+        let dst = ctx.alloc_device(tiles * 160)?;
         unsafe { stream.htod_async(src.ptr(), input.as_ptr().cast(), input.len() * 4)? };
         for (cb, reference) in [(Codebook::Mcg, Exl3Codebook::Mcg), (Codebook::Mul1, Exl3Codebook::Mul1)] {
-            for k2 in [4, 5, 6, 8] {
+            for k2 in [4, 5, 6, 7, 8, 10] {
                 let mut words = vec![0u32; tiles * 4 * k2];
                 req.encode_fp32_cb(&stream, src.ptr(), dst.ptr(), tiles, k2, cb)?;
                 unsafe { stream.dtoh_async(words.as_mut_ptr().cast(), dst.ptr(), words.len() * 4)? };
