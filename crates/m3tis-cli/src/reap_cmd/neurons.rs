@@ -1,5 +1,5 @@
 //! Two passes, one layer of traces and one expert of weights in memory at a time.
-use super::{OwnedTempPath, next_val, parse_layer_spec, paths_refer_to_same_file};
+use super::{OwnedTempPath, TRACE_TOKENS, next_val, parse_layer_spec, paths_refer_to_same_file};
 use m3tis_cuda::{
     CudaContext,
     reap_pp::{
@@ -18,6 +18,7 @@ use m3tis_models::{
     mistral5::{config::Mistral5Config, validate_mxfp4_geometry},
 };
 use std::{
+    collections::BTreeSet,
     error::Error,
     fs::{self, File},
     io::{BufWriter, Write},
@@ -32,7 +33,12 @@ usage: m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0
        [--arch mistral5|ernie55|deepseek_v4] [--out-format auto|mxfp4|mxfp8]
        [--widths 256,512,...,<H>] [--min-width <first width>]
        [--max-refit-width 2048] [--alpha 0.5] [--gptq-damp 0.5] [--min-cal-toks 32]
+       [--control-weight <f>] [--control-ids <csv>] [--tokens-file <path>]
        [--no-gptq] [--delete-only] [--no-rel-norm] [--skip-layers <a,b..c>] [--force]
+       --control-weight defaults to 1.0. Higher values give control tokens more weight in
+       scoring and refitting and require <traces_dir>/tokens.u32 or --tokens-file.
+       --control-ids overrides the Mistral 5 Tekken defaults or the special and control
+       tokens in tokenizer.json with a comma-separated list of unsigned 32-bit IDs.
        Target mean width across traced layers is H*(1-ratio), where H is the uncompacted
        expert width (so already-compacted neurons count toward ratio). --widths must end
        at H. Set --max-refit-width 0 to refit all reduced widths. Untraced and skipped
@@ -49,6 +55,9 @@ struct Args {
     widths: Option<Vec<usize>>,
     min: Option<usize>,
     opts: RefitOptions,
+    control_weight: f64,
+    control_ids: Option<BTreeSet<u32>>,
+    tokens_file: Option<PathBuf>,
     no_rel_norm: bool,
     skip: Option<String>,
     force: bool,
@@ -56,7 +65,10 @@ struct Args {
 
 impl Args {
     fn parse(args: &[String]) -> Result<Self> {
-        let mut a = Self::default();
+        let mut a = Self {
+            control_weight: 1.0,
+            ..Self::default()
+        };
         let mut ratio = None;
         let mut i = 0;
         while i < args.len() {
@@ -93,6 +105,28 @@ impl Args {
                 "--min-cal-toks" => a.opts.min_cal_toks = value()?.parse()?,
                 "--alpha" => a.opts.alpha = value()?.parse()?,
                 "--gptq-damp" => a.opts.gptq_damp = value()?.parse()?,
+                "--control-weight" => {
+                    a.control_weight = value()?.parse()?;
+                    if !a.control_weight.is_finite() || a.control_weight < 1.0 {
+                        return Err("--control-weight must be finite and >= 1.0".into());
+                    }
+                }
+                "--control-ids" => {
+                    a.control_ids = Some(
+                        value()?
+                            .split(',')
+                            .map(|s| s.trim().parse::<u32>())
+                            .collect::<std::result::Result<_, _>>()
+                            .map_err(|_| "--control-ids requires comma-separated u32 token IDs")?,
+                    );
+                }
+                "--tokens-file" => {
+                    let path = value()?;
+                    if path.is_empty() || path.starts_with("--") {
+                        return Err("--tokens-file requires a path".into());
+                    }
+                    a.tokens_file = Some(path.into());
+                }
                 "--no-gptq" => a.opts.do_gptq = false,
                 "--delete-only" => a.opts.do_chol = false,
                 "--no-rel-norm" => a.no_rel_norm = true,
@@ -116,6 +150,9 @@ impl Args {
         {
             return Err("--alpha and --gptq-damp must be finite and nonnegative".into());
         }
+        if a.control_weight == 1.0 && (a.control_ids.is_some() || a.tokens_file.is_some()) {
+            return Err("--control-ids and --tokens-file require --control-weight > 1.0".into());
+        }
         Ok(a)
     }
     fn architecture(&self, ckpt: &Path) -> Result<ModelArch> {
@@ -132,6 +169,70 @@ impl Args {
                     .into(),
             ),
         }
+    }
+
+    fn gate_scales(&self, ckpt: &Path, arch: ModelArch) -> Result<Option<Vec<f32>>> {
+        if self.control_weight == 1.0 {
+            return Ok(None);
+        }
+        let default_path = self.paths[1].join(TRACE_TOKENS);
+        let path = self.tokens_file.as_ref().unwrap_or(&default_path);
+        if paths_refer_to_same_file(path, &self.paths[2]) {
+            return Err("output aliases the control-token file".into());
+        }
+        let bytes = fs::read(path).map_err(|e| {
+            format!(
+                "cannot read {}: {e}. Rerun reap calibrate --traces-dir or pass --tokens-file",
+                path.display()
+            )
+        })?;
+        if bytes.len() % 4 != 0 {
+            return Err(format!(
+                "{}: expected little-endian u32 token IDs, got {} bytes (not a multiple of 4)",
+                path.display(),
+                bytes.len()
+            )
+            .into());
+        }
+        let defaults;
+        let ids = match &self.control_ids {
+            Some(ids) => ids,
+            None => {
+                defaults = default_control_ids(ckpt, arch)?;
+                &defaults
+            }
+        };
+        // Each gate scales both Z and Y, so sqrt(c) gives weight c in both quadratic objectives.
+        let scale = self.control_weight.sqrt() as f32;
+        if !scale.is_finite() {
+            return Err("--control-weight is too large for f32 gate scaling".into());
+        }
+        let mut matched = 0usize;
+        let mut scales = Vec::with_capacity(bytes.len() / 4);
+        for chunk in bytes.chunks_exact(4) {
+            let token = u32::from_le_bytes(chunk.try_into().unwrap());
+            if ids.contains(&token) {
+                matched += 1;
+                scales.push(scale);
+            } else {
+                scales.push(1.0);
+            }
+        }
+        let ids = ids.iter().map(|&id| id as usize).collect::<Vec<_>>();
+        println!(
+            "REAP++: control-token upweighting {}x on {matched}/{} tokens (ids: {})",
+            self.control_weight,
+            scales.len(),
+            super::format_layer_ranges(&ids)
+        );
+        if matched == 0 {
+            eprintln!(
+                "REAP++: warning: --control-weight {} matched 0/{} tokens (check --control-ids / --tokens-file)",
+                self.control_weight,
+                scales.len()
+            );
+        }
+        Ok(Some(scales))
     }
 
     fn output_version(&self, arch: ModelArch, input: PackVersion) -> Result<PackVersion> {
@@ -175,6 +276,57 @@ impl Args {
     }
 }
 
+fn default_control_ids(ckpt: &Path, arch: ModelArch) -> Result<BTreeSet<u32>> {
+    if arch == ModelArch::Mistral5 {
+        use m3tis_models::mistral5::config as tekken;
+        // Tekken v15 chat, tool, prompt and reasoning control tokens (verified against tekken.json):
+        // 1=<s>, 2=</s>, 3=[INST], 4=[/INST], 5=[AVAILABLE_TOOLS], 6=[/AVAILABLE_TOOLS],
+        // 7=[TOOL_RESULTS], 8=[/TOOL_RESULTS], 9=[TOOL_CALLS], 17=[SYSTEM_PROMPT],
+        // 18=[/SYSTEM_PROMPT], 19=[TOOL_CONTENT], 32=[ARGS], 33=[CALL_ID],
+        // 34=[THINK], 35=[/THINK], 36=[MODEL_SETTINGS], 37=[/MODEL_SETTINGS].
+        return Ok([
+            tekken::BOS_TOKEN_ID as u32,
+            tekken::EOS_TOKEN_ID as u32,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            tekken::TOOL_CALLS_ID as u32,
+            17,
+            18,
+            19,
+            tekken::ARGS_ID as u32,
+            tekken::CALL_ID_TOKEN as u32,
+            tekken::THINK_OPEN_ID as u32,
+            tekken::THINK_CLOSE_ID as u32,
+            36,
+            37,
+        ]
+        .into());
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Tokenizer {
+        added_tokens: Vec<AddedToken>,
+    }
+    #[derive(serde::Deserialize)]
+    struct AddedToken {
+        id: u32,
+    }
+    let path = ckpt.join("tokenizer.json");
+    let bytes = fs::read(&path)
+        .map_err(|e| format!("cannot read {}: {e}. Pass --control-ids", path.display()))?;
+    let tokenizer: Tokenizer = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("cannot parse {}: {e}. Pass --control-ids", path.display()))?;
+    let ids: BTreeSet<u32> = tokenizer.added_tokens.into_iter().map(|t| t.id).collect();
+    if ids.is_empty() {
+        return Err(format!("no control IDs in {}. Pass --control-ids", path.display()).into());
+    }
+    Ok(ids)
+}
+
 /// Candidate widths for a single expert whose live width is `e_h` (`<= h`, multiple of 32).
 /// Starts at `min.min(e_h)` and ends at `e_h` so pre-compacted experts never grow past `e_h`.
 fn expert_candidate_widths(widths: &[usize], min: usize, e_h: usize) -> Vec<usize> {
@@ -187,16 +339,39 @@ fn expert_candidate_widths(widths: &[usize], min: usize, e_h: usize) -> Vec<usiz
     out
 }
 
-struct Layer {
-    trace: ReapTrace,
-    routes: Vec<Vec<usize>>,
+fn read_trace(dir: &Path, l: usize, g_scale: Option<&[f32]>) -> Result<ReapTrace> {
+    let path = dir.join(format!("layer_{l:02}.bin"));
+    let trace =
+        ReapTrace::read(&fs::read(&path)?, l).map_err(|e| format!("{}: {e}", path.display()))?;
+    let rows = trace.tags.len() / trace.topk;
+    if let Some(scales) = g_scale
+        && scales.len() != rows
+    {
+        return Err(format!(
+            "layer {l} has {rows} trace rows but the token file has {} IDs. Use the matching \
+             --tokens-file or rerun reap calibrate --traces-dir",
+            scales.len()
+        )
+        .into());
+    }
+    Ok(trace)
 }
 
-impl Layer {
-    fn read(dir: &Path, l: usize, experts: usize, shape: (usize, usize)) -> Result<Self> {
-        let path = dir.join(format!("layer_{l:02}.bin"));
-        let trace = ReapTrace::read(&fs::read(&path)?, l)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+struct Layer<'a> {
+    trace: ReapTrace,
+    routes: Vec<Vec<usize>>,
+    g_scale: Option<&'a [f32]>,
+}
+
+impl<'a> Layer<'a> {
+    fn read(
+        dir: &Path,
+        l: usize,
+        experts: usize,
+        shape: (usize, usize),
+        g_scale: Option<&'a [f32]>,
+    ) -> Result<Self> {
+        let trace = read_trace(dir, l, g_scale)?;
         if (trace.lat, trace.topk) != shape
             || trace.weights.iter().any(|w| !w.is_finite())
             || trace.latent_in.iter().any(|v| v & 0x7f80 == 0x7f80)
@@ -214,7 +389,11 @@ impl Layer {
                     .push(i);
             }
         }
-        Ok(Self { trace, routes })
+        Ok(Self {
+            trace,
+            routes,
+            g_scale,
+        })
     }
 
     fn samples(&self, e: usize) -> (Vec<u16>, Vec<f32>) {
@@ -222,9 +401,11 @@ impl Layer {
         let mut x = Vec::with_capacity(self.routes[e].len() * t.lat);
         let mut g = Vec::with_capacity(self.routes[e].len());
         for &i in &self.routes[e] {
-            let start = i / t.topk * t.lat;
+            let row = i / t.topk;
+            let start = row * t.lat;
             x.extend_from_slice(&t.latent_in[start..start + t.lat]);
-            g.push(t.weights[i]);
+            let gate = t.weights[i];
+            g.push(self.g_scale.map_or(gate, |scales| gate * scales[row]));
         }
         (x, g)
     }
@@ -588,6 +769,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         .map(|s| parse_layer_spec(s, cat.layers))
         .transpose()?
         .unwrap_or_default();
+    if paths_refer_to_same_file(&dir.join(TRACE_TOKENS), dst) {
+        return Err("output aliases the control-token file".into());
+    }
     let mut active = vec![];
     for l in 0..cat.layers {
         let path = dir.join(format!("layer_{l:02}.bin"));
@@ -603,9 +787,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         }
     }
     let first = *active.first().ok_or("no unskipped layers with traces")?;
-    let trace = ReapTrace::read(&fs::read(dir.join(format!("layer_{first:02}.bin")))?, first)?;
+    let g_scale = a.gate_scales(ckpt, arch)?;
+    let trace = read_trace(dir, first, g_scale.as_deref())?;
     let (lat, topk) = (trace.lat, trace.topk);
     drop(trace);
+    let read_layer = |l| Layer::read(dir, l, experts, (lat, topk), g_scale.as_deref());
     if lat % 32 != 0 || topk > experts {
         return Err("invalid REAP++ trace dimensions".into());
     }
@@ -654,8 +840,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let mut scales = Vec::new();
     let mut expected_rows: Option<usize> = None;
     for &l in &active {
-        let layer = Layer::read(dir, l, experts, (lat, topk))?;
-        let rows = layer.trace.tags.len();
+        let layer = read_layer(l)?;
+        let rows = layer.trace.tags.len() / topk;
         if let Some(want) = expected_rows {
             if rows != want {
                 return Err(format!(
@@ -705,9 +891,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let mut refits = 0usize;
     for l in 0..cat.layers {
         let row = active.binary_search(&l).ok().map(|i| &chosen[i]);
-        let layer = row
-            .map(|_| Layer::read(dir, l, experts, (lat, topk)))
-            .transpose()?;
+        let layer = row.map(|_| read_layer(l)).transpose()?;
         for e in 0..experts {
             let entry = &cat.entries[l * experts + e];
             let blobs = components(&file, entry)?;
@@ -751,7 +935,7 @@ mod test_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reap_cmd::{prepare_trace_dir, run as reap};
+    use crate::reap_cmd::{prepare_trace_dir, run as reap, write_trace_tokens};
     use m3tis_models::{
         engine::{GenerateRequest, InferenceEngine, LoadOptions},
         glm53::ForwardOpts,
@@ -765,6 +949,180 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn control_flags_cpu() -> Result<()> {
+        let a = parse_neurons("")?;
+        assert_eq!(a.control_weight, 1.0);
+        assert!(a.control_ids.is_none() && a.tokens_file.is_none());
+        let a =
+            parse_neurons("--control-weight 2.5 --control-ids 35,0,35 --tokens-file custom.u32")?;
+        assert_eq!(a.control_weight, 2.5);
+        assert_eq!(a.control_ids, Some(BTreeSet::from([0, 35])));
+        assert_eq!(a.tokens_file.as_deref(), Some(Path::new("custom.u32")));
+        let mut empty = "src traces dst --ratio 0.5 --control-ids"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        empty.push(String::new());
+        assert!(Args::parse(&empty).is_err());
+        for flags in [
+            "--control-weight 0.99",
+            "--control-weight NaN",
+            "--control-weight inf",
+            "--control-ids 35",
+            "--tokens-file custom.u32",
+            "--control-weight 1 --control-ids 35",
+            "--control-weight 1 --tokens-file custom.u32",
+            "--control-ids",
+            "--control-ids 1,,2",
+            "--control-ids 1,",
+            "--control-ids -1",
+            "--control-ids 4294967296",
+            "--control-ids 1,abc",
+            "--tokens-file",
+        ] {
+            assert!(parse_neurons(flags).is_err(), "{flags}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn control_token_defaults_cpu() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        assert_eq!(
+            default_control_ids(dir, ModelArch::Mistral5)?,
+            BTreeSet::from([1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 18, 19, 32, 33, 34, 35, 36, 37])
+        );
+        let tokenizer = dir.join("tokenizer.json");
+        for data in [None, Some("{}"), Some(r#"{"added_tokens":[]}"#)] {
+            if let Some(data) = data {
+                fs::write(&tokenizer, data)?;
+            }
+            let err = default_control_ids(dir, ModelArch::Ernie55).unwrap_err();
+            assert!(err.to_string().contains("--control-ids"));
+        }
+        fs::write(
+            tokenizer,
+            r#"{"added_tokens":[
+                {"id":1,"content":"other","special":true},
+                {"id":19,"content":"<ernie:think>","special":false},
+                {"id":17,"content":"<ernie:tool_call>","special":false},
+                {"id":128825,"content":"｜DSML｜","special":false},
+                {"id":128804,"content":"<｜Assistant｜>"},
+                {"id":128016,"content":"<｜return｜>"},
+                {"id":128830,"content":"<｜latest_reminder｜>","special":false},
+                {"id":17,"content":"duplicate","special":true}
+            ]}"#,
+        )?;
+        for arch in [ModelArch::Ernie55, ModelArch::DeepseekV4] {
+            assert_eq!(
+                default_control_ids(dir, arch)?,
+                BTreeSet::from([1, 17, 19, 128016, 128804, 128825, 128830])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn control_sidecar_roundtrip_and_errors_cpu() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let path = dir.join(TRACE_TOKENS);
+        let mut a = parse_neurons("--control-weight 4")?;
+        a.paths[1] = dir.to_owned();
+        let err = a
+            .gate_scales(dir, ModelArch::Mistral5)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(TRACE_TOKENS) && err.contains("--tokens-file"));
+        assert!(write_trace_tokens(dir, &[1, -1]).is_err());
+        assert!(fs::read_dir(dir)?.next().is_none());
+        write_trace_tokens(dir, &[0x01020304, 35, 9])?;
+        assert!(write_trace_tokens(dir, &[1]).is_err());
+        assert_eq!(fs::read(&path)?, [4, 3, 2, 1, 35, 0, 0, 0, 9, 0, 0, 0]);
+        let scales = a.gate_scales(dir, ModelArch::Mistral5)?.unwrap();
+        assert_eq!(scales, [1.0, 2.0, 2.0]);
+        trace(dir, 7, 32, 2)?;
+        let err = read_trace(dir, 7, Some(&scales)).unwrap_err().to_string();
+        assert!(err.contains("layer 7") && err.contains("32 trace rows") && err.contains("3 IDs"));
+        fs::write(&path, [0; 5])?;
+        let err = a.gate_scales(dir, ModelArch::Mistral5).unwrap_err();
+        assert!(err.to_string().contains("multiple of 4"));
+        a.paths[2] = dir.join("alias");
+        fs::hard_link(&path, &a.paths[2])?;
+        let err = a.gate_scales(dir, ModelArch::Mistral5).unwrap_err();
+        assert!(err.to_string().contains("aliases"));
+        Ok(())
+    }
+
+    #[test]
+    fn control_scale_by_token_across_frames_cpu() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let custom = dir.join("custom.u32");
+        write_trace_tokens(dir, &[9, 11, 11])?;
+        fs::rename(dir.join(TRACE_TOKENS), &custom)?;
+        let mut f = File::create(dir.join("layer_04.bin"))?;
+        m3tis_format::reap::write_trace_frame(
+            &mut f,
+            4,
+            2,
+            2,
+            &[1, 2, 3, 4],
+            &[1, 0, 0, 1],
+            &[0.25, 0.375, 0.625, 0.25],
+        )?;
+        m3tis_format::reap::write_trace_frame(&mut f, 4, 2, 2, &[5, 6], &[-1, 0], &[0.0, 0.75])?;
+        let scales = parse_neurons("")?.gate_scales(dir, ModelArch::Ernie55)?;
+        assert!(scales.is_none());
+        let layer = Layer::read(dir, 4, 2, (2, 2), scales.as_deref())?;
+        assert_eq!(layer.samples(0).1, [0.375, 0.625, 0.75]);
+        let mut a = parse_neurons("--control-weight 2.5 --control-ids 11")?;
+        a.tokens_file = Some(custom);
+        let scales = a.gate_scales(dir, ModelArch::Ernie55)?;
+        let layer = Layer::read(dir, 4, 2, (2, 2), scales.as_deref())?;
+        let scale = 2.5_f64.sqrt() as f32;
+        let (x, g) = layer.samples(0);
+        assert_eq!(x, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(g, [0.375, 0.625 * scale, 0.75 * scale]);
+        assert_eq!(layer.samples(1).1, [0.25, 0.25 * scale]);
+        trace(dir, 5, 2, 2)?;
+        assert!(Layer::read(dir, 5, 2, (2, 2), scales.as_deref()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn control_sidecar_cleanup_cpu() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let pack = dir.join("pack");
+        let corpus = dir.join("text");
+        let profile = dir.join("profile");
+        let layer = dir.join("layer_00.bin");
+        let tokens = dir.join("tokens.u32");
+        let prepare =
+            |force| prepare_trace_dir(dir, &pack, std::slice::from_ref(&corpus), &profile, force);
+        fs::write(&tokens, b"old")?;
+        assert!(prepare(false).is_err());
+        prepare(true)?;
+        assert!(!tokens.exists());
+        assert!(prepare_trace_dir(dir, &pack, &[], &tokens, true).is_err());
+        fs::write(&layer, b"trace")?;
+        for src in [&pack, &corpus, &profile] {
+            fs::write(src, b"input")?;
+            fs::hard_link(src, &tokens)?;
+            assert!(prepare(true).is_err());
+            assert_eq!(fs::read(&tokens)?, b"input");
+            assert!(layer.exists());
+            fs::remove_file(&tokens)?;
+        }
+        std::os::unix::fs::symlink(&pack, &tokens)?;
+        assert!(prepare(true).is_err());
+        assert!(tokens.is_symlink() && layer.exists());
+        Ok(())
     }
 
     #[test]
@@ -1196,6 +1554,12 @@ mod tests {
             let t = ReapTrace::read(&fs::read(format!("{traces}/layer_00.bin"))?, 0)?;
             assert_eq!((t.lat, t.tags.len() / t.topk), (lat, 256));
             assert!(!Path::new(&format!("{traces}/layer_01.bin")).exists());
+            let sidecar = fs::read(format!("{traces}/{TRACE_TOKENS}"))?;
+            let sidecar_ids: Vec<u32> = sidecar
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(sidecar_ids, [1u32, 2, 3, 4].repeat(64));
             invoke(&[
                 "prune-neurons",
                 pack,

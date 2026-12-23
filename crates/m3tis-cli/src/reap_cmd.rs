@@ -19,6 +19,7 @@ use m3tis_models::engine::{open_engine, GenerateRequest, LoadOptions, ModelArch}
 use m3tis_models::glm53::ForwardOpts;
 use std::error::Error;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -28,7 +29,8 @@ usage: m3tis reap calibrate <model|checkpoint_dir> [pack.m3tis] --corpus <file> 
        [--traces-dir <dir>] [--engram-dir <PATH>] [--max-tokens 32768] [--chunk 2048] [--ram-gib 12.0] [--vram-gib <f>]
        [--prewarm] [--prewarm-ram] [--dense-exl3 | --no-dense-exl3]
        [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--force]
-       REAP++ traces support Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4.";
+       REAP++ traces support Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4.
+       --traces-dir also saves tokens.u32 (one little-endian token ID per trace row).";
 
 const PRUNE_USAGE: &str = "\
 usage: m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.0..1.0>
@@ -458,6 +460,8 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
     })
 }
 
+const TRACE_TOKENS: &str = "tokens.u32";
+
 fn prepare_trace_dir(
     dir: &Path,
     pack: &Path,
@@ -467,6 +471,9 @@ fn prepare_trace_dir(
 ) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(dir)?;
     let is_trace = |path: &Path| path.file_name().is_some_and(|name| {
+        if name == TRACE_TOKENS {
+            return true;
+        }
         let bytes = name.as_encoded_bytes();
         bytes.starts_with(b"layer_")
             && bytes.ends_with(b".bin")
@@ -504,6 +511,19 @@ fn prepare_trace_dir(
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+fn write_trace_tokens(dir: &Path, tokens: &[i32]) -> Result<(), Box<dyn Error>> {
+    let path = dir.join(TRACE_TOKENS);
+    let tmp = OwnedTempPath::create_sibling(&path)?;
+    let mut writer = BufWriter::new(&tmp.file);
+    for &token in tokens {
+        writer.write_all(&u32::try_from(token)?.to_le_bytes())?;
+    }
+    writer.flush()?;
+    drop(writer);
+    // --force already removed stale traces. Never replace a file created since then.
+    tmp.persist(&path, false)
 }
 
 fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -656,6 +676,16 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
     let profile = engine
         .take_reap_profile()
         .ok_or("engine returned no REAP profile after calibration")?;
+    if let Some(dir) = &parsed.traces_dir {
+        // REAP disables prefix reuse and prefill consumes each chunk in prompt order.
+        if profile.total_tokens != all_tokens.len() as u64 {
+            return Err(format!(
+                "REAP calibrated {} of {} tokens, refusing to write {TRACE_TOKENS}",
+                profile.total_tokens, all_tokens.len()
+            ).into());
+        }
+        write_trace_tokens(dir, &all_tokens)?;
+    }
     let tmp = OwnedTempPath::create_sibling(&parsed.out_path)?;
     profile
         .save(tmp.path())
