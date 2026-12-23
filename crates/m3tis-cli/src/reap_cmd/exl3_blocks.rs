@@ -17,7 +17,10 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -476,15 +479,13 @@ impl Expert {
         )
     }
 
-    fn prune(
+    fn prepare_prune(
         &self,
         args: &Args,
         trace: Option<&ReapTrace>,
         routes: &[usize],
         gate_scales: Option<&[f32]>,
-        encoder: &mut Option<Encoder>,
-        stats: &mut neurons::LayerHoldout,
-    ) -> Result<(u32, [Vec<u8>; 3], bool)> {
+    ) -> std::result::Result<PreparedPrune, String> {
         let (d, h) = (self.scales[2].len(), self.scales[3].len());
         let gated = !matches!(self.activation, Activation::Relu2);
         let refit = args.can_refit(routes.len(), self.k2[2]);
@@ -552,52 +553,233 @@ impl Expert {
         let mask = order[..args.keep / 128]
             .iter()
             .fold(0u32, |m, &b| m | (1 << b));
-        let mut sliced = std::array::from_fn(|j| {
+        let sliced = std::array::from_fn(|j| {
             if j == 0 && !gated {
                 return Vec::new();
             }
             slice_exl3_trellis_blocks(&self.raw[j], d, h, self.k2[j], mask, j == 2)
         });
-        let (fit, val) = z.split_at(fit_len);
-        let mut accepted = None;
-        if refit && let Some(w) = validated_refit(fit, val, &down, h, d, mask, args.alpha)? {
-            let su: Vec<_> = self.scales[4]
+        let (fit, val_slice) = z.split_at(fit_len);
+        let mut su = Vec::new();
+        let mut sv = Vec::new();
+        let tiles = if refit
+            && let Some(w) = validated_refit(fit, val_slice, &down, h, d, mask, args.alpha)
+                .map_err(|e| e.to_string())?
+        {
+            su = self.scales[4]
                 .chunks_exact(128)
                 .enumerate()
                 .filter(|(b, _)| mask & (1 << b) != 0)
                 .flat_map(|(_, s)| s.iter().copied())
                 .collect();
-            let tiles = rotate_down(&w, &su, &self.scales[5])?;
-            drop(w);
-            if encoder.is_none() {
-                *encoder = Some(Encoder::new()?);
-            }
-            let encoded = encoder
-                .as_ref()
-                .unwrap()
-                .encode(&tiles, self.k2[2], self.cb)?;
-            drop(tiles);
+            sv = self.scales[5].clone();
+            Some(rotate_down(&w, &su, &sv).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let val = z.split_off(fit_len);
+        let keep_down = !val.is_empty() || tiles.is_some();
+        Ok(PreparedPrune {
+            d,
+            h,
+            k2_down: self.k2[2],
+            cb: self.cb,
+            mask,
+            sliced,
+            down: if keep_down { down } else { Vec::new() },
+            val,
+            n_val,
+            su,
+            sv,
+            tiles,
+        })
+    }
+
+    #[cfg(test)]
+    fn prune(
+        &self,
+        args: &Args,
+        trace: Option<&ReapTrace>,
+        routes: &[usize],
+        gate_scales: Option<&[f32]>,
+        stats: &mut neurons::LayerHoldout,
+    ) -> Result<(u32, [Vec<u8>; 3], bool)> {
+        let prep = self.prepare_prune(args, trace, routes, gate_scales)?;
+        debug_assert!(prep.tiles.is_none());
+        let out = prep.finish_prune(None)?;
+        if let Some((err, y_sq, slice_err, tokens)) = out.holdout {
+            stats.add(err, y_sq, Some(slice_err), tokens);
+        }
+        Ok((out.mask, out.blobs, out.accepted))
+    }
+}
+
+struct PreparedPrune {
+    d: usize,
+    h: usize,
+    k2_down: usize,
+    cb: Exl3Codebook,
+    mask: u32,
+    sliced: [Vec<u8>; 3],
+    down: Vec<f32>,
+    val: Vec<f32>,
+    n_val: usize,
+    su: Vec<f64>,
+    sv: Vec<f64>,
+    tiles: Option<Vec<f32>>,
+}
+
+struct PrunedExpert {
+    mask: u32,
+    blobs: [Vec<u8>; 3],
+    accepted: bool,
+    holdout: Option<(f64, f64, f64, usize)>,
+}
+
+impl PreparedPrune {
+    fn finish_prune(mut self, encoded: Option<Vec<u8>>) -> std::result::Result<PrunedExpert, String> {
+        let mut accepted = None;
+        if let Some(encoded) = encoded {
             let decoded = decode_trellis_matrix(
                 &encoded,
-                &su,
-                &self.scales[5],
-                self.k2[2],
+                &self.su,
+                &self.sv,
+                self.k2_down,
                 self.cb,
                 None,
                 true,
             );
-            if refit_beats_slice(val, &down, &decoded, h, d, mask) {
-                sliced[2] = encoded;
+            if refit_beats_slice(&self.val, &self.down, &decoded, self.h, self.d, self.mask) {
+                self.sliced[2] = encoded;
                 accepted = Some(decoded);
             }
         }
-        if !val.is_empty() {
-            let (slice_err, err, y_sq) =
-                holdout_errors(val, &down, accepted.as_deref(), h, d, mask)?;
-            stats.add(err, y_sq, Some(slice_err), n_val);
-        }
-        Ok((mask, sliced, accepted.is_some()))
+        let holdout = if !self.val.is_empty() {
+            let (slice_err, err, y_sq) = holdout_errors(
+                &self.val,
+                &self.down,
+                accepted.as_deref(),
+                self.h,
+                self.d,
+                self.mask,
+            )
+            .map_err(|e| e.to_string())?;
+            Some((err, y_sq, slice_err, self.n_val))
+        } else {
+            None
+        };
+        Ok(PrunedExpert {
+            mask: self.mask,
+            blobs: self.sliced,
+            accepted: accepted.is_some(),
+            holdout,
+        })
     }
+}
+
+fn prune_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(16)
+}
+
+fn run_parallel<T: Send>(
+    count: usize,
+    workers: usize,
+    work: impl Fn(usize) -> std::result::Result<T, String> + Sync,
+) -> Result<Vec<T>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let threads = workers.min(count).max(1);
+    if threads == 1 {
+        return (0..count)
+            .map(work)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into);
+    }
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<std::result::Result<T, String>>>> =
+        (0..count).map(|_| Mutex::new(None)).collect();
+    let spawn_err = std::thread::scope(|scope| -> std::io::Result<()> {
+        for _ in 0..threads {
+            if let Err(err) = std::thread::Builder::new().spawn_scoped(scope, || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    *slots[i].lock().unwrap() = Some(work(i));
+                }
+            }) {
+                next.fetch_max(count, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
+        Ok(())
+    });
+    if let Err(err) = spawn_err {
+        return Err(format!("failed to spawn prune worker: {err}").into());
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap().unwrap())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+fn prune_batch(
+    batch: &[(Expert, &[usize])],
+    args: &Args,
+    trace: Option<&ReapTrace>,
+    gate_scales: Option<&[f32]>,
+    encoder: &mut Option<Encoder>,
+    workers: usize,
+) -> Result<Vec<PrunedExpert>> {
+    let mut prepared = run_parallel(batch.len(), workers, |i| {
+        batch[i]
+            .0
+            .prepare_prune(args, trace, batch[i].1, gate_scales)
+    })?;
+    let mut encoded = Vec::with_capacity(prepared.len());
+    let mut any_finish_work = false;
+    for prep in &mut prepared {
+        let enc = if let Some(tiles) = prep.tiles.take() {
+            if encoder.is_none() {
+                *encoder = Some(Encoder::new()?);
+            }
+            Some(
+                encoder
+                    .as_ref()
+                    .unwrap()
+                    .encode(&tiles, prep.k2_down, prep.cb)?,
+            )
+        } else {
+            None
+        };
+        any_finish_work |= enc.is_some() || !prep.val.is_empty();
+        encoded.push(enc);
+    }
+    if !any_finish_work {
+        return Ok(prepared
+            .into_iter()
+            .map(|p| PrunedExpert {
+                mask: p.mask,
+                blobs: p.sliced,
+                accepted: false,
+                holdout: None,
+            })
+            .collect());
+    }
+    let items: Vec<Mutex<Option<(PreparedPrune, Option<Vec<u8>>)>>> = prepared
+        .into_iter()
+        .zip(encoded)
+        .map(|pair| Mutex::new(Some(pair)))
+        .collect();
+    run_parallel(items.len(), workers, |i| {
+        let (prep, enc) = items[i].lock().unwrap().take().unwrap();
+        prep.finish_prune(enc)
+    })
 }
 
 fn validated_refit(
@@ -965,47 +1147,62 @@ fn write_pack(a: &Args, cat: &PackCatalog, source: &Source, path: &Path) -> Resu
     let mut summary = neurons::HoldoutSummary::default();
     let mut cursor = align_4k(SECTOR_BYTES + toc.len()) as u64;
     out.write_all(&vec![0; cursor as usize])?;
+    let workers = prune_workers();
+    let batch_cap = (workers * 2).clamp(1, 32);
     for (l, entries) in cat.entries.chunks_exact(cat.experts_per_layer).enumerate() {
         let traces = reader.read(l, source.d, entries.len(), |e| entries[e].is_pruned())?;
         let stats = summary.slice_layer(l);
-        for entry in entries {
-            let key = entry.key;
-            let record = &mut toc[64 * key..64 * (key + 1)];
-            record[48..52].copy_from_slice(&entry.zipf_rank.to_le_bytes());
-            if entry.is_pruned() {
-                continue;
+        for chunk in entries.chunks(batch_cap) {
+            let mut live_entries = Vec::with_capacity(chunk.len());
+            let mut batch = Vec::with_capacity(chunk.len());
+            for entry in chunk {
+                let key = entry.key;
+                let record = &mut toc[64 * key..64 * (key + 1)];
+                record[48..52].copy_from_slice(&entry.zipf_rank.to_le_bytes());
+                if entry.is_pruned() {
+                    continue;
+                }
+                let expert = source.expert(&input, entry)?;
+                let routes = traces
+                    .as_ref()
+                    .map_or(&[][..], |t| t.routes[entry.expert as usize].as_slice());
+                live_entries.push(entry);
+                batch.push((expert, routes));
             }
-            let expert = source.expert(&input, entry)?;
-            let routes = traces
-                .as_ref()
-                .map_or(&[][..], |t| t.routes[entry.expert as usize].as_slice());
-            let (mask, blobs, refit) = expert.prune(
+            let results = prune_batch(
+                &batch,
                 a,
                 traces.as_ref().map(|t| &t.data),
-                routes,
                 reader.gate_scales.as_deref(),
                 &mut encoder,
-                stats,
+                workers,
             )?;
-            refits += usize::from(refit);
-            map.masks[key] = mask;
-            for (p, blob) in blobs.iter().enumerate() {
-                let stride = align_4k(blob.len());
-                max[p] = max[p].max(stride);
-                record[8 * p..8 * p + 8].copy_from_slice(&cursor.to_le_bytes());
-                record[24 + 4 * p..28 + 4 * p]
-                    .copy_from_slice(&u32::try_from(blob.len())?.to_le_bytes());
-                record[36 + 4 * p..40 + 4 * p]
-                    .copy_from_slice(&u32::try_from(stride)?.to_le_bytes());
-                let k2 = entry.components[p].k2;
-                record[52 + p] = if cat.version == PackVersion::V2MixedZipf {
-                    k2 / 2
-                } else {
-                    k2
-                };
-                out.write_all(blob)?;
-                out.write_all(&[0; SECTOR_BYTES][..stride - blob.len()])?;
-                cursor += stride as u64;
+            for (entry, pruned) in live_entries.into_iter().zip(results) {
+                let key = entry.key;
+                let record = &mut toc[64 * key..64 * (key + 1)];
+                if let Some((err, y_sq, slice_err, tokens)) = pruned.holdout {
+                    stats.add(err, y_sq, Some(slice_err), tokens);
+                }
+                refits += usize::from(pruned.accepted);
+                map.masks[key] = pruned.mask;
+                for (p, blob) in pruned.blobs.iter().enumerate() {
+                    let stride = align_4k(blob.len());
+                    max[p] = max[p].max(stride);
+                    record[8 * p..8 * p + 8].copy_from_slice(&cursor.to_le_bytes());
+                    record[24 + 4 * p..28 + 4 * p]
+                        .copy_from_slice(&u32::try_from(blob.len())?.to_le_bytes());
+                    record[36 + 4 * p..40 + 4 * p]
+                        .copy_from_slice(&u32::try_from(stride)?.to_le_bytes());
+                    let k2 = entry.components[p].k2;
+                    record[52 + p] = if cat.version == PackVersion::V2MixedZipf {
+                        k2 / 2
+                    } else {
+                        k2
+                    };
+                    out.write_all(blob)?;
+                    out.write_all(&[0; SECTOR_BYTES][..stride - blob.len()])?;
+                    cursor += stride as u64;
+                }
             }
         }
         println!(
@@ -1479,16 +1676,7 @@ mod nemotron {
             Ok(())
         }
 
-        fn write_expert(
-            &self,
-            a: &Args,
-            job: &Routed,
-            traces: Option<&Traces>,
-            gate_scales: Option<&[f32]>,
-            encoder: &mut Option<Encoder>,
-            stats: &mut neurons::LayerHoldout,
-            writer: &mut SafetensorsShardWriter<'_>,
-        ) -> Result<bool> {
+        fn load_expert(&self, job: &Routed) -> Result<(Expert, Vec<u8>, Vec<u8>)> {
             let read = |part: &str| self.st.read_vec(&format!("{}.{part}", job.base));
             let logical = self.cfg.moe_intermediate_size;
             let mut up_svh = read("up_proj.svh")?;
@@ -1511,22 +1699,7 @@ mod nemotron {
                 k2: [0, job.up, job.down],
                 cb: Exl3Codebook::Mul1,
             };
-            let routes = traces.map_or(&[][..], |t| t.routes[job.id].as_slice());
-            let (mask, [_, up, down], accepted) = expert.prune(
-                a,
-                traces.map(|t| &t.data),
-                routes,
-                gate_scales,
-                encoder,
-                stats,
-            )?;
-            let mut scale = vec![0; a.keep * 2];
-            for (trellis, src) in [(up, up_svh), (down, down_suh)] {
-                copy_exl3_scale_blocks(&src, self.padded, mask, &mut scale);
-                writer.write_tensor_bytes(&trellis)?;
-                writer.write_tensor_bytes(&scale)?;
-            }
-            Ok(accepted)
+            Ok((expert, up_svh, down_suh))
         }
 
         fn write_quantization(
@@ -1583,27 +1756,67 @@ mod nemotron {
             let mut total = 0;
             let mut summary = neurons::HoldoutSummary::default();
             let mut refits = 0;
+            let workers = prune_workers();
+            let batch_cap = workers.clamp(1, 16);
+            let mut scale = vec![0; a.keep * 2];
             for (i, shard) in self.shards.iter().enumerate() {
                 let name = format!("model-{:05}-of-{:05}.safetensors", i + 1, self.shards.len());
                 let path = stage.join(&name);
                 let mut writer = SafetensorsShardWriter::create(&path, &shard.tensors, None)?;
-                for job in &shard.experts {
-                    self.next_expert(job, &mut reader, &mut traces)?;
-                    refits += usize::from(self.write_expert(
+                let mut pos = 0;
+                while pos < shard.experts.len() {
+                    let first = &shard.experts[pos];
+                    self.next_expert(first, &mut reader, &mut traces)?;
+                    let moe = first.moe;
+                    let mut end = pos + 1;
+                    while end < shard.experts.len()
+                        && end - pos < batch_cap
+                        && shard.experts[end].moe == moe
+                        && shard.experts[end].id != 0
+                    {
+                        end += 1;
+                    }
+                    let jobs = &shard.experts[pos..end];
+                    let mut scales = Vec::with_capacity(jobs.len());
+                    let mut batch = Vec::with_capacity(jobs.len());
+                    for job in jobs {
+                        let (expert, up_svh, down_suh) = self.load_expert(job)?;
+                        let routes = traces
+                            .as_ref()
+                            .map_or(&[][..], |t| t.routes[job.id].as_slice());
+                        scales.push((up_svh, down_suh));
+                        batch.push((expert, routes));
+                    }
+                    let results = prune_batch(
+                        &batch,
                         a,
-                        job,
-                        traces.as_ref(),
+                        traces.as_ref().map(|t| &t.data),
                         reader.gate_scales.as_deref(),
                         &mut encoder,
-                        summary.slice_layer(job.moe),
-                        &mut writer,
-                    )?);
-                    if job.id + 1 == self.cfg.n_routed_experts {
-                        println!(
-                            "MoE layer {}: {} experts, {refits} total refits",
-                            job.moe, self.cfg.n_routed_experts
-                        );
+                        workers,
+                    )?;
+                    let stats = summary.slice_layer(moe);
+                    for ((job, (up_svh, down_suh)), pruned) in
+                        jobs.iter().zip(scales).zip(results)
+                    {
+                        if let Some((err, y_sq, slice_err, tokens)) = pruned.holdout {
+                            stats.add(err, y_sq, Some(slice_err), tokens);
+                        }
+                        refits += usize::from(pruned.accepted);
+                        let [_, up, down] = pruned.blobs;
+                        for (trellis, src) in [(up, up_svh), (down, down_suh)] {
+                            copy_exl3_scale_blocks(&src, self.padded, pruned.mask, &mut scale);
+                            writer.write_tensor_bytes(&trellis)?;
+                            writer.write_tensor_bytes(&scale)?;
+                        }
+                        if job.id + 1 == self.cfg.n_routed_experts {
+                            println!(
+                                "MoE layer {}: {} experts, {refits} total refits",
+                                job.moe, self.cfg.n_routed_experts
+                            );
+                        }
                     }
+                    pos = end;
                 }
                 for t in &shard.tensors[4 * shard.experts.len()..] {
                     writer.write_tensor_with(|out, buf| {
@@ -2605,27 +2818,13 @@ mod tests {
             expert.cb = cb;
             assert_eq!(
                 expert
-                    .prune(
-                        &args,
-                        Some(&trace),
-                        &[],
-                        None,
-                        &mut None,
-                        &mut Default::default()
-                    )?
+                    .prune(&args, Some(&trace), &[], None, &mut Default::default())?
                     .0,
                 0b0101
             );
             assert_eq!(
                 expert
-                    .prune(
-                        &args,
-                        Some(&trace),
-                        &[0],
-                        None,
-                        &mut None,
-                        &mut Default::default()
-                    )?
+                    .prune(&args, Some(&trace), &[0], None, &mut Default::default())?
                     .0,
                 0b1010
             );
@@ -2794,7 +2993,6 @@ mod tests {
                 Some(&trace),
                 &routes,
                 None,
-                &mut None,
                 summary.slice_layer(0),
             )?;
             if trace_energy {
@@ -2810,7 +3008,6 @@ mod tests {
                 Some(&trace),
                 &routes[..5],
                 None,
-                &mut None,
                 single.slice_layer(0),
             )?;
             assert_eq!(
@@ -3083,6 +3280,103 @@ mod tests {
                 format!(r#"{{"model_type":"{good}"}}"#),
             )?;
             assert!(Source::open(tmp.path(), &cat).is_ok(), "{good}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_prune_batch_parallel_matches_serial_bit_exact() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        synthetic(tmp.path(), false)?;
+        let src = tmp.path().join("input.m3tis");
+        let cat = PackCatalog::open_exl3(&src)?;
+        let source = Source::open(tmp.path(), &cat)?;
+        let input = File::open(&src)?;
+        let base = source.expert(&input, &cat.entries[0])?;
+        let n_rows = 48usize;
+        let mut latent_in = vec![0u16; n_rows * 128];
+        for (r, row) in latent_in.chunks_exact_mut(128).enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                let v = (((r * 19 + c * 7) % 23) as f32 - 11.0) * 0.08;
+                *cell = m3tis_format::exl3_ref::f32_to_bf16(v);
+            }
+        }
+        let trace = ReapTrace {
+            lat: 128,
+            topk: 1,
+            latent_in,
+            tags: vec![0; n_rows],
+            weights: (0..n_rows).map(|r| 0.5 + (r % 5) as f32 * 0.1).collect(),
+        };
+        let route_sets: Vec<Vec<usize>> = (0..6)
+            .map(|idx| (0..6 + idx).map(|j| (idx * 7 + j) % n_rows).collect())
+            .collect();
+        let mk_batch = || -> Vec<(Expert, &[usize])> {
+            (0..6)
+                .map(|idx| {
+                    let mut scales = base.scales.clone();
+                    let keep_a = idx % 4;
+                    let keep_b = (idx + 1) % 4;
+                    for s in &mut scales[2..=4] {
+                        for (j, v) in s.iter_mut().enumerate() {
+                            let blk = j / 128;
+                            *v = if blk == keep_a || blk == keep_b {
+                                1.0
+                            } else {
+                                0.0625
+                            };
+                        }
+                    }
+                    scales[5].fill(0.5 + idx as f64 * 0.1);
+                    (
+                        Expert {
+                            activation: base.activation,
+                            logical: base.logical,
+                            raw: base.raw.clone(),
+                            scales,
+                            k2: base.k2,
+                            cb: base.cb,
+                        },
+                        route_sets[idx].as_slice(),
+                    )
+                })
+                .collect()
+        };
+        let args = Args::parse(&[
+            src.to_string_lossy().into_owned(),
+            "--out".into(),
+            tmp.path().join("out.m3tis").to_string_lossy().into_owned(),
+            "--keep-inter".into(),
+            "256".into(),
+            "--traces-dir".into(),
+            tmp.path().to_string_lossy().into_owned(),
+            "--score".into(),
+            "trace-energy".into(),
+            "--no-refit".into(),
+        ])?;
+        let mut enc1 = None;
+        let mut enc4 = None;
+        let serial = prune_batch(&mk_batch(), &args, Some(&trace), None, &mut enc1, 1)?;
+        let parallel = prune_batch(&mk_batch(), &args, Some(&trace), None, &mut enc4, 4)?;
+        assert_eq!(serial.len(), parallel.len());
+        assert!(serial.iter().all(|r| r.holdout.is_some()));
+        let masks: BTreeSet<_> = serial.iter().map(|r| r.mask).collect();
+        let errs: BTreeSet<_> = serial
+            .iter()
+            .map(|r| r.holdout.unwrap().0.to_bits())
+            .collect();
+        assert!(masks.len() >= 3, "expected distinct masks, got {masks:?}");
+        assert_eq!(errs.len(), 6, "expected distinct holdout errors");
+        for (a, b) in serial.iter().zip(&parallel) {
+            assert_eq!(a.mask, b.mask);
+            assert_eq!(a.blobs, b.blobs);
+            assert_eq!(a.accepted, b.accepted);
+            let ha = a.holdout.unwrap();
+            let hb = b.holdout.unwrap();
+            assert_eq!(
+                (ha.0.to_bits(), ha.1.to_bits(), ha.2.to_bits(), ha.3),
+                (hb.0.to_bits(), hb.1.to_bits(), hb.2.to_bits(), hb.3)
+            );
         }
         Ok(())
     }
