@@ -23,6 +23,7 @@ use crate::engine::{
 };
 use crate::glm53::{GenerateResult, LoadSummary};
 use crate::ngram_index::FlatNgramIndex;
+use crate::reflex::{NeuralReflex, ReflexProfile, reflex_enabled};
 pub use config::{DeepseekV4Config, Variant, validate_mx_pack_geometry};
 use m3tis_cache::{PoolStats, TieredExpertPool};
 use m3tis_cuda::{CudaContext, CudaGraphExec, DeviceBuf, Stream, deepseek_v4_ops::Tensor};
@@ -434,6 +435,8 @@ impl DeepseekV4Engine {
         if lookup {
             self.ngram.extend_tokens(req.prompt_tokens)
         }
+        let adaptive = reflex_enabled(req.fwd_opts.adaptive_draft);
+        let mut reflex = NeuralReflex::new(adaptive, req.max_drafts, ReflexProfile::MoEDSpark);
         let mut correction = None;
         'decode: while result.generated_tokens.len() < limit {
             let token = match correction.take() {
@@ -457,21 +460,28 @@ impl DeepseekV4Engine {
             if remaining == 0 {
                 break;
             }
-            let want = req.max_drafts.min(self.chunk_rows - 1).min(remaining);
-            let proposal = if lookup && want >= 2 {
+            let avail = req.max_drafts.min(self.chunk_rows - 1).min(remaining);
+            let proposal = if lookup && avail >= 2 {
                 self.ngram
-                    .propose(token, want)
+                    .propose(token, avail)
                     .filter(|p| p.is_standalone_accepted())
             } else {
                 None
             };
             let copied = proposal.is_some();
+            let (k, was_probe) = if !copied && avail > 0 && !reap_active && self.dspark.is_some() {
+                reflex.choose_k(avail)
+            } else {
+                (0, false)
+            };
+            let mut round_start = None;
             let drafts = if let Some(p) = proposal {
                 p.tokens
-            } else if want > 0 && !reap_active && self.dspark.is_some() {
+            } else if k > 0 {
                 let t = Instant::now();
-                let d = self.propose_block(token, want, req.conf_threshold)?;
+                let d = self.propose_block(token, k, req.conf_threshold)?;
                 result.spec_stats.draft_secs += t.elapsed().as_secs_f64();
+                round_start = adaptive.then_some(t);
                 d
             } else {
                 vec![]
@@ -491,6 +501,15 @@ impl DeepseekV4Engine {
                 stats.total_drafted += drafts.len();
                 stats.total_accepted += matched;
                 stats.verify_secs += verify.elapsed().as_secs_f64();
+                if let Some(t) = round_start {
+                    reflex.observe_round(
+                        drafts.len(),
+                        matched,
+                        t.elapsed().as_secs_f64() * 1000.0,
+                        was_probe,
+                        false,
+                    );
+                }
                 if lookup {
                     self.ngram.record_accepted(matched, copied);
                     self.ngram.extend_tokens(&batch[..=matched]);
@@ -509,7 +528,11 @@ impl DeepseekV4Engine {
                     self.ngram.record_accepted(0, false);
                     self.ngram.push_token(token);
                 }
+                let serial = (adaptive && !copied && self.dspark.is_some()).then(Instant::now);
                 self.ingest(&[token])?;
+                if let Some(t) = serial {
+                    reflex.observe_serial(t.elapsed().as_secs_f64() * 1000.0, was_probe);
+                }
             }
         }
         result.decode_secs = start.elapsed().as_secs_f64();

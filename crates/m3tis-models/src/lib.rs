@@ -21,6 +21,7 @@ mod pack_identity;
 pub mod prefix_disk;
 pub mod qwen35_moe;
 pub mod qwen4_exp;
+pub mod reflex;
 pub mod vision;
 pub mod weight_cache;
 pub mod weight_patch;

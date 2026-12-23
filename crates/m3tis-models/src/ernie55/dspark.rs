@@ -177,21 +177,6 @@ impl Ernie55Engine {
         req: &GenerateRequest,
     ) -> Result<Proposal> {
         let pos = self.state.pos;
-        if self.use_ngram_lookup && want >= 2 {
-            if let Some(lp) = self
-                .ngram_index
-                .propose(anchor, want)
-                .filter(|p| p.is_standalone_accepted())
-            {
-                let take = lp.tokens.len().min(want);
-                let tokens = lp.tokens[..take].to_vec();
-                return Ok(Proposal {
-                    cumulative: vec![1.0; tokens.len() + 1],
-                    tokens,
-                    used_lookup: true,
-                });
-            }
-        }
         let draft = self.dspark.as_mut().unwrap();
         let w = self.weights.dspark.as_ref().unwrap();
         let rows = w.cfg.block_size;

@@ -14,6 +14,7 @@
 //!   backed by Scan-Resistant 2Q/LFU Pinned RAM and dual-ring `io_uring` NVMe with Lever 2 speculative prefetch.
 
 use crate::dflash2::{DFlash2Drafter, DraftTree, DF_BLOCK, tap_slot_for_layer};
+use crate::reflex::{NeuralReflex, ReflexProfile, reflex_enabled};
 use crate::weight_patch::{patch_device_bf16, patch_device_f32, patch_q3_weight, patch_q4_weight, read_bf16};
 use crate::wsp_probe::{MoeRowProbe, WspProbe};
 use crate::prefix_disk::{
@@ -408,8 +409,7 @@ pub struct ForwardOpts {
     /// When true, offload RAM-hit experts to CPU even on 0-NVMe/1-RAM-hit layers; when false (default), uses
     /// cost-aware overlap (offloads when layer has >=1 cold NVMe miss OR >=2 RAM hits).
     pub cpu_hybrid_always: bool,
-    /// Online Auto-Adaptive DFlash2 Controller: dynamically throttles drafts on low-acceptance creative prose
-    /// (falling back to 35 tok/s serial while keeping DFlash2 KV synced!) and ramps back to full drafts on code/JSON.
+    /// Adapt neural draft width to acceptance and measured decode latency.
     pub adaptive_draft: bool,
     /// Milestone 8: Zero-extra-GPU-pass 2-Branch DFlash2 Speculative Tree Verification (100% lossless greedy parity!).
     pub tree_verify: bool,
@@ -1202,6 +1202,7 @@ pub struct Glm53State {
     ngram_copy_enabled: bool,
     // CUDA Driver Graph replay (Graph A: Dense Layers 0..3; Graph B: WarpZeroSync/DraftResident Layers 3..45 + head)
     graphs_enabled: bool,
+    captured_graph: bool,
     graph_model_sig: Option<GlmModelGraphSig>,
     h_step_ctrl: PinnedHostBuf, // [4] i32: [pos, tree_trunk_len, tree_b_start, 0]
     d_step_ctrl: DeviceBuf,     // [4] i32
@@ -1631,6 +1632,7 @@ impl Glm53State {
             pending_verify: None,
             ngram_copy_enabled,
             graphs_enabled,
+            captured_graph: false,
             graph_model_sig: None,
             h_step_ctrl,
             d_step_ctrl,
@@ -1715,128 +1717,12 @@ pub struct Glm53Model {
     pub all_experts_in_vram_plus_ram: bool,
 }
 
-/// Milestone 7 Self-Calibrating Wall-Clock `tok/s` Adaptive DFlash2 Controller:
-/// Measures live wall-clock throughput (`ewma_verify_tps` vs `ewma_serial_tps`) instead of a hardcoded
-/// accept-rate cutoff — stays in fast DFlash2 whenever drafting beats serial `tok/s` (even at 2.2-2.8 tok/rd!),
-/// switches to serial decode on genuinely un-draftable creative prose, and probes every 24 tokens!
-struct AdaptiveDraftCtrl {
-    enabled: bool,
-    max_drafts: usize,
-    rounds_seen: usize,
-    ewma_tprd: f64,
-    ewma_verify_tps: f64,
-    ewma_serial_tps: Option<f64>,
-    calibrate_serial_next: bool,
-    serial_left: usize,
-    probe_next: bool,
-}
-
-impl AdaptiveDraftCtrl {
-    fn new(enabled: bool, max_drafts: usize) -> Self {
-        Self {
-            enabled,
-            max_drafts,
-            rounds_seen: 0,
-            ewma_tprd: 3.2,
-            ewma_verify_tps: 0.0,
-            ewma_serial_tps: None,
-            calibrate_serial_next: false,
-            serial_left: 0,
-            probe_next: false,
-        }
-    }
-
-    /// Returns `(draft_k, is_probe)` where `draft_k == 0` selects ultra-fast 1-token serial decode.
-    fn next_step(&mut self) -> (usize, bool) {
-        if !self.enabled {
-            return (self.max_drafts, false);
-        }
-        if self.calibrate_serial_next {
-            self.calibrate_serial_next = false;
-            return (0, true);
-        }
-        if self.serial_left > 0 {
-            self.serial_left -= 1;
-            if self.serial_left == 0 {
-                self.probe_next = true;
-            }
-            return (0, false);
-        }
-        if self.probe_next {
-            self.probe_next = false;
-            return (self.max_drafts.min(4), true);
-        }
-        if self.rounds_seen < 3 {
-            return (self.max_drafts, false);
-        }
-        if self.ewma_tprd >= 3.0 {
-            (self.max_drafts, false)
-        } else if self.ewma_tprd >= 2.2 {
-            (self.max_drafts.min(5), false)
-        } else {
-            (self.max_drafts.min(3), false)
-        }
-    }
-
-    fn record_serial(&mut self, elapsed_secs: f64, was_calibration: bool) {
-        if !self.enabled {
-            return;
-        }
-        let s_tps = 1.0 / elapsed_secs.max(1e-4);
-        self.ewma_serial_tps = Some(match self.ewma_serial_tps {
-            Some(prev) => 0.70 * prev + 0.30 * s_tps,
-            None => s_tps,
-        });
-        if was_calibration {
-            if let Some(cur_s) = self.ewma_serial_tps {
-                if self.ewma_verify_tps > 0.0 && self.ewma_verify_tps < 0.88 * cur_s {
-                    self.serial_left = 12;
-                }
-            }
-        }
-    }
-
-    fn record_round(&mut self, keep: usize, elapsed_secs: f64, was_probe: bool) {
-        if !self.enabled {
-            return;
-        }
-        self.rounds_seen += 1;
-        let k = keep as f64;
-        let round_tps = k / elapsed_secs.max(1e-4);
-        if self.ewma_verify_tps <= 0.0 {
-            self.ewma_verify_tps = round_tps;
-        } else {
-            self.ewma_verify_tps = 0.65 * self.ewma_verify_tps + 0.35 * round_tps;
-        }
-        if was_probe {
-            let beat_serial = match self.ewma_serial_tps {
-                Some(s) => round_tps >= 0.92 * s || keep >= 3,
-                None => keep >= 3,
-            };
-            if beat_serial {
-                self.ewma_tprd = k.max(3.0);
-                self.ewma_verify_tps = round_tps;
-                self.serial_left = 0;
-            } else {
-                self.ewma_tprd = 0.5 * self.ewma_tprd + 0.5 * k;
-                self.serial_left = 12;
-            }
-            return;
-        }
-        self.ewma_tprd = 0.65 * self.ewma_tprd + 0.35 * k;
-        if self.rounds_seen >= 6 && self.ewma_tprd < 2.2 {
-            match self.ewma_serial_tps {
-                None => {
-                    // Take 1 single serial measurement to calibrate true local serial tok/s!
-                    self.calibrate_serial_next = true;
-                }
-                Some(s_tps) => {
-                    if self.ewma_verify_tps < 0.88 * s_tps {
-                        self.serial_left = 12;
-                    }
-                }
-            }
-        }
+/// The unchosen branch costs verify time but contributes no acceptance trials.
+fn dflash_path_len(tree: &DraftTree, branch_b_won: bool, verified_rows: usize) -> usize {
+    if branch_b_won {
+        tree.fork_pos + tree.branch_b.len()
+    } else {
+        tree.primary.len().min(verified_rows.saturating_sub(1))
     }
 }
 
@@ -2615,7 +2501,9 @@ impl Glm53Model {
         let mut decode_steps = 0usize;
 
         if use_dflash {
-            let mut ctrl = AdaptiveDraftCtrl::new(opts.adaptive_draft, max_drafts);
+            let mut reflex = NeuralReflex::new(
+                reflex_enabled(opts.adaptive_draft), max_drafts, ReflexProfile::ParallelDFlash,
+            );
             let use_hs = crate::hybridspec::hybridspec_enabled();
             let mut hs_ctrl = crate::hybridspec::HybridSpecController::new(
                 st.max_verify,
@@ -2623,8 +2511,8 @@ impl Glm53Model {
             );
             while generated.len() < max_tokens && st.pos + 1 < st.max_ctx {
                 let remain_gen = max_tokens.saturating_sub(generated.len());
-                let (raw_k, is_probe) = Self::dflash_next_k(st, opts, &mut ctrl);
-                let cur_k = raw_k.min(remain_gen.saturating_sub(1));
+                let (cur_k, is_probe) =
+                    Self::dflash_next_k(st, opts, &mut reflex, remain_gen.saturating_sub(1));
                 if cur_k == 0 {
                     // Ultra-fast serial step (keeps DFlash2 target KV rings 100% synchronized!)
                     let ts0 = Instant::now();
@@ -2634,7 +2522,9 @@ impl Glm53Model {
                         self.forward_greedy_id(st, anchor, opts)?
                     };
                     decode_steps += 1;
-                    ctrl.record_serial(ts0.elapsed().as_secs_f64(), is_probe);
+                    if !st.captured_graph {
+                        reflex.observe_serial(ts0.elapsed().as_secs_f64() * 1000.0, is_probe);
+                    }
                     committed_tokens.push(anchor);
                     if self.cfg.eos_tokens.contains(&next_tok) {
                         finish_reason = "stop";
@@ -2830,7 +2720,13 @@ impl Glm53Model {
                 decode_steps += keep;
                 spec_stats.commit_secs += tc0.elapsed().as_secs_f64();
                 let round_secs = tr_start.elapsed().as_secs_f64();
-                ctrl.record_round(keep, round_secs, is_probe);
+                reflex.observe_round(
+                    dflash_path_len(&tree, branch_b_won, pred_ids.len()),
+                    accepted,
+                    round_secs * 1000.0,
+                    is_probe,
+                    st.captured_graph,
+                );
                 if let Some(pred_acc) = hs_pred_acc {
                     if !stop_now {
                         hs_ctrl.observe_round(rows, pred_acc, accepted, round_secs * 1000.0);
@@ -4543,7 +4439,12 @@ impl Glm53Model {
     }
 
     #[inline]
-    fn dflash_next_k(st: &Glm53State, opts: ForwardOpts, ctrl: &mut AdaptiveDraftCtrl) -> (usize, bool) {
+    fn dflash_next_k(
+        st: &Glm53State,
+        opts: ForwardOpts,
+        reflex: &mut NeuralReflex,
+        avail: usize,
+    ) -> (usize, bool) {
         let min_room = if opts.tree_verify && st.max_verify > DF_BLOCK {
             st.max_verify
         } else {
@@ -4552,7 +4453,7 @@ impl Glm53Model {
         if st.pos + min_room >= st.max_ctx {
             (0, false)
         } else {
-            ctrl.next_step()
+            reflex.choose_k(avail.min(DF_BLOCK - 1))
         }
     }
 
@@ -5210,7 +5111,9 @@ impl Glm53Model {
         let mut anchor = first_token;
         let d = self.cfg.hidden;
         let vocab = self.cfg.vocab;
-        let mut ctrl = AdaptiveDraftCtrl::new(opts.adaptive_draft, max_drafts);
+        let mut reflex = NeuralReflex::new(
+            reflex_enabled(opts.adaptive_draft), max_drafts, ReflexProfile::ParallelDFlash,
+        );
         let use_hs = crate::hybridspec::hybridspec_enabled();
         let mut hs_ctrl = crate::hybridspec::HybridSpecController::new(
             st.max_verify,
@@ -5218,13 +5121,15 @@ impl Glm53Model {
         );
 
         while generated.len() < max_tokens && st.pos + 1 < st.max_ctx && !self.cfg.eos_tokens.contains(&anchor) {
-            let (cur_k, is_probe) = Self::dflash_next_k(st, opts, &mut ctrl);
+            let (cur_k, is_probe) = Self::dflash_next_k(st, opts, &mut reflex, DF_BLOCK - 1);
             if cur_k == 0 {
                 let tv0 = Instant::now();
                 let next_tok = self.forward_greedy_id(st, anchor, opts)?;
                 let dt_s = tv0.elapsed().as_secs_f64();
                 stats.verify_secs += dt_s;
-                ctrl.record_serial(dt_s, is_probe);
+                if !st.captured_graph {
+                    reflex.observe_serial(dt_s * 1000.0, is_probe);
+                }
                 generated.push(next_tok);
                 anchor = next_tok;
                 continue;
@@ -5343,7 +5248,13 @@ impl Glm53Model {
             }
             stats.commit_secs += tc0.elapsed().as_secs_f64();
             let round_secs = tr_start.elapsed().as_secs_f64();
-            ctrl.record_round(keep, round_secs, is_probe);
+            reflex.observe_round(
+                dflash_path_len(&tree, branch_b_won, pred_ids.len()),
+                accepted,
+                round_secs * 1000.0,
+                is_probe,
+                st.captured_graph,
+            );
             if let Some(pred_acc) = hs_pred_acc {
                 if !hit_eos {
                     hs_ctrl.observe_round(rows, pred_acc, accepted, round_secs * 1000.0);
@@ -6437,6 +6348,7 @@ impl Glm53Model {
         row_cum_probs: Option<&[f32]>,
         moe: &mut Option<Box<MoeRowProbe>>,
     ) -> Result<usize, Box<dyn Error>> {
+        st.captured_graph = false;
         // Any new forward pass supersedes an uncommitted prior verify record.
         st.pending_verify = None;
         let (tree_trunk_len, tree_b_start) = tree.unwrap_or((0, 0));
@@ -6654,6 +6566,7 @@ impl Glm53Model {
                     return Err(e);
                 }
                 let exec = self.compute_stream.end_capture_instantiate()?;
+                st.captured_graph = true;
                 st.dense_prefix_graphs.insert(pkey, exec);
             }
             st.dense_prefix_graphs[&pkey].launch(&self.compute_stream)?;
@@ -6752,6 +6665,7 @@ impl Glm53Model {
                     return Err(e);
                 }
                 let exec = self.compute_stream.end_capture_instantiate()?;
+                st.captured_graph = true;
                 st.warp_moe_graphs.insert(wkey, exec);
             }
             st.warp_moe_graphs[&wkey].launch(&self.compute_stream)?;
@@ -10570,6 +10484,7 @@ mod tests {
         model
             .forward_chunk_tree(&mut st_g, &[17], opts_warp, ChunkMode::DecodeSerial, false, true, None, None)
             .unwrap();
+        assert!(!st_e.captured_graph && st_g.captured_graph);
         assert_eq!(st_g.dense_prefix_graphs.len(), 1);
         assert_eq!(st_g.warp_moe_graphs.len(), 1);
         let logits_step1: Vec<u32> = st_g.h_logits.as_f32_mut()[..cfg.vocab]
@@ -10716,6 +10631,7 @@ mod tests {
         model
             .forward_chunk_tree(&mut st_g, &[12, 22, 32, 42], opts_warp, ChunkMode::Verify, true, true, None, None)
             .unwrap();
+        assert!(!st_g.captured_graph, "Reflex should time a verify cache hit");
         assert_eq!(st_g.dense_prefix_graphs.len(), dp_before, "Verify Graph A should hit cache");
         assert_eq!(st_g.warp_moe_graphs.len(), wm_before, "Verify Graph B should hit cache");
         assert_eq!(
@@ -11048,6 +10964,8 @@ mod tests {
         let (acc_toks, next_anchor, branch_b_won) =
             model.eval_tree_acceptance(&tree, &pred_ids, branch_b_start);
         assert!(branch_b_won, "Branch B should have won at fork_pos=1");
+        assert_eq!(dflash_path_len(&tree, branch_b_won, pred_ids.len()), 4);
+        assert_eq!(dflash_path_len(&tree, false, pred_ids.len()), 3);
         assert_eq!(acc_toks, vec![serial[0], serial[1], serial[2]]);
         assert_eq!(next_anchor, serial[3]);
         model

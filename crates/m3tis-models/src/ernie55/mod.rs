@@ -21,6 +21,7 @@ use crate::engine::{
     ModelArch, SharedPrefixBatchRequest, SharedPrefixBatchResult,
 };
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary};
+use crate::reflex::{NeuralReflex, ReflexProfile, reflex_enabled};
 use m3tis_cache::{PoolStats, TieredExpertPool};
 use m3tis_cuda::dflash_gen::DFlashGenKernels;
 use m3tis_cuda::ernie55_ops::Ernie55Ops;
@@ -592,9 +593,14 @@ impl Ernie55Engine {
             self.ngram_index.clear();
             self.ngram_index.extend_tokens(&self.state.prefix_tokens);
         }
+        // Note: at temperature > 0 ERNIE draws from one sequential RNG, so wall-clock
+        // adaptive step choices preserve the exact target distribution but can change
+        // fixed-seed draw order relative to static width.
+        let adaptive = reflex_enabled(req.fwd_opts.adaptive_draft);
+        let mut reflex = NeuralReflex::new(adaptive, req.max_drafts, ReflexProfile::MoEDSpark);
         while emit(anchor, result, on_token) && result.generated_tokens.len() < limit {
             let pos = self.state.pos;
-            let want = self.weights.dspark.as_ref().map_or(0, |w| {
+            let avail = self.weights.dspark.as_ref().map_or(0, |w| {
                 if pos + w.cfg.block_size > self.max_ctx() {
                     return 0;
                 }
@@ -603,7 +609,21 @@ impl Ernie55Engine {
                     .min(w.cfg.block_size)
                     .min(limit - result.generated_tokens.len())
             });
-            if want == 0 {
+            // Resolve n-gram copies first at full width so adaptive pauses never suppress them.
+            let copy = if self.use_ngram_lookup && avail >= 2 {
+                self.ngram_index
+                    .propose(anchor, avail)
+                    .filter(|p| p.is_standalone_accepted())
+            } else {
+                None
+            };
+            let (k, was_probe) = if copy.is_some() {
+                (avail, false)
+            } else {
+                reflex.choose_k(avail)
+            };
+            if k == 0 {
+                let serial = (adaptive && avail > 0).then(Instant::now);
                 self.forward_decode_rows(&[anchor], None)?;
                 self.ingest_draft(pos, 1)?;
                 if self.use_ngram_lookup {
@@ -612,12 +632,25 @@ impl Ernie55Engine {
                 }
                 result.decode_steps += 1;
                 anchor = self.sample(req.temperature, req.top_p, &mut rng)?;
+                if let Some(t) = serial {
+                    reflex.observe_serial(t.elapsed().as_secs_f64() * 1000.0, was_probe);
+                }
                 continue;
             }
 
-            let t = Instant::now();
-            let proposal = self.propose_block(anchor, want, req)?;
-            result.spec_stats.draft_secs += t.elapsed().as_secs_f64();
+            let round_start = Instant::now();
+            let proposal = if let Some(hit) = copy {
+                let take = hit.tokens.len().min(avail);
+                let tokens = hit.tokens[..take].to_vec();
+                dspark::Proposal {
+                    cumulative: vec![1.0; tokens.len() + 1],
+                    tokens,
+                    used_lookup: true,
+                }
+            } else {
+                self.propose_block(anchor, k, req)?
+            };
+            result.spec_stats.draft_secs += round_start.elapsed().as_secs_f64();
             result.spec_stats.rounds += 1;
             result.spec_stats.total_drafted += proposal.tokens.len();
             let mut verify = Vec::with_capacity(proposal.tokens.len() + 1);
@@ -691,6 +724,15 @@ impl Ernie55Engine {
             self.stream.synchronize()?;
             result.spec_stats.total_accepted += accepted;
             result.spec_stats.commit_secs += t.elapsed().as_secs_f64();
+            if adaptive && !proposal.used_lookup {
+                reflex.observe_round(
+                    proposal.tokens.len().min(rows - 1),
+                    accepted,
+                    round_start.elapsed().as_secs_f64() * 1000.0,
+                    was_probe,
+                    false,
+                );
+            }
             if stopped {
                 break;
             }

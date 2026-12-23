@@ -26,6 +26,7 @@ use crate::engine::{
     ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, LoadOptions, ModelArch,
 };
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
+use crate::reflex::{NeuralReflex, ReflexProfile, reflex_enabled};
 use crate::vision::{
     EncodedImage, VisionSpanKey, VisionSpec, encode_images_on_demand, pixtral::PixtralVisionConfig,
     validate_vision_spans,
@@ -979,6 +980,8 @@ impl Mistral5Engine {
                 .map_or(0, |m| m.depth)
                 .min(MTP_MAX_VERIFY - 1);
             let max_drafts = req.max_drafts.min(mtp_max_depth);
+            let adaptive = reflex_enabled(req.fwd_opts.adaptive_draft);
+            let mut reflex = NeuralReflex::new(adaptive, max_drafts, ReflexProfile::SequentialMtp);
             let mtp_tau = crate::resolve_mtp_tau(req.fwd_opts.mtp_tau);
             if self.use_ngram_lookup {
                 self.ngram_index.clear();
@@ -989,7 +992,7 @@ impl Mistral5Engine {
                 let rem_tokens = req.max_tokens - generated.len();
                 let rem_ctx = self.state.max_ctx - self.state.pos;
                 // How many speculative drafts can fit in both `rem_tokens` and `rem_ctx`?
-                let draft_k = if max_drafts > 0
+                let avail_k = if max_drafts > 0
                     && rem_tokens > 1
                     && rem_ctx > 1
                     && self
@@ -1003,7 +1006,22 @@ impl Mistral5Engine {
                     0
                 };
 
+                // A copy hit bypasses the neural policy, even during a serial pause.
+                let t_draft = (avail_k > 0).then(Instant::now);
+                let lookup_hit = if self.use_ngram_lookup && avail_k >= 2 {
+                    self.ngram_index
+                        .propose(cur_tok, avail_k)
+                        .filter(|lp| lp.is_standalone_accepted())
+                } else {
+                    None
+                };
+                let (draft_k, was_probe) = if lookup_hit.is_some() {
+                    (avail_k, false)
+                } else {
+                    reflex.choose_k(avail_k)
+                };
                 if draft_k == 0 {
+                    let serial = (adaptive && avail_k > 0).then(Instant::now);
                     // Pure serial 1-token decode step
                     let start_pos = self.state.pos;
                     self.forward_decode_rows(&[cur_tok], false)?;
@@ -1047,6 +1065,9 @@ impl Mistral5Engine {
                         req.min_p,
                         eff_seed,
                     )?;
+                    if let Some(start) = serial {
+                        reflex.observe_serial(start.elapsed().as_secs_f64() * 1000.0, was_probe);
+                    }
                     generated.push(next_tok);
                     cur_tok = next_tok;
                     if next_tok == EOS_TOKEN_ID {
@@ -1062,14 +1083,7 @@ impl Mistral5Engine {
                 }
 
                 // Speculative MTP / FlatNgramIndex round (`1 anchor + drafts`)
-                let t_draft = Instant::now();
-                let lookup_hit = if self.use_ngram_lookup && draft_k >= 2 {
-                    self.ngram_index
-                        .propose(cur_tok, draft_k)
-                        .filter(|lp| lp.is_standalone_accepted())
-                } else {
-                    None
-                };
+                let t_draft = t_draft.expect("positive draft width");
                 let (drafts, used_lookup) = if let Some(lp) = lookup_hit {
                     #[cfg(test)]
                     {
@@ -1210,6 +1224,15 @@ impl Mistral5Engine {
                 }
                 self.state.has_logits = true;
                 spec_stats.commit_secs += t_commit.elapsed().as_secs_f64();
+                if adaptive && !used_lookup {
+                    reflex.observe_round(
+                        actual_drafts,
+                        accepted,
+                        t_draft.elapsed().as_secs_f64() * 1000.0,
+                        was_probe,
+                        false,
+                    );
+                }
 
                 if stop_loop {
                     break 'decode;
@@ -2579,6 +2602,33 @@ mod tests {
                 state_serial,
                 "{tag}: MTP KV/indexer rows after lookup round diverged from serial!"
             );
+
+            // Compare the adaptive path with the same serial reference, including
+            // the one-row MTP catch-up after rejected drafts trigger calibration.
+            let mut eng_reflex = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            eng_reflex.use_ngram_lookup = false;
+            let adaptive = eng_reflex
+                .generate_stream(
+                    &GenerateRequest {
+                        max_drafts: 3,
+                        fwd_opts: ForwardOpts {
+                            adaptive_draft: true,
+                            ..base_req.fwd_opts
+                        },
+                        ..base_req
+                    },
+                    &mut |_| true,
+                )
+                .unwrap();
+            assert!(adaptive.spec_stats.rounds >= 2, "{tag}: no MTP warmup");
+            if reflex_enabled(true) {
+                assert!(
+                    adaptive.spec_stats.rounds < adaptive.decode_steps - 1,
+                    "{tag}: expected a serial step before the final token"
+                );
+            }
+            assert_eq!(adaptive.generated_tokens, out_serial.generated_tokens);
+            assert_eq!(dump_mtp_and_trunk(&eng_reflex), state_serial);
 
             // 3. Fresh MTP tau=0.99 engine (greedy + DICE T=0.7 invariance)
             let mut eng_tau = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
