@@ -1,5 +1,5 @@
 //! Prune a uniform number of whole Hadamard blocks, streaming one expert at a time.
-use super::{next_val, paths_refer_to_same_file};
+use super::{TRACE_TOKENS, neurons, next_val, paths_refer_to_same_file};
 use crate::exl3_pack::publish;
 use m3tis_cuda::{CudaContext, Stream, exl3::Codebook, exl3_requant::Exl3RequantKernels};
 use m3tis_format::{
@@ -12,6 +12,7 @@ use m3tis_format::{
     safetensors::SafetensorsIndex,
 };
 use m3tis_models::engine::{ModelArch, detect_model_arch};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
@@ -23,7 +24,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) const USAGE: &str =
     "usage: m3tis reap prune-exl3 <in.m3tis> --out <out.m3tis> --keep-inter <K>
        [--ckpt <src_dir>] [--traces-dir <dir>] [--score weight-norm|trace-energy]
-       [--no-refit] [--alpha 0.5] [--min-cal-toks 16] [--force]
+       [--control-weight <f>] [--control-ids <csv>] [--tokens-file <path>]
+       [--no-refit] [--alpha 0.5] [--min-cal-toks 16] [--force] [--dry-run]
+       Control weights above 1 require traces. IDs default to tokenizer.json added tokens
+       and token rows default to <traces_dir>/tokens.u32.
+       --dry-run validates inputs and prints projected sizes without writing or using CUDA.
        Scales default to the input directory. Only refitting with traces requires CUDA.";
 
 struct Args {
@@ -31,6 +36,10 @@ struct Args {
     dst: PathBuf,
     ckpt: PathBuf,
     traces: Option<PathBuf>,
+    control_weight: f64,
+    control_ids: Option<BTreeSet<u32>>,
+    tokens_file: Option<PathBuf>,
+    dry_run: bool,
     trace_energy: bool,
     refit: bool,
     keep: usize,
@@ -53,6 +62,10 @@ impl Args {
             src,
             dst: PathBuf::new(),
             traces: None,
+            control_weight: 1.0,
+            control_ids: None,
+            tokens_file: None,
+            dry_run: false,
             trace_energy: false,
             refit: true,
             keep: 0,
@@ -64,12 +77,22 @@ impl Args {
         let mut i = 1;
         while i < args.len() {
             let flag = args[i].as_str();
-            let mut val = || next_val(args, &mut i, flag, USAGE);
+            let mut val = || -> Result<&str> {
+                let value = next_val(args, &mut i, flag, USAGE)?;
+                if value.starts_with("--") {
+                    return Err(format!("missing value for {flag}\n{USAGE}").into());
+                }
+                Ok(value)
+            };
             match flag {
                 "--out" => a.dst = val()?.into(),
                 "--ckpt" => a.ckpt = val()?.into(),
                 "--keep-inter" => a.keep = val()?.parse()?,
                 "--traces-dir" => a.traces = Some(val()?.into()),
+                "--control-weight" => a.control_weight = neurons::parse_control_weight(val()?)?,
+                "--control-ids" => a.control_ids = Some(neurons::parse_control_ids(val()?)?),
+                "--tokens-file" => a.tokens_file = Some(neurons::parse_tokens_file(val()?)?),
+                "--dry-run" => a.dry_run = true,
                 "--score" => score = Some(val()?),
                 "--no-refit" => a.refit = false,
                 "--alpha" => a.alpha = val()?.parse()?,
@@ -86,6 +109,15 @@ impl Args {
             _ => return Err("expected weight-norm or trace-energy (requires --traces-dir)".into()),
         };
         a.refit &= a.traces.is_some();
+        if a.control_weight > 1.0 {
+            let dir = a
+                .traces
+                .as_ref()
+                .ok_or("--control-weight > 1.0 requires --traces-dir")?;
+            a.tokens_file.get_or_insert_with(|| dir.join(TRACE_TOKENS));
+        } else if a.control_ids.is_some() || a.tokens_file.is_some() {
+            return Err("--control-ids and --tokens-file require --control-weight > 1.0".into());
+        }
         if a.keep == 0
             || a.keep % 128 != 0
             || a.dst.file_name().is_none()
@@ -95,6 +127,10 @@ impl Args {
             return Err(USAGE.into());
         }
         Ok(a)
+    }
+
+    fn can_refit(&self, rows: usize) -> bool {
+        self.refit && rows > 0 && rows >= self.min_tokens
     }
 }
 
@@ -158,14 +194,13 @@ impl Source {
         })
     }
 
-    fn expert(&self, file: &File, e: &ExpertEntry) -> Result<Expert> {
+    fn scales(&self, e: &ExpertEntry) -> Result<([Vec<f64>; 6], Exl3Codebook)> {
         let base = format!(
             "{}layers.{}.mlp.experts.{}",
             self.prefix,
             self.first + e.layer as usize,
             e.expert
         );
-        let mut raw = [vec![], vec![], vec![]];
         let mut scales: [Vec<f64>; 6] = Default::default();
         let mut cb = Exl3Codebook::Mcg;
         for (j, name) in ["gate", "up", "down"].iter().enumerate() {
@@ -205,8 +240,16 @@ impl Source {
                     v.push(f64::from(value));
                 }
             }
-            raw[j].resize(c.len, 0);
-            file.read_exact_at(&mut raw[j], c.offset)?;
+        }
+        Ok((scales, cb))
+    }
+
+    fn expert(&self, file: &File, e: &ExpertEntry) -> Result<Expert> {
+        let (scales, cb) = self.scales(e)?;
+        let mut raw = [vec![], vec![], vec![]];
+        for (blob, c) in raw.iter_mut().zip(e.components) {
+            blob.resize(c.len, 0);
+            file.read_exact_at(blob, c.offset)?;
         }
         Ok(Expert {
             raw,
@@ -290,7 +333,7 @@ fn decode_trellis_matrix(
     matrix
 }
 
-/// Compare decoded refit `down_cand` against the lossless kept-block slice on the routed samples.
+/// Compare a continuous or re-encoded refit with the lossless slice on the supplied rows.
 /// Returns `true` only when `down_cand` strictly lowers output MSE vs the lossless slice.
 fn refit_beats_slice(
     z: &[f32],
@@ -322,7 +365,11 @@ fn refit_beats_slice(
             if mask & (1 << b) != 0 {
                 z_kept.extend_from_slice(block);
             } else {
-                project(block, &down_full[b * 128 * d..(b + 1) * 128 * d], &mut r_slice);
+                project(
+                    block,
+                    &down_full[b * 128 * d..(b + 1) * 128 * d],
+                    &mut r_slice,
+                );
             }
         }
         corr.fill(0.);
@@ -335,6 +382,10 @@ fn refit_beats_slice(
         }
     }
     err_cand.is_finite() && err_cand < err_slice
+}
+
+fn gate_weight(trace: &ReapTrace, pos: usize, scales: Option<&[f32]>) -> f32 {
+    trace.weights[pos] * scales.map_or(1., |s| s[pos / trace.topk])
 }
 
 impl Expert {
@@ -356,10 +407,11 @@ impl Expert {
         args: &Args,
         trace: Option<&ReapTrace>,
         routes: &[usize],
+        gate_scales: Option<&[f32]>,
         encoder: &mut Option<Encoder>,
     ) -> Result<(u32, [Vec<u8>; 3], bool)> {
         let (d, h) = (self.scales[0].len(), self.scales[1].len());
-        let refit = args.refit && !routes.is_empty() && routes.len() >= args.min_tokens;
+        let refit = args.can_refit(routes.len());
         // An unvisited expert has no empirical ranking, so retain its highest-energy weights.
         let samples = !routes.is_empty() && (args.trace_energy || refit);
         let mut scores = vec![0.; h / 128];
@@ -374,6 +426,7 @@ impl Expert {
             let mut u = vec![0.; h];
             let mut out = vec![0.; d];
             for &pos in routes {
+                let weight = gate_weight(t, pos, gate_scales);
                 let start = pos / t.topk * d;
                 let x: Vec<_> = t.latent_in[start..start + d]
                     .iter()
@@ -392,7 +445,7 @@ impl Expert {
                     } else {
                         *a / (1. + (-*a).exp()) * *b
                     };
-                    *a = act * t.weights[pos];
+                    *a = act * weight;
                 }
                 if args.trace_energy {
                     for (b, act) in g.chunks_exact(128).enumerate() {
@@ -418,8 +471,7 @@ impl Expert {
             slice_exl3_trellis_blocks(&self.raw[j], d, h, self.k2[j], mask, j == 2)
         });
         let mut accepted = false;
-        if refit {
-            let w = refit_down(&z, &down, h, d, mask, args.alpha)?;
+        if refit && let Some(w) = validated_refit(&z, &down, h, d, mask, args.alpha)? {
             let su: Vec<_> = self.scales[4]
                 .chunks_exact(128)
                 .enumerate()
@@ -434,8 +486,15 @@ impl Expert {
                 .as_ref()
                 .unwrap()
                 .encode(&tiles, self.k2[2], self.cb)?;
-            let decoded =
-                decode_trellis_matrix(&encoded, &su, &self.scales[5], self.k2[2], self.cb, None, true);
+            let decoded = decode_trellis_matrix(
+                &encoded,
+                &su,
+                &self.scales[5],
+                self.k2[2],
+                self.cb,
+                None,
+                true,
+            );
             if refit_beats_slice(&z, &down, &decoded, h, d, mask) {
                 sliced[2] = encoded;
                 accepted = true;
@@ -443,6 +502,34 @@ impl Expert {
         }
         Ok((mask, sliced, accepted))
     }
+}
+
+fn validated_refit(
+    z: &[f32],
+    down: &[f32],
+    h: usize,
+    d: usize,
+    mask: u32,
+    alpha: f32,
+) -> Result<Option<Vec<f32>>> {
+    // Screen the continuous correction before paying for the single full-data encode.
+    let m = z.len() / h;
+    if m >= 5 {
+        let last_four = (16..20).contains(&m);
+        let n_val = if last_four { 4 } else { m / 5 };
+        let mut fit = Vec::with_capacity((m - n_val) * h);
+        let mut val = Vec::with_capacity(n_val * h);
+        for (i, row) in z.chunks_exact(h).enumerate() {
+            let held_out = if last_four { i >= m - 4 } else { i % 5 == 4 };
+            let subset = if held_out { &mut val } else { &mut fit };
+            subset.extend_from_slice(row);
+        }
+        let candidate = refit_down(&fit, down, h, d, mask, alpha)?;
+        if !refit_beats_slice(&val, down, &candidate, h, d, mask) {
+            return Ok(None);
+        }
+    }
+    refit_down(z, down, h, d, mask, alpha).map(Some)
 }
 
 fn axpy(y: &mut [f32], x: &[f32], a: f32) {
@@ -625,19 +712,42 @@ struct Traces {
     routes: Vec<Vec<usize>>,
 }
 
-impl Traces {
-    fn read(dir: &Path, l: usize, d: usize, entries: &[ExpertEntry]) -> Result<Self> {
-        let path = dir.join(format!("layer_{l:02}.bin"));
-        let data = ReapTrace::read(
-            &fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?,
-            l,
-        )?;
+struct TraceReader<'a> {
+    dir: Option<&'a Path>,
+    gate_scales: Option<Vec<f32>>,
+    shape: Option<(usize, usize)>,
+}
+
+impl<'a> TraceReader<'a> {
+    fn new(a: &'a Args) -> Result<Self> {
+        let gate_scales = a
+            .tokens_file
+            .as_ref()
+            .map(|path| {
+                neurons::load_gate_scales(path, a.control_weight, a.control_ids.as_ref(), || {
+                    neurons::tokenizer_control_ids(&a.ckpt)
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            dir: a.traces.as_deref(),
+            gate_scales,
+            shape: None,
+        })
+    }
+
+    fn read(&mut self, l: usize, d: usize, entries: &[ExpertEntry]) -> Result<Option<Traces>> {
+        let Some(dir) = self.dir else { return Ok(None) };
+        let data = neurons::read_trace(dir, l, self.gate_scales.as_deref())?;
         if data.lat != d
             || data.topk > entries.len()
-            || data.weights.iter().any(|x| !x.is_finite())
             || data.latent_in.iter().any(|v| v & 0x7f80 == 0x7f80)
         {
             return Err(format!("incompatible trace at layer {l}").into());
+        }
+        let shape = (data.topk, data.latent_in.len());
+        if self.shape.replace(shape).is_some_and(|prev| prev != shape) {
+            return Err(format!("inconsistent trace lengths or top-k at layer {l}").into());
         }
         let mut routes = vec![vec![]; entries.len()];
         for (i, &tag) in data.tags.iter().enumerate() {
@@ -645,12 +755,56 @@ impl Traces {
             if e >= entries.len() || entries[e].is_pruned() {
                 return Err(format!("invalid trace expert {tag} at layer {l}").into());
             }
+            if !gate_weight(&data, i, self.gate_scales.as_deref()).is_finite() {
+                return Err(format!("nonfinite gate weight at layer {l}").into());
+            }
             if data.weights[i] != 0. {
                 routes[e].push(i);
             }
         }
-        Ok(Self { data, routes })
+        Ok(Some(Traces { data, routes }))
     }
+}
+
+struct Projection {
+    pack: u64,
+    sidecar: u64,
+    widths: BTreeMap<u8, usize>,
+    eligible: usize,
+}
+
+fn project_pack(a: &Args, cat: &PackCatalog, source: &Source) -> Result<Projection> {
+    let mut reader = TraceReader::new(a)?;
+    let mut projection = Projection {
+        pack: align_4k(SECTOR_BYTES + 64 * cat.entries.len()) as u64,
+        // M3TISBLK1 header and one u32 mask per slot, including tombstones.
+        sidecar: 28 + 4 * cat.entries.len() as u64,
+        widths: BTreeMap::new(),
+        eligible: 0,
+    };
+    for (l, entries) in cat.entries.chunks_exact(cat.experts_per_layer).enumerate() {
+        let traces = reader.read(l, source.d, entries)?;
+        for entry in entries.iter().filter(|e| !e.is_pruned()) {
+            // Validate scales, codebook and component geometry without reading trellises.
+            source.scales(entry)?;
+            if let Some(t) = &traces
+                && a.can_refit(t.routes[entry.expert as usize].len())
+            {
+                let k2 = entry.components[2].k2;
+                if !matches!(k2, 4 | 5 | 6 | 8) {
+                    return Err(
+                        format!("unsupported refit k2={k2} for expert {}", entry.key).into(),
+                    );
+                }
+                projection.eligible += 1;
+            }
+            for c in entry.components {
+                *projection.widths.entry(c.k2).or_default() += 1;
+                projection.pack += align_4k(c.len / source.inter * a.keep) as u64;
+            }
+        }
+    }
+    Ok(projection)
 }
 
 fn write_pack(a: &Args, cat: &PackCatalog, source: &Source, path: &Path) -> Result<Exl3BlockMap> {
@@ -666,22 +820,12 @@ fn write_pack(a: &Args, cat: &PackCatalog, source: &Source, path: &Path) -> Resu
         masks: vec![0; cat.entries.len()],
     };
     let mut encoder = None;
-    let mut trace_shape = None;
+    let mut reader = TraceReader::new(a)?;
     let mut refits = 0;
     let mut cursor = align_4k(SECTOR_BYTES + toc.len()) as u64;
     out.write_all(&vec![0; cursor as usize])?;
     for (l, entries) in cat.entries.chunks_exact(cat.experts_per_layer).enumerate() {
-        let traces = a
-            .traces
-            .as_ref()
-            .map(|dir| Traces::read(dir, l, source.d, entries))
-            .transpose()?;
-        if let Some(t) = &traces {
-            let shape = (t.data.topk, t.data.latent_in.len());
-            if trace_shape.replace(shape).is_some_and(|prev| prev != shape) {
-                return Err(format!("inconsistent trace lengths or top-k at layer {l}").into());
-            }
-        }
+        let traces = reader.read(l, source.d, entries)?;
         for entry in entries {
             let key = entry.key;
             let record = &mut toc[64 * key..64 * (key + 1)];
@@ -693,8 +837,13 @@ fn write_pack(a: &Args, cat: &PackCatalog, source: &Source, path: &Path) -> Resu
             let routes = traces
                 .as_ref()
                 .map_or(&[][..], |t| t.routes[entry.expert as usize].as_slice());
-            let (mask, blobs, refit) =
-                expert.prune(a, traces.as_ref().map(|t| &t.data), routes, &mut encoder)?;
+            let (mask, blobs, refit) = expert.prune(
+                a,
+                traces.as_ref().map(|t| &t.data),
+                routes,
+                reader.gate_scales.as_deref(),
+                &mut encoder,
+            )?;
             refits += usize::from(refit);
             map.masks[key] = mask;
             for (p, blob) in blobs.iter().enumerate() {
@@ -758,14 +907,19 @@ fn check_outputs(a: &Args, source: &Source, cat: &PackCatalog) -> Result<()> {
             _ => {}
         }
         if paths_refer_to_same_file(dst, &a.src)
+            || a.tokens_file
+                .as_ref()
+                .is_some_and(|path| paths_refer_to_same_file(dst, path))
             || source
                 .st
                 .shards
                 .iter()
                 .any(|s| paths_refer_to_same_file(dst, s))
             || a.traces.as_ref().is_some_and(|dir| {
-                (0..cat.layers)
-                    .any(|l| paths_refer_to_same_file(dst, &dir.join(format!("layer_{l:02}.bin"))))
+                paths_refer_to_same_file(dst, &dir.join(TRACE_TOKENS))
+                    || (0..cat.layers).any(|l| {
+                        paths_refer_to_same_file(dst, &dir.join(format!("layer_{l:02}.bin")))
+                    })
             })
         {
             return Err(format!("output aliases a source file: {}", dst.display()).into());
@@ -851,9 +1005,12 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 .into(),
         );
     }
-    fs::create_dir_all(parent(&a.dst))?;
+    if !a.dry_run {
+        fs::create_dir_all(parent(&a.dst))?;
+    }
     if paths_refer_to_same_file(&a.dst, &Exl3BlockMap::path(&a.src))
-        || (parent(&a.dst).canonicalize()? == parent(&a.src).canonicalize()?
+        || (parent(&a.dst).try_exists()?
+            && parent(&a.dst).canonicalize()? == parent(&a.src).canonicalize()?
             && a.dst.file_name() == Exl3BlockMap::path(&a.src).file_name())
     {
         return Err("output would become the source pack's sidecar".into());
@@ -866,6 +1023,38 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         return Err(format!("--keep-inter must be smaller than {}", source.inter).into());
     }
     check_outputs(&a, &source, &cat)?;
+    if a.dry_run {
+        let p = project_pack(&a, &cat, &source)?;
+        let saved = i128::from(cat.file_bytes) - i128::from(p.pack) - i128::from(p.sidecar);
+        let percent = 100. * saved as f64 / cat.file_bytes as f64;
+        println!(
+            "dry run: {} (keep {} of {})",
+            a.src.display(),
+            a.keep,
+            source.inter
+        );
+        println!(
+            "{} layers x {} experts, {} live of {} slots",
+            cat.layers,
+            cat.experts_per_layer,
+            cat.live_experts(),
+            cat.entries.len()
+        );
+        println!("k2 distribution (live components): {:?}", p.widths);
+        println!("input pack: {} bytes", cat.file_bytes);
+        println!("projected pack: {} bytes", p.pack);
+        println!("projected .blocks: {} bytes", p.sidecar);
+        println!("net saved: {saved} bytes ({percent:.4}%)");
+        if p.eligible == 0 {
+            println!("CUDA refit: no (0 eligible experts)");
+        } else {
+            println!(
+                "CUDA refit: {} eligible experts, subject to CPU holdout for 5+ routes",
+                p.eligible
+            );
+        }
+        return Ok(());
+    }
     let stage = parent(&a.dst).join(format!(".prune-exl3-{}", std::process::id()));
     fs::create_dir(&stage)?;
     let pack = stage.join("pack");
@@ -1170,9 +1359,12 @@ mod tests {
         };
         for cb in [Exl3Codebook::Mcg, Exl3Codebook::Mul1] {
             expert.cb = cb;
-            assert_eq!(expert.prune(&args, Some(&trace), &[], &mut None)?.0, 0b0101);
             assert_eq!(
-                expert.prune(&args, Some(&trace), &[0], &mut None)?.0,
+                expert.prune(&args, Some(&trace), &[], None, &mut None)?.0,
+                0b0101
+            );
+            assert_eq!(
+                expert.prune(&args, Some(&trace), &[0], None, &mut None)?.0,
                 0b1010
             );
         }
@@ -1259,6 +1451,212 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn cpu_holdout_rejects_spurious_ridge_fit() -> Result<()> {
+        let mut down = vec![0.; 256];
+        down[128] = 1.;
+        for m in [5, 15, 16, 19, 20, 40] {
+            let mut z = vec![0.; m * 256];
+            for (i, row) in z.chunks_exact_mut(256).enumerate() {
+                row[0] = 1.;
+                let held_out = match m {
+                    16 | 19 => i >= m - 4,
+                    _ => i % 5 == 4,
+                };
+                // The dropped contribution alternates on unseen rows only.
+                row[128] = if held_out && i % 2 == 0 { -1. } else { 1. };
+            }
+            let all = refit_down(&z, &down, 256, 1, 1, 0.5)?;
+            assert!(refit_beats_slice(&z, &down, &all, 256, 1, 1));
+            assert!(
+                validated_refit(&z, &down, 256, 1, 1, 0.5)?.is_none(),
+                "m={m}"
+            );
+            for row in z.chunks_exact_mut(256) {
+                row[128] = 1.;
+            }
+            let all = refit_down(&z, &down, 256, 1, 1, 0.5)?;
+            assert_eq!(validated_refit(&z, &down, 256, 1, 1, 0.5)?, Some(all));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_dry_run_leaves_missing_output_directory_absent() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        synthetic(dir, true)?;
+        let dst = dir.join("new/out.m3tis");
+        cli(dir, &["--out", dst.to_str().unwrap(), "--dry-run"])?;
+        assert!(!dir.join("new").exists());
+        let a = Args::parse(&[
+            dir.join("input.m3tis").display().to_string(),
+            "--out".into(),
+            dst.display().to_string(),
+            "--keep-inter".into(),
+            "256".into(),
+        ])?;
+        let cat = PackCatalog::open_exl3(&a.src)?;
+        let p = project_pack(&a, &cat, &Source::open(dir, &cat)?)?;
+        assert_eq!(p.widths, BTreeMap::from([(4, 1), (5, 1), (8, 1)]));
+        assert_eq!(p.eligible, 0);
+        cli(dir, &["--out", dst.to_str().unwrap()])?;
+        assert_eq!(p.pack, fs::metadata(&dst)?.len());
+        assert_eq!(p.sidecar, fs::metadata(Exl3BlockMap::path(&dst))?.len());
+        assert!(cli(dir, &["--out", dst.to_str().unwrap(), "--dry-run"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_control_tokens_and_dry_run_validation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        synthetic(dir, true)?;
+        for flags in [
+            "--out --dry-run",
+            "--control-weight 2",
+            "--control-weight NaN --traces-dir .",
+            "--control-weight inf --traces-dir .",
+            "--control-weight 0.5 --traces-dir .",
+            "--control-weight 2 --traces-dir . --control-ids 1,,2",
+            "--control-ids 123 --traces-dir .",
+            "--tokens-file custom.u32 --traces-dir .",
+        ] {
+            let args = format!("in --out out --keep-inter 256 {flags}");
+            assert!(
+                Args::parse(
+                    &args
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                )
+                .is_err(),
+                "{flags}"
+            );
+        }
+        let opts = [
+            "--dry-run",
+            "--traces-dir",
+            dir.to_str().unwrap(),
+            "--control-weight",
+            "4",
+        ];
+        let tokens = dir.join(TRACE_TOKENS);
+        fs::write(dir.join("tokenizer.json"), r#"{"added_tokens":[{"id":7}]}"#)?;
+        fs::write(&tokens, 7u32.to_le_bytes())?;
+        assert!(cli(dir, &opts).is_err());
+        m3tis_format::reap::write_trace_frame(
+            &mut File::create(dir.join("layer_00.bin"))?,
+            0,
+            128,
+            1,
+            &[0x3f00; 128 * 20],
+            &[0; 20],
+            &[0.5; 20],
+        )?;
+        assert!(
+            cli(dir, &opts)
+                .unwrap_err()
+                .to_string()
+                .contains("20 trace rows")
+        );
+        fs::write(
+            &tokens,
+            [7u32.to_le_bytes(), 1u32.to_le_bytes()].concat().repeat(10),
+        )?;
+        cli(dir, &opts)?;
+        let out = dir.join("out.m3tis");
+        assert!(!out.exists() && !Exl3BlockMap::path(&out).exists());
+        let custom = dir.join("custom.u32");
+        fs::rename(&tokens, &custom)?;
+        let mut flags = opts.to_vec();
+        flags.extend([
+            "--tokens-file",
+            custom.to_str().unwrap(),
+            "--control-ids",
+            "1",
+            "--force",
+        ]);
+        cli(dir, &flags)?;
+        for dst in [&out, &Exl3BlockMap::path(&out)] {
+            fs::hard_link(&custom, dst)?;
+            assert!(
+                cli(dir, &flags)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("aliases")
+            );
+            fs::remove_file(dst)?;
+        }
+        fs::hard_link(&custom, &tokens)?;
+        fs::hard_link(&tokens, &out)?;
+        assert!(
+            cli(
+                dir,
+                &[
+                    "--dry-run",
+                    "--traces-dir",
+                    dir.to_str().unwrap(),
+                    "--force"
+                ]
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_control_weight_changes_trace_energy_selection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        synthetic(dir, true)?;
+        // The first row favors block 2, the second more strongly favors block 0.
+        let mut x = [0u16; 256];
+        x[0] = 0x3f80;
+        x[129] = 0x3f80;
+        m3tis_format::reap::write_trace_frame(
+            &mut File::create(dir.join("layer_00.bin"))?,
+            0,
+            128,
+            1,
+            &x,
+            &[0, 0],
+            &[0.5, 0.5],
+        )?;
+        super::super::write_trace_tokens(dir, &[7, 1])?;
+        let out = Exl3BlockMap::path(&dir.join("out.m3tis"));
+        for (weight, mask) in [("4", 1), ("9", 4)] {
+            cli(
+                dir,
+                &[
+                    "--traces-dir",
+                    dir.to_str().unwrap(),
+                    "--no-refit",
+                    "--keep-inter",
+                    "128",
+                    "--control-weight",
+                    weight,
+                    "--control-ids",
+                    "7",
+                    "--force",
+                ],
+            )?;
+            assert_eq!(Exl3BlockMap::read(&out)?.mask(0), mask);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_control_scale_follows_token_across_topk_slots() {
+        let trace = ReapTrace {
+            topk: 2,
+            weights: vec![0.25, 0.75, 0.5, 0.5],
+            ..Default::default()
+        };
+        let scaled = [0, 1, 2, 3].map(|i| gate_weight(&trace, i, Some(&[1., 2.])));
+        assert_eq!(scaled, [0.25, 0.75, 1., 1.]);
     }
 
     #[test]

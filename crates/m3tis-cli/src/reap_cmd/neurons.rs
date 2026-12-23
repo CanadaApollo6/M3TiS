@@ -105,28 +105,9 @@ impl Args {
                 "--min-cal-toks" => a.opts.min_cal_toks = value()?.parse()?,
                 "--alpha" => a.opts.alpha = value()?.parse()?,
                 "--gptq-damp" => a.opts.gptq_damp = value()?.parse()?,
-                "--control-weight" => {
-                    a.control_weight = value()?.parse()?;
-                    if !a.control_weight.is_finite() || a.control_weight < 1.0 {
-                        return Err("--control-weight must be finite and >= 1.0".into());
-                    }
-                }
-                "--control-ids" => {
-                    a.control_ids = Some(
-                        value()?
-                            .split(',')
-                            .map(|s| s.trim().parse::<u32>())
-                            .collect::<std::result::Result<_, _>>()
-                            .map_err(|_| "--control-ids requires comma-separated u32 token IDs")?,
-                    );
-                }
-                "--tokens-file" => {
-                    let path = value()?;
-                    if path.is_empty() || path.starts_with("--") {
-                        return Err("--tokens-file requires a path".into());
-                    }
-                    a.tokens_file = Some(path.into());
-                }
+                "--control-weight" => a.control_weight = parse_control_weight(value()?)?,
+                "--control-ids" => a.control_ids = Some(parse_control_ids(value()?)?),
+                "--tokens-file" => a.tokens_file = Some(parse_tokens_file(value()?)?),
                 "--no-gptq" => a.opts.do_gptq = false,
                 "--delete-only" => a.opts.do_chol = false,
                 "--no-rel-norm" => a.no_rel_norm = true,
@@ -180,59 +161,10 @@ impl Args {
         if paths_refer_to_same_file(path, &self.paths[2]) {
             return Err("output aliases the control-token file".into());
         }
-        let bytes = fs::read(path).map_err(|e| {
-            format!(
-                "cannot read {}: {e}. Rerun reap calibrate --traces-dir or pass --tokens-file",
-                path.display()
-            )
-        })?;
-        if bytes.len() % 4 != 0 {
-            return Err(format!(
-                "{}: expected little-endian u32 token IDs, got {} bytes (not a multiple of 4)",
-                path.display(),
-                bytes.len()
-            )
-            .into());
-        }
-        let defaults;
-        let ids = match &self.control_ids {
-            Some(ids) => ids,
-            None => {
-                defaults = default_control_ids(ckpt, arch)?;
-                &defaults
-            }
-        };
-        // Each gate scales both Z and Y, so sqrt(c) gives weight c in both quadratic objectives.
-        let scale = self.control_weight.sqrt() as f32;
-        if !scale.is_finite() {
-            return Err("--control-weight is too large for f32 gate scaling".into());
-        }
-        let mut matched = 0usize;
-        let mut scales = Vec::with_capacity(bytes.len() / 4);
-        for chunk in bytes.chunks_exact(4) {
-            let token = u32::from_le_bytes(chunk.try_into().unwrap());
-            if ids.contains(&token) {
-                matched += 1;
-                scales.push(scale);
-            } else {
-                scales.push(1.0);
-            }
-        }
-        let ids = ids.iter().map(|&id| id as usize).collect::<Vec<_>>();
-        println!(
-            "REAP++: control-token upweighting {}x on {matched}/{} tokens (ids: {})",
-            self.control_weight,
-            scales.len(),
-            super::format_layer_ranges(&ids)
-        );
-        if matched == 0 {
-            eprintln!(
-                "REAP++: warning: --control-weight {} matched 0/{} tokens (check --control-ids / --tokens-file)",
-                self.control_weight,
-                scales.len()
-            );
-        }
-        Ok(Some(scales))
+        load_gate_scales(path, self.control_weight, self.control_ids.as_ref(), || {
+            default_control_ids(ckpt, arch)
+        })
+        .map(Some)
     }
 
     fn output_version(&self, arch: ModelArch, input: PackVersion) -> Result<PackVersion> {
@@ -276,6 +208,90 @@ impl Args {
     }
 }
 
+pub(super) fn parse_control_weight(value: &str) -> Result<f64> {
+    let weight: f64 = value.parse()?;
+    if !weight.is_finite() || weight < 1.0 {
+        return Err("--control-weight must be finite and >= 1.0".into());
+    }
+    Ok(weight)
+}
+
+pub(super) fn parse_control_ids(value: &str) -> Result<BTreeSet<u32>> {
+    value
+        .split(',')
+        .map(|s| s.trim().parse::<u32>())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| "--control-ids requires comma-separated u32 token IDs".into())
+}
+
+pub(super) fn parse_tokens_file(path: &str) -> Result<PathBuf> {
+    if path.is_empty() || path.starts_with("--") {
+        return Err("--tokens-file requires a path".into());
+    }
+    Ok(path.into())
+}
+
+pub(super) fn load_gate_scales(
+    path: &Path,
+    control_weight: f64,
+    control_ids: Option<&BTreeSet<u32>>,
+    default_ids: impl FnOnce() -> Result<BTreeSet<u32>>,
+) -> Result<Vec<f32>> {
+    let bytes = fs::read(path).map_err(|e| {
+        format!(
+            "cannot read {}: {e}. Rerun reap calibrate --traces-dir or pass --tokens-file",
+            path.display()
+        )
+    })?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "{}: expected little-endian u32 token IDs, got {} bytes (not a multiple of 4)",
+            path.display(),
+            bytes.len()
+        )
+        .into());
+    }
+    let defaults;
+    let ids = match control_ids {
+        Some(ids) => ids,
+        None => {
+            defaults = default_ids()?;
+            &defaults
+        }
+    };
+    // Each gate scales both Z and Y, so sqrt(c) gives weight c in both quadratic objectives.
+    let scale = control_weight.sqrt() as f32;
+    if !scale.is_finite() {
+        return Err("--control-weight is too large for f32 gate scaling".into());
+    }
+    let mut matched = 0usize;
+    let mut scales = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        let token = u32::from_le_bytes(chunk.try_into().unwrap());
+        if ids.contains(&token) {
+            matched += 1;
+            scales.push(scale);
+        } else {
+            scales.push(1.0);
+        }
+    }
+    let ids = ids.iter().map(|&id| id as usize).collect::<Vec<_>>();
+    println!(
+        "REAP++: control-token upweighting {}x on {matched}/{} tokens (ids: {})",
+        control_weight,
+        scales.len(),
+        super::format_layer_ranges(&ids)
+    );
+    if matched == 0 {
+        eprintln!(
+            "REAP++: warning: --control-weight {} matched 0/{} tokens (check --control-ids / --tokens-file)",
+            control_weight,
+            scales.len()
+        );
+    }
+    Ok(scales)
+}
+
 fn default_control_ids(ckpt: &Path, arch: ModelArch) -> Result<BTreeSet<u32>> {
     if arch == ModelArch::Mistral5 {
         use m3tis_models::mistral5::config as tekken;
@@ -307,6 +323,10 @@ fn default_control_ids(ckpt: &Path, arch: ModelArch) -> Result<BTreeSet<u32>> {
         .into());
     }
 
+    tokenizer_control_ids(ckpt)
+}
+
+pub(super) fn tokenizer_control_ids(ckpt: &Path) -> Result<BTreeSet<u32>> {
     #[derive(serde::Deserialize)]
     struct Tokenizer {
         added_tokens: Vec<AddedToken>,
@@ -339,7 +359,7 @@ fn expert_candidate_widths(widths: &[usize], min: usize, e_h: usize) -> Vec<usiz
     out
 }
 
-fn read_trace(dir: &Path, l: usize, g_scale: Option<&[f32]>) -> Result<ReapTrace> {
+pub(super) fn read_trace(dir: &Path, l: usize, g_scale: Option<&[f32]>) -> Result<ReapTrace> {
     let path = dir.join(format!("layer_{l:02}.bin"));
     let trace =
         ReapTrace::read(&fs::read(&path)?, l).map_err(|e| format!("{}: {e}", path.display()))?;

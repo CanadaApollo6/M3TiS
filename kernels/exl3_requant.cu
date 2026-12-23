@@ -281,12 +281,14 @@ __device__ __forceinline__ void encode_fp32(
     }
     __syncwarp();
 
-    // Warm up on the last 24 targets, then force exactly the final 16 bits
-    // back to that seed. A 3-bit symbol may straddle the closure boundary.
+    // Warm up on the last 24 targets. Stop pruning before the last two
+    // symbols containing free bits, including any that straddles the seed.
     uint32_t state = 0, seed = 0;
     float cost = lane == 0 ? 0.f : 1e30f;
     const int total = 128 * k2;
-    for (int step = -24; step < 256; ++step) {
+    const int last_free = (2 * (total - 16) - 1) / k2;
+    const int tail_start = last_free - 1;
+    for (int step = -24; step < tail_start; ++step) {
         if (step == 0) {
             seed = __shfl_sync(0xffffffffu, state, 0);
             state = seed;
@@ -295,23 +297,19 @@ __device__ __forceinline__ void encode_fp32(
         const int p = step & 255;
         const int end = (p + 1) * k2 / 2;
         const int bits = end - p * k2 / 2;
-        const int fixed = step < 0 ? 0 : min(bits, max(0, end - (total - 16)));
-        const uint32_t suffix = fixed ? (seed >> (total - end)) & ((1u << fixed) - 1) : 0;
         const float target = wb.target[p];
         float best = 1e30f;
         uint32_t next = 0, parent = 0;
         // Each candidate set contains one successor of every beam.
-        for (int i = 0; i < (1 << (bits - fixed)); ++i) {
-            const uint32_t sym = (i << fixed) | suffix;
+        for (uint32_t sym = 0; sym < (1u << bits); ++sym) {
             const uint32_t ns = ((state << bits) | sym) & 0xffffu;
             const float diff = decode_cb_f32<CB>(ns) - target;
             const float c = cost + diff * diff;
             const uint32_t meta = (sym << 5) | lane;
-            if (i == 0) {
+            if (sym == 0) {
                 best = c;
                 next = ns;
                 parent = meta;
-                if (bits == fixed) bitonic_sort_32_reg(lane, best, next, parent, true);
             } else {
                 merge_top32_reg(lane, best, next, parent, c, ns, meta);
             }
@@ -320,15 +318,34 @@ __device__ __forceinline__ void encode_fp32(
         cost = best - __shfl_sync(0xffffffffu, best, 0);
         if (step >= 0) wb.parent[p][lane] = (uint16_t)parent;
     }
+    // Enumerate all continuations of each surviving beam through closure.
+    // The low 16 bits are fixed. The high 4, 4, 5 or 8 bits are free at
+    // k2 = 4, 5, 6 or 8 respectively. No intermediate pruning or double charge.
+    const int start_bit = tail_start * k2 / 2;
+    const int tail_bits = total - start_bit;
+    float best = 1e30f;
+    uint32_t best_tail = seed, best_lane = lane;
+    for (uint32_t i = 0; i < (1u << (tail_bits - 16)); ++i) {
+        const uint32_t tail = (i << 16) | seed;
+        float c = cost;
+        for (int q = tail_start; q < 256; ++q) {
+            const int end = (q + 1) * k2 / 2;
+            const uint32_t ns = ((state << (end - start_bit)) | (tail >> (total - end))) & 0xffffu;
+            const float diff = decode_cb_f32<CB>(ns) - wb.target[q];
+            c += diff * diff;
+        }
+        if (c < best) { best = c; best_tail = tail; }
+    }
+    bitonic_sort_32_reg(lane, best, best_tail, best_lane, true);
     __syncwarp();
 
     // Walk the winning path backwards. Drain complete MSB-first words
     // from the low end, retaining any symbol bits crossing a word boundary.
     if (lane == 0) {
         uint32_t* dst = out_trellis + (size_t)tile * (4 * k2);
-        uint64_t pending = 0;
-        int n = 0, cur = 0, word = 4 * k2;
-        for (int p = 255; p >= 0; --p) {
+        uint64_t pending = best_tail;
+        int n = tail_bits, cur = best_lane, word = 4 * k2;
+        for (int p = tail_start - 1; p >= 0; --p) {
             const uint32_t meta = wb.parent[p][cur];
             cur = meta & 31;
             pending |= (uint64_t)(meta >> 5) << n;
