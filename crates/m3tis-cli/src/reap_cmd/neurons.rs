@@ -362,7 +362,7 @@ fn expert_candidate_widths(widths: &[usize], min: usize, e_h: usize) -> Vec<usiz
 pub(super) fn read_trace(dir: &Path, l: usize, g_scale: Option<&[f32]>) -> Result<ReapTrace> {
     let path = dir.join(format!("layer_{l:02}.bin"));
     let trace =
-        ReapTrace::read(&fs::read(&path)?, l).map_err(|e| format!("{}: {e}", path.display()))?;
+        ReapTrace::read(&fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?, l).map_err(|e| format!("{}: {e}", path.display()))?;
     let rows = trace.tags.len() / trace.topk;
     if let Some(scales) = g_scale
         && scales.len() != rows
