@@ -3,14 +3,16 @@
 use super::config::{BlockKind, NemotronHConfig};
 use super::state::NemotronHState;
 use super::weights::{MixerWeights, NemotronHWeights, RoutedExperts};
-use m3tis_cuda::exl3::{Exl3MoeKernels, Exl3MoeScratch, InputDType};
+use m3tis_cuda::exl3::{Exl3MoeKernels, Exl3MoeScratch, InputDType, MoePart};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch};
 use m3tis_cuda::glm_ops::GlmOpsKernels;
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::nemotron_h_ops::{CONV_DIM, INNER, NemotronHOps, SsdParams};
 use m3tis_cuda::{CudaContext, DeviceBuf, Stream};
+use m3tis_format::reap::{ReapProfile, write_trace_frame};
 use std::error::Error;
+use std::path::Path;
 use std::sync::Arc;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -155,6 +157,50 @@ impl Scratch {
             vram_bytes,
         })
     }
+
+    fn read_routes(
+        &self,
+        stream: &Stream,
+        cfg: &NemotronHConfig,
+        rows: usize,
+        moe_idx: usize,
+        trace_dir: Option<&Path>,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        let top_k = cfg.num_experts_per_tok;
+        let mut picks = vec![0i32; rows * top_k];
+        let mut weights = vec![0.0f32; rows * top_k];
+        let mut input = trace_dir.map(|_| vec![0u16; rows * cfg.hidden_size]);
+        let copies = (|| -> m3tis_cuda::Result<()> {
+            unsafe {
+                stream.dtoh_async(picks.as_mut_ptr().cast(), self.router_picks.ptr(), picks.len() * 4)?;
+                stream.dtoh_async(weights.as_mut_ptr().cast(), self.router_weights.ptr(), weights.len() * 4)?;
+                if let Some(x) = &mut input {
+                    stream.dtoh_async(x.as_mut_ptr().cast(), self.normed.ptr(), x.len() * 2)?;
+                }
+            }
+            Ok(())
+        })();
+        // Drain earlier copies before releasing their destinations on a submission error.
+        stream.synchronize()?;
+        copies?;
+        if let (Some(dir), Some(x)) = (trace_dir, input) {
+            let mut out = std::fs::OpenOptions::new().create(true).append(true)
+                .open(dir.join(format!("layer_{moe_idx:02}.bin")))?;
+            // sigmoid_router_topk already multiplies by routed_scaling_factor.
+            write_trace_frame(&mut out, moe_idx, cfg.hidden_size, top_k, &x, &picks, &weights)?;
+        }
+        Ok((picks, weights))
+    }
+}
+
+fn observe_expert(profile: &mut ReapProfile, key: usize, weight: f32, output: &[f32]) {
+    let mut sq = 0.0;
+    let mut max = f32::NEG_INFINITY;
+    for &v in output {
+        sq += v * v;
+        max = max.max(v);
+    }
+    profile.observe(key, weight, sq.sqrt(), max);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -170,6 +216,8 @@ pub(super) fn run_forward_rows(
     linear: &LinearKernels,
     exl3_dense: Option<&Exl3DenseKernels>,
     exl3_moe: Option<&Exl3MoeKernels>,
+    reap_trace_dir: Option<&Path>,
+    mut reap_profile: Option<&mut ReapProfile>,
     rows: usize,
     pos0: usize,
     use_ctrl: bool,
@@ -181,6 +229,7 @@ pub(super) fn run_forward_rows(
     let ctrl_ptr = if use_ctrl { sc.d_ctrl.ptr() } else { 0 };
     let exl3_d_sc = sc.exl3_dense.as_ref();
 
+    let mut moe_idx = 0;
     for (li, &kind) in cfg.layers.iter().enumerate() {
         let lw = &weights.layers[li];
         glm_ops.rmsnorm_bf16(
@@ -394,6 +443,15 @@ pub(super) fn run_forward_rows(
                     top_k,
                     cfg.routed_scaling_factor,
                 )?;
+                let base = moe_idx * e_cnt;
+                let host_routes = reap_trace_dir.is_some() || reap_profile.is_some()
+                    || matches!(&mw.routed, RoutedExperts::Dense { .. });
+                let (h_picks, h_wts) = if host_routes {
+                    sc.read_routes(stream, cfg, rows, moe_idx, reap_trace_dir)?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                moe_idx += 1;
                 match &mw.routed {
                     RoutedExperts::Exl3Resident(ex) => {
                         let moe_k = exl3_moe.ok_or("missing Exl3MoeKernels for EXL3 MoE")?;
@@ -412,6 +470,23 @@ pub(super) fn run_forward_rows(
                             top_k,
                             Some(ex.logical_inter),
                         )?;
+                        if let Some(profile) = reap_profile.as_deref_mut() {
+                            // Reuse the resident down GEMM in z. With null weights the common
+                            // epilogue writes unweighted slot_y and leaves routed_out_f32 intact.
+                            moe_k.run_moe_ext_part(
+                                stream, &ex.view, moe_sc, sc.normed.ptr(), h, InputDType::Bf16,
+                                sc.router_picks.ptr(), 0, sc.routed_out_f32.ptr(), rows, top_k,
+                                true, rows * top_k, false, MoePart::Combine(moe_sc.slot_y.ptr()),
+                            )?;
+                            let mut slots = vec![0.0f32; rows * top_k * h];
+                            unsafe {
+                                stream.dtoh_async(slots.as_mut_ptr().cast(), moe_sc.slot_y.ptr(), slots.len() * 4)?;
+                            }
+                            stream.synchronize()?;
+                            for (p, output) in slots.chunks_exact(h).enumerate() {
+                                observe_expert(profile, base + h_picks[p] as usize, h_wts[p], output);
+                            }
+                        }
                     }
                     RoutedExperts::Dense {
                         up,
@@ -423,21 +498,6 @@ pub(super) fn run_forward_rows(
                         debug_assert!(!use_ctrl, "dense non-EXL3 MoE path cannot be graph-captured");
                         let mid = sc.dense_moe_mid.as_ref().ok_or("missing dense_moe_mid")?;
                         let out_row = sc.dense_moe_out.as_ref().ok_or("missing dense_moe_out")?;
-                        let mut h_picks = vec![0i32; rows * top_k];
-                        let mut h_wts = vec![0.0f32; rows * top_k];
-                        unsafe {
-                            stream.dtoh_async(
-                                h_picks.as_mut_ptr().cast(),
-                                sc.router_picks.ptr(),
-                                h_picks.len() * 4,
-                            )?;
-                            stream.dtoh_async(
-                                h_wts.as_mut_ptr().cast(),
-                                sc.router_weights.ptr(),
-                                h_wts.len() * 4,
-                            )?;
-                        }
-                        stream.synchronize()?;
                         let mut acc = vec![0.0f32; rows * h];
                         let mut row_tmp = vec![0.0f32; h];
                         for r in 0..rows {
@@ -485,6 +545,9 @@ pub(super) fn run_forward_rows(
                                     )?;
                                 }
                                 stream.synchronize()?;
+                                if let Some(profile) = reap_profile.as_deref_mut() {
+                                    observe_expert(profile, base + e, wt, &row_tmp);
+                                }
                                 let dst = &mut acc[r * h..(r + 1) * h];
                                 for j in 0..h {
                                     dst[j] += wt * row_tmp[j];
@@ -625,4 +688,15 @@ pub(super) fn run_forward_rows(
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn calibration_uses_unweighted_norm_and_signed_max() {
+    let mut profile = ReapProfile::new(2, 3);
+    observe_expert(&mut profile, 4, 2.5, &[-3., -4.]);
+    let stats = profile.stats[4];
+    assert_eq!(stats.count, 1);
+    assert_eq!(stats.ean_sum, 5.);
+    assert_eq!(stats.weighted_ean_sum, 12.5);
+    assert_eq!(stats.max_activation, -3.);
 }

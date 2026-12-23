@@ -23,7 +23,7 @@ use crate::engine::{
 };
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
 use crate::inkling2_dspark::{DraftKvSnapshot, Inkling2DSparkConfig, Inkling2DSparkDrafter};
-use crate::inkling2_exl3::Inkling2Exl3Moe;
+use crate::inkling2_exl3::{Inkling2Exl3Moe, block_cache_tag, load_block_scale_slab};
 use crate::prefix_disk::{
     fnv1a_u64, max_bytes_from_gib, read_blob, read_f32_vec as read_disk_f32_vec,
     read_tiered_kv_snapshot, read_u16_vec, read_u32_le, read_u64_le, read_u8, write_blob,
@@ -1220,14 +1220,16 @@ impl Inkling2LoopEngine {
         } else {
             pack_path.to_path_buf()
         };
-        let pack = if tiered_exl3 {
+        let (pack, block_map) = if tiered_exl3 {
             let pack = m3tis_format::PackCatalog::open(&pack_path)
                 .map_err(|e| format!("cannot open Inkling-2 expert pack {} ({e})", pack_path.display()))?;
-            crate::inkling2_exl3::validate_pack(ckpt_dir, &idx, &pack_path, &pack, &cfg)?;
-            Some(pack)
+            let blocks = crate::inkling2_exl3::validate_pack(ckpt_dir, &idx, &pack_path, &pack, &cfg)?;
+            (Some(pack), blocks)
         } else {
-            None
+            (None, None)
         };
+        let routed_inter = block_map.as_ref().map_or(cfg.inter, |m| m.kept_inter);
+        let block_tag = block_cache_tag(block_map.as_ref());
         let arch_tag = if cfg.has_loop() { "inkling2_loop" } else { "inkling2" };
 
         if opts.prefix_cache_dir.is_some() || opts.weight_cache_dir.is_some() {
@@ -1286,6 +1288,7 @@ impl Inkling2LoopEngine {
                     Some(ad) => ad.meta_digest()?,
                     None => 0u64,
                 };
+                let scale_tag = format!("exl3-scales{block_tag}");
                 let fp_fields: &[&[u8]] = &[
                     arch_tag.as_bytes(),
                     &cfg.config_digest.to_le_bytes(),
@@ -1294,7 +1297,7 @@ impl Inkling2LoopEngine {
                     &raw_after_embed.to_le_bytes(),
                     &lora_meta.to_le_bytes(),
                     &[opts.pack_dense_q4 as u8, opts.pack_head_q4 as u8],
-                    b"exl3-scales",
+                    scale_tag.as_bytes(),
                 ];
                 let fp = compute_weight_fingerprint(if tiered_exl3 {
                     fp_fields
@@ -1324,7 +1327,7 @@ impl Inkling2LoopEngine {
         };
 
         let mut exl3_scales = if tiered_exl3 {
-            Some(Exl3HostScales::alloc(ctx, cfg.num_layers * cfg.num_experts, cfg.hidden, cfg.inter)?)
+            Some(Exl3HostScales::alloc(ctx, cfg.num_layers * cfg.num_experts, cfg.hidden, routed_inter)?)
         } else {
             None
         };
@@ -1673,11 +1676,18 @@ impl Inkling2LoopEngine {
             // shard identities are included separately in the weight and prefix fingerprints.
             if let Some(scales) = &mut exl3_scales {
                 let digest = idx.raw_read_digest();
-                for layer in 0..cfg.num_layers {
-                    for expert in 0..cfg.num_experts {
-                        scales.load_expert_from_safetensors(
-                            &idx, "model.llm.", layer, expert, layer * cfg.num_experts + expert,
-                        )?;
+                if let Some(map) = &block_map {
+                    let mut scratch = vec![0; map.orig_inter * 2];
+                    for sc in 0..NUM_SCALES {
+                        load_block_scale_slab(&idx, map, sc, scales.ram_slice_mut(sc), &mut scratch)?;
+                    }
+                } else {
+                    for layer in 0..cfg.num_layers {
+                        for expert in 0..cfg.num_experts {
+                            scales.load_expert_from_safetensors(
+                                &idx, "model.llm.", layer, expert, layer * cfg.num_experts + expert,
+                            )?;
+                        }
                     }
                 }
                 idx.set_raw_read_digest(digest);
@@ -2114,7 +2124,9 @@ impl Inkling2LoopEngine {
             ..LoadSummary::default()
         };
         let moe_backend = if let Some((scales, pack)) = exl3_scales.zip(pack) {
-            let mut moe = Inkling2Exl3Moe::open(ctx, &stream, &pack_path, &pack, &cfg, opts, max_rows, scales)?;
+            let mut moe = Inkling2Exl3Moe::open(
+                ctx, &stream, &pack_path, &pack, &cfg, opts, max_rows, scales, block_map.as_ref(),
+            )?;
             let (prewarm_vram, prewarm_ram, prewarm_secs) = moe.prewarm(&stream, opts)?;
             let (vh, vc) = moe.pool.vram_hot_cold_slots();
             let (rh, rc) = moe.pool.ram_hot_cold_slots();
@@ -2252,6 +2264,7 @@ impl Inkling2LoopEngine {
                         let meta = fs::File::from(fd.try_clone_to_owned()?).metadata()?;
                         let mut tag = format!("exl3-mcg:{}:{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(),
                             meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec());
+                        tag.push_str(&block_tag);
                         let ph = moe.pool.catalog.pruned_mask_hash();
                         if ph != 0 {
                             tag.push_str(&format!(":reap={ph:016x}"));
@@ -4867,7 +4880,7 @@ impl Inkling2LoopEngine {
     }
 
     fn reap_calibration_active(&self) -> bool {
-        matches!(&self.moe_backend, Inkling2MoeBackend::TieredExl3(moe) if moe.reap_profile.is_some())
+        matches!(&self.moe_backend, Inkling2MoeBackend::TieredExl3(moe) if moe.reap_active())
     }
 
     /// Prefill `prompt` leveraging live GPU state, Host-RAM snapshots, and optional NVMe disk
@@ -6070,6 +6083,20 @@ impl InferenceEngine for Inkling2LoopEngine {
         match &self.moe_backend {
             Inkling2MoeBackend::ResidentNvfp4 { .. } => &[],
             Inkling2MoeBackend::TieredExl3(moe) => &moe.pool.expert_hits,
+        }
+    }
+
+    fn set_reap_trace_dir(&mut self, dir: Option<&Path>) -> Result<(), Box<dyn Error>> {
+        match &mut self.moe_backend {
+            Inkling2MoeBackend::TieredExl3(moe) if !self.cfg.has_loop() => {
+                if let Some(dir) = dir {
+                    fs::create_dir_all(dir)?;
+                }
+                moe.reap_trace_dir = dir.map(Path::to_owned);
+                Ok(())
+            }
+            _ if dir.is_none() => Ok(()),
+            _ => Err("REAP traces require non-looped Inkling-2 with a tiered EXL3 pack".into()),
         }
     }
 

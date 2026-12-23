@@ -1,4 +1,4 @@
-//! CPU reference for EXL3 tile decoding, FWHT128 and SwiGLU.
+//! CPU reference for EXL3 tile decoding, FWHT128 and expert activations.
 //!
 //! exllamav3 packs each 16x16 tile as a ring of `4*k2` little-endian u32s, MSB first per word.
 //! At Q2.5, 40 i16s make 20 u32s. The 256 weights append 2, 3, 2, 3, ... bits (mask 0xAAAA).
@@ -250,6 +250,34 @@ pub fn reference_exl3_matvec(
     reference_exl3_matvec_cb(x, trellis, k2, suh_f16, svh_f16, k_dim, n_dim, Exl3Codebook::Mcg)
 }
 
+/// Two-matrix ReLU² expert. Mask padding before the down projection mixes each FWHT block.
+#[allow(clippy::too_many_arguments)]
+pub fn reference_exl3_relu2_expert_cb(
+    x: &[f32],
+    up_t: &[u8],
+    down_t: &[u8],
+    k2_u: usize,
+    k2_d: usize,
+    suh_u: &[u16],
+    svh_u: &[u16],
+    suh_d: &[u16],
+    svh_d: &[u16],
+    dims: usize,
+    inter: usize,
+    logical_inter: Option<usize>,
+    cb: Exl3Codebook,
+) -> Vec<f32> {
+    let logical = logical_inter.unwrap_or(inter);
+    assert!((1..=inter).contains(&logical));
+    let mut act = reference_exl3_matvec_cb(x, up_t, k2_u, suh_u, svh_u, dims, inter, cb);
+    for v in &mut act[..logical] {
+        let u = v.max(0.0);
+        *v = u * u;
+    }
+    act[logical..].fill(0.0);
+    reference_exl3_matvec_cb(&act, down_t, k2_d, suh_d, svh_d, inter, dims, cb)
+}
+
 /// Reference complete EXL3 SwiGLU expert MLP (`down(swiglu(gate(x), up(x)))`) for any codebook.
 #[allow(clippy::too_many_arguments)]
 pub fn reference_exl3_expert_mlp_cb(
@@ -472,6 +500,99 @@ fn exl3_ref_exact_block_slicing() {
                 );
                 assert_eq!(got, expected, "n={n} k2={k2} cb={cb:?}");
                 assert!(got.iter().any(|&v| v != 0.));
+            }
+        }
+    }
+}
+
+#[test]
+fn exl3_ref_exact_block_slicing_relu2_and_situ() {
+    use Exl3Codebook::{Mcg, Mul1};
+
+    fn situ(g: f32, u: f32) -> f32 {
+        let gc = 4.0 * (g / 4.0).tanh();
+        let uc = 25.0 * (u / 25.0).tanh();
+        let sigmoid = 1.0 / (1.0 + (-g).exp());
+        (gc * sigmoid) * uc
+    }
+    // A capped sigmoid would leave a much larger negative tail.
+    assert!((situ(-12.0, 50.0) + 0.00058939).abs() < 1e-6);
+
+    let mut seed = 123456789u32;
+    let mut rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let d = 128;
+    for (cb, n, logical, widths, masks) in [
+        (Mul1, 1920, 1856, &[4, 5, 6, 7, 8, 10][..], &[0x4000u32, 0x5555, 0x2aaa, 0x3fff][..]),
+        (Mcg, 2304, 2304, &[4, 6][..], &[0x20001, 0x0aaaa, 0x1555b][..]),
+    ] {
+        for &k2 in widths {
+            let [gate, up, down] = std::array::from_fn(|_| {
+                (0..d * n / 16 * k2).map(|_| rand() as u8).collect::<Vec<_>>()
+            });
+            let x: Vec<_> = (0..d).map(|_| rand() as i32 as f32 / i32::MAX as f32).collect();
+            let [sg, su, vg, mut vu, sd, vd] = [d, d, n, n, n, d].map(|len| {
+                (0..len).map(|_| 0x3800 | (rand() as u16 & 0x83ff)).collect::<Vec<_>>()
+            });
+            // Keep nonzero source padding to test logical_inter independently of the sliced scales.
+            let u = reference_exl3_matvec_cb(&x, &up, k2, &su, &vu, d, n, cb);
+            let g = if cb == Mcg {
+                reference_exl3_matvec_cb(&x, &gate, k2, &sg, &vg, d, n, cb)
+            } else {
+                Vec::new()
+            };
+            let padded_vu = vu.clone();
+            vu[logical..].fill(0);
+            for &mask in masks {
+                let kept = mask.count_ones() as usize * 128;
+                let slice = |scale: &[u16]| {
+                    let raw: Vec<_> = scale.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    slice_exl3_scale_blocks(&raw, n, mask).chunks_exact(2)
+                        .map(|v| u16::from_le_bytes([v[0], v[1]])).collect::<Vec<_>>()
+                };
+                let mut act = vec![0.0; n];
+                for i in 0..logical {
+                    if mask & (1 << (i / 128)) != 0 {
+                        act[i] = match cb {
+                            Mul1 => u[i].max(0.0).powi(2),
+                            Mcg => situ(g[i], u[i]),
+                        };
+                    }
+                }
+                let expected = reference_exl3_matvec_cb(&act, &down, k2, &sd, &vd, n, d, cb);
+                let slim_up = slice_exl3_trellis_blocks(&up, d, n, k2, mask, false);
+                let slim_down = slice_exl3_trellis_blocks(&down, d, n, k2, mask, true);
+                let got = match cb {
+                    Mul1 => {
+                        let mut full_sd = sd.clone();
+                        for (b, block) in full_sd.chunks_exact_mut(128).enumerate() {
+                            if mask & (1 << b) == 0 {
+                                block.fill(0);
+                            }
+                        }
+                        assert_eq!(reference_exl3_relu2_expert_cb(
+                            &x, &up, &down, k2, k2, &su, &padded_vu, &full_sd, &vd,
+                            d, n, Some(logical), cb,
+                        ), expected);
+                        reference_exl3_relu2_expert_cb(
+                            &x, &slim_up, &slim_down, k2, k2, &su, &slice(&vu), &slice(&sd), &vd,
+                            d, kept, None, cb,
+                        )
+                    }
+                    Mcg => {
+                        let slim_gate = slice_exl3_trellis_blocks(&gate, d, n, k2, mask, false);
+                        let g = reference_exl3_matvec_cb(&x, &slim_gate, k2, &sg, &slice(&vg), d, kept, cb);
+                        let u = reference_exl3_matvec_cb(&x, &slim_up, k2, &su, &slice(&vu), d, kept, cb);
+                        let act: Vec<_> = g.into_iter().zip(u).map(|(g, u)| situ(g, u)).collect();
+                        reference_exl3_matvec_cb(&act, &slim_down, k2, &slice(&sd), &vd, kept, d, cb)
+                    }
+                };
+                assert_eq!(got, expected, "cb={cb:?} k2={k2} mask={mask:#x}");
+                assert!(got.iter().all(|v| v.is_finite()) && got.iter().any(|&v| v != 0.0));
             }
         }
     }

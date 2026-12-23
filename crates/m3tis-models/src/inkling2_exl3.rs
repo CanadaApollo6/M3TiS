@@ -3,7 +3,7 @@
 use crate::engine::LoadOptions;
 use crate::glm53::{ForwardOpts, read_mem_available_gib};
 use crate::inkling2::Inkling2Config;
-use crate::pack_identity::{INDEX, check_meta, check_sample, check_shards};
+use crate::pack_identity::{INDEX, check_meta_for_layout, check_sample, check_shards};
 use m3tis_cache::scales::{Exl3HostScales, Exl3ScaleBank, NUM_SCALES, PF_SCALE_SLOTS};
 use m3tis_cache::{PF_STAGE_SLOTS, PF_WAVE_SLOTS, PoolStats, TieredExpertPool};
 use m3tis_cuda::exl3::{
@@ -11,12 +11,12 @@ use m3tis_cuda::exl3::{
 };
 use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
-use m3tis_format::PackCatalog;
+use m3tis_format::{Exl3BlockMap, PackCatalog};
 use m3tis_format::json::{JsonVal, parse_json};
 use m3tis_format::reap::ReapProfile;
 use m3tis_format::safetensors::SafetensorsIndex;
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAX_DEMAND_KEYS: usize = 64;
@@ -47,6 +47,7 @@ pub(crate) struct Inkling2Exl3Moe {
     fwd_opts: ForwardOpts,
     stats_base: PoolStats,
     pub(crate) reap_profile: Option<ReapProfile>,
+    pub(crate) reap_trace_dir: Option<PathBuf>,
 }
 
 impl Inkling2Exl3Moe {
@@ -60,12 +61,14 @@ impl Inkling2Exl3Moe {
         opts: &LoadOptions,
         max_rows: usize,
         host_scales: Exl3HostScales,
+        block_map: Option<&Exl3BlockMap>,
     ) -> Result<Self, Box<dyn Error>> {
+        let routed_inter = block_map.map_or(cfg.inter, |m| m.kept_inter);
         let exl3 = Exl3MoeKernels::load(ctx)?;
         let router_remap = RouterRemapKernels::load(ctx)?;
         let slots = cfg.top_k + 1;
-        let exl3_sc = Exl3MoeScratch::alloc(ctx, DECODE_ROWS, slots, cfg.hidden, cfg.inter, 4)?;
-        let pf = PrefillScratch::alloc(ctx, cfg)?;
+        let exl3_sc = Exl3MoeScratch::alloc(ctx, DECODE_ROWS, slots, cfg.hidden, routed_inter, 4)?;
+        let pf = PrefillScratch::alloc(ctx, cfg, routed_inter)?;
         let d_picks = ctx.alloc_device(max_rows * slots * 4)?;
         let d_wts = ctx.alloc_device(max_rows * slots * 4)?;
         let d_mapped = ctx.alloc_device(DECODE_ROWS * slots * 4)?;
@@ -112,6 +115,11 @@ impl Inkling2Exl3Moe {
             MAX_DEMAND_KEYS,
         )?;
         pool.catalog.require_exl3()?;
+        // The pool reopens the pack after the (potentially long) scale load.
+        let blocks = Exl3BlockMap::for_pack(pack_path, &pool.catalog, cfg.hidden, cfg.inter)?;
+        if pool.catalog.entries != pack.entries || blocks.as_ref() != block_map {
+            return Err("Inkling-2 pack layout or block masks changed during load".into());
+        }
         let scales = host_scales.with_vram(ctx, pool.vram_slots())?;
         let (vram_ptrs, _) = pool.build_exl3_slot_tables(ctx, stream, opts.exl3_k2)?;
 
@@ -137,6 +145,7 @@ impl Inkling2Exl3Moe {
             fwd_opts: ForwardOpts::default(),
             stats_base: PoolStats::default(),
             reap_profile: None,
+            reap_trace_dir: None,
         })
     }
 
@@ -166,6 +175,10 @@ impl Inkling2Exl3Moe {
         crate::engine::pool_stats_delta(self.pool.stats, self.stats_base)
     }
 
+    pub(crate) fn reap_active(&self) -> bool {
+        self.reap_profile.is_some() || self.reap_trace_dir.is_some()
+    }
+
     pub(crate) fn reset_stats(&mut self) {
         self.stats_base = self.pool.stats;
     }
@@ -191,7 +204,7 @@ impl Inkling2Exl3Moe {
         let base = layer_idx * cfg.num_experts;
         let layer_map = self.pool.dev_map_ptr() + (base * 4) as u64;
         let slots = cfg.top_k + 1;
-        let reap_active = self.reap_profile.is_some();
+        let reap_active = self.reap_profile.is_some() || (!is_decode_step && self.reap_trace_dir.is_some());
         let opts = if !reap_active && is_decode_step && rows <= DECODE_ROWS {
             self.fwd_opts
         } else {
@@ -209,6 +222,18 @@ impl Inkling2Exl3Moe {
         )?;
         if rows > DECODE_ROWS || reap_active {
             self.read_routes(stream, rows * slots, true)?;
+            if !is_decode_step && let Some(dir) = &self.reap_trace_dir {
+                let mut hidden = vec![0u16; rows * cfg.hidden];
+                unsafe { stream.dtoh_async(hidden.as_mut_ptr().cast(), input, hidden.len() * 2)? };
+                stream.synchronize()?;
+                // Streaming prefill consumes d_wts directly, including route_scale. Only
+                // budgeted decode with skipped experts uses d_wts_renorm.
+                write_prefill_trace(
+                    dir, layer_idx, cfg.hidden, cfg.top_k, &hidden,
+                    &self.h_picks.as_i32_mut()[..rows * slots],
+                    &self.h_wts.as_f32_mut()[..rows * slots],
+                )?;
+            }
             self.stream_prefill(cfg, stream, base, rows, input)?;
         } else {
             self.read_routes(stream, rows * slots, mass_gate)?;
@@ -442,7 +467,7 @@ impl Inkling2Exl3Moe {
             svh_d,
             experts,
             dims: cfg.hidden,
-            inter: cfg.inter,
+            inter: self.scales.inter,
             swiglu_limit: cfg.gate_softcap,
             up_limit: cfg.up_softcap,
             act_mode: 2,
@@ -581,7 +606,7 @@ pub(crate) fn validate_pack(
     pack_path: &Path,
     pack: &PackCatalog,
     cfg: &Inkling2Config,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Option<Exl3BlockMap>, Box<dyn Error>> {
     pack.require_exl3()?;
     if cfg.hidden % 128 != 0 || cfg.inter % 128 != 0 {
         return Err("Inkling-2 EXL3 expert dimensions must be multiples of 128".into());
@@ -603,6 +628,7 @@ pub(crate) fn validate_pack(
             .into());
         }
     }
+    let blocks = Exl3BlockMap::for_pack(pack_path, pack, cfg.hidden, cfg.inter)?;
     let mut present = 0;
     let mut first_missing = None;
     for e in &pack.entries {
@@ -617,6 +643,7 @@ pub(crate) fn validate_pack(
             }
             let (k, n) = if j == 2 { (cfg.inter, cfg.hidden) } else { (cfg.hidden, cfg.inter) };
             let shape = [k / 16, n / 16, c.k2 as usize * 8];
+            let source_bytes = shape.iter().product::<usize>() * 2;
             let marker = format!("{key}.mcg");
             if !st.tensors.contains_key(&marker) {
                 return Err(format!("missing Inkling-2 MCG codebook marker {marker}").into());
@@ -625,14 +652,14 @@ pub(crate) fn validate_pack(
             let trellis_ok = match st.tensors.get(&trellis) {
                 Some(t) => {
                     present += 1;
-                    t.shape == shape && t.dtype == "I16" && t.nbytes == c.len
+                    t.shape == shape && t.dtype == "I16" && t.nbytes == source_bytes
                 }
                 None => {
                     first_missing.get_or_insert(trellis);
                     true
                 }
             };
-            if !trellis_ok || c.len != shape.iter().product::<usize>() * 2 {
+            if !trellis_ok || (blocks.is_none() && c.len != source_bytes) {
                 return Err(format!("Inkling-2 expert pack geometry disagrees with {key} (k2={})", c.k2).into());
             }
         }
@@ -657,22 +684,76 @@ pub(crate) fn validate_pack(
             )
             .into());
         }
-        let index = index.ok_or_else(|| {
-            format!("Inkling-2 slim bundle needs {}", path.display())
-        })?;
-        let meta = index.get("metadata").unwrap_or(&JsonVal::Null);
-        let at = |e: String| format!("{}: {e}", path.display());
-        check_meta(meta, pack).map_err(at)?;
-        check_sample(meta, pack, pack_path).map_err(at)?;
-        return Ok(());
+        if index.is_none() {
+            return Err(format!("Inkling-2 slim bundle needs {}", path.display()).into());
+        }
     }
 
     if let Some(index) = &index {
         let meta = index.get("metadata").unwrap_or(&JsonVal::Null);
-        if has_pack_identity_meta(meta) {
+        if present == 0 || has_pack_identity_meta(meta) {
             let at = |e: String| format!("{}: {e}", path.display());
-            check_meta(meta, pack).map_err(at)?;
-            check_sample(meta, pack, pack_path).map_err(at)?;
+            // A full-width sidecar must not bypass provenance checks.
+            let sliced = blocks.as_ref().is_some_and(|m| m.kept_inter < m.orig_inter);
+            check_meta_for_layout(meta, pack, sliced).map_err(at)?;
+            if !sliced {
+                check_sample(meta, pack, pack_path).map_err(at)?;
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+fn write_prefill_trace(
+    dir: &Path, layer: usize, hidden: usize, top_k: usize, input: &[u16],
+    picks: &[i32], weights: &[f32],
+) -> std::io::Result<()> {
+    // Drop the unused shared-expert slot at the end of *each* router row.
+    let tags: Vec<_> = picks.chunks_exact(top_k + 1).flat_map(|r| &r[..top_k]).copied().collect();
+    let weights: Vec<_> = weights.chunks_exact(top_k + 1).flat_map(|r| &r[..top_k]).copied().collect();
+    let mut file = std::fs::OpenOptions::new().create(true).append(true)
+        .open(dir.join(format!("layer_{layer:02}.bin")))?;
+    m3tis_format::reap::write_trace_frame(&mut file, layer, hidden, top_k, input, &tags, &weights)
+}
+
+/// Both disk caches must distinguish different masks even when the packed widths match.
+pub(crate) fn block_cache_tag(map: Option<&Exl3BlockMap>) -> String {
+    let Some(map) = map else { return String::new() };
+    let mut hash = crate::prefix_disk::StreamingHasher::new();
+    for &mask in &map.masks {
+        hash.update(&mask.to_le_bytes());
+    }
+    format!(":blocks={}:{}:{:016x}", map.orig_inter, map.kept_inter, hash.finish())
+}
+
+/// The pinned host bank is populated before VRAM slots are allocated. Read only the
+/// intermediate scales through scratch, keeping the original safetensors intact.
+pub(crate) fn load_block_scale_slab(
+    st: &SafetensorsIndex,
+    map: &Exl3BlockMap,
+    sc: usize,
+    slab: &mut [u8],
+    scratch: &mut [u8],
+) -> std::io::Result<()> {
+    let suffix = [
+        "gate_proj.suh", "up_proj.suh", "gate_proj.svh",
+        "up_proj.svh", "down_proj.suh", "down_proj.svh",
+    ][sc];
+    let stride = slab.len() / map.masks.len();
+    for (key, dst) in slab.chunks_exact_mut(stride).enumerate() {
+        let mask = map.mask(key);
+        if mask == 0 {
+            dst.fill(0);
+            continue;
+        }
+        let layer = key / map.experts_per_layer;
+        let expert = key % map.experts_per_layer;
+        let name = format!("model.llm.layers.{layer}.mlp.experts.{expert}.{suffix}");
+        if (2..=4).contains(&sc) {
+            st.read_into(&name, scratch)?;
+            m3tis_format::exl3_ref::copy_exl3_scale_blocks(scratch, map.orig_inter, mask, dst);
+        } else {
+            st.read_into(&name, dst)?;
         }
     }
     Ok(())
@@ -744,7 +825,7 @@ struct PrefillScratch {
 }
 
 impl PrefillScratch {
-    fn alloc(ctx: &Arc<CudaContext>, cfg: &Inkling2Config) -> m3tis_cuda::Result<Self> {
+    fn alloc(ctx: &Arc<CudaContext>, cfg: &Inkling2Config, routed_inter: usize) -> m3tis_cuda::Result<Self> {
         let experts = cfg.num_experts;
         Ok(Self {
             tokens: vec![Vec::new(); experts],
@@ -758,7 +839,7 @@ impl PrefillScratch {
                     PREFILL_PAIRS,
                     PREFILL_TILES,
                     cfg.hidden,
-                    cfg.inter,
+                    routed_inter,
                 )?,
                 seq: 0,
                 pair_row: Vec::with_capacity(PREFILL_PAIRS),
@@ -980,6 +1061,130 @@ mod tests {
     }
 
     #[test]
+    fn real_inkling2_small_cpu_preflight_if_present() -> Result<(), Box<dyn Error>> {
+        let dir = Path::new("/mnt/models/m3tis/Inkling-2-Small-M3TiS-v2");
+        if dir.join("experts.m3tis").is_file() {
+            let arch = crate::engine::preflight_engine_cpu(dir, Path::new(""), &LoadOptions::default())?;
+            assert_eq!(arch, crate::engine::ModelArch::Inkling2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn block_scales_and_cache_identity_follow_each_expert_mask() -> Result<(), Box<dyn Error>> {
+        use m3tis_format::safetensors_write::{SafetensorsShardWriter, TensorMeta};
+        let (dir, _, _, _) = pack_fixture("block-scales");
+        let path = dir.0.join("scales.safetensors");
+        let mut map = Exl3BlockMap {
+            layers: 2, experts_per_layer: 2, orig_inter: 512, kept_inter: 256,
+            masks: vec![0b0011, 0, 0, 0b1010],
+        };
+        let names = [
+            "gate_proj.suh", "up_proj.suh", "gate_proj.svh",
+            "up_proj.svh", "down_proj.suh", "down_proj.svh",
+        ];
+        let mut meta = Vec::new();
+        let mut data = Vec::new();
+        for layer in 0..2 {
+            for (sc, suffix) in names.iter().enumerate() {
+                let n = if (2..=4).contains(&sc) { 512 } else { 128 };
+                meta.push(TensorMeta {
+                    name: format!("model.llm.layers.{layer}.mlp.experts.{layer}.{suffix}"),
+                    dtype: "F16".into(), shape: vec![n], nbytes: n as u64 * 2,
+                });
+                data.push((0..n).flat_map(|i| ((layer * 8192 + sc * 512 + i) as u16).to_le_bytes())
+                    .collect::<Vec<_>>());
+            }
+        }
+        let mut writer = SafetensorsShardWriter::create(&path, &meta, None)?;
+        for bytes in &data {
+            writer.write_tensor_bytes(bytes)?;
+        }
+        writer.finish()?;
+        let original = fs::read(&path)?;
+        let st = SafetensorsIndex::open_file(&path)?;
+        let mut scratch = vec![0; map.orig_inter * 2];
+        for sc in 0..NUM_SCALES {
+            let stride = if (2..=4).contains(&sc) { 512 } else { 256 };
+            let mut slab = vec![0xff; 4 * stride];
+            load_block_scale_slab(&st, &map, sc, &mut slab, &mut scratch)?;
+            assert_eq!(slab[..stride], data[sc][..stride]);
+            assert!(slab[stride..3 * stride].iter().all(|&v| v == 0));
+            let src = &data[NUM_SCALES + sc];
+            let expected = if stride == 512 {
+                [&src[256..512], &src[768..1024]].concat()
+            } else {
+                src.clone()
+            };
+            assert_eq!(&slab[3 * stride..], expected);
+        }
+        assert_eq!(fs::read(&path)?, original);
+        let fingerprint = |blocks: Option<&Exl3BlockMap>| {
+            let tag = block_cache_tag(blocks);
+            crate::weight_cache::compute_weight_fingerprint(&[format!("exl3-scales{tag}").as_bytes()])
+        };
+        let a = fingerprint(Some(&map));
+        assert_ne!(a, fingerprint(None));
+        let prefix = block_cache_tag(Some(&map));
+        map.masks[3] = 0b0101;
+        assert_ne!(a, fingerprint(Some(&map)));
+        assert_ne!(prefix, block_cache_tag(Some(&map)));
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_trace_preserves_scaled_weights_and_drops_each_shared_slot() -> Result<(), Box<dyn Error>> {
+        let (dir, _, _, _) = pack_fixture("trace");
+        write_prefill_trace(&dir.0, 3, 2, 2, &[1, 2, 3, 4],
+            &[7, 4, -1, 5, 9, -1], &[6., 2., 0., 3., 5., 0.])?;
+        write_prefill_trace(&dir.0, 3, 2, 2, &[5, 6], &[3, 4, -1], &[1., 7., 0.])?;
+        let trace = m3tis_format::reap::ReapTrace::read(&fs::read(dir.0.join("layer_03.bin"))?, 3)?;
+        assert_eq!(trace.latent_in, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(trace.tags, [7, 4, 5, 9, 3, 4]);
+        assert_eq!(trace.weights, [6., 2., 3., 5., 1., 7.]);
+        Ok(())
+    }
+
+    #[test]
+    fn block_pack_checks_source_trellises_and_slim_identity() -> Result<(), Box<dyn Error>> {
+        let (dir, cfg, source, mut st) = pack_fixture("blocks");
+        let path = dir.0.join("sliced.m3tis");
+        let two = vec![0x12; 128 * 128 / 4];
+        let three = vec![0x34; 128 * 128 * 3 / 8];
+        PackCatalog::write_v2(&path, 1, 1, &[(0, [(&two, 2), (&three, 3), (&two, 2)])])?;
+        let pack = PackCatalog::open(&path)?;
+        let index = format!(r#"{{
+            "metadata":{{"m3tis_pack_bytes":{},"m3tis_pack_layers":1,"m3tis_pack_experts":1,
+                "m3tis_pack_k2":[4,6,4]}},
+            "weight_map":{{"model.llm.layers.0.mlp.experts.0.gate_proj.mcg":"model.safetensors"}}
+        }}"#, source.file_bytes);
+        fs::write(dir.0.join(INDEX), &index)?;
+        assert!(validate_pack(&dir.0, &st, &path, &pack, &cfg).is_err());
+        let map = Exl3BlockMap {
+            layers: 1, experts_per_layer: 1, orig_inter: 256, kept_inter: 128, masks: vec![2],
+        };
+        map.write(&Exl3BlockMap::path(&path))?;
+        validate_pack(&dir.0, &st, &path, &pack, &cfg)?;
+        fs::write(dir.0.join(INDEX), index.replace("[4,6,4]", "[4,4,4]"))?;
+        assert!(validate_pack(&dir.0, &st, &path, &pack, &cfg).is_err());
+        fs::write(dir.0.join(INDEX), index)?;
+
+        for (j, proj) in ["gate", "up", "down"].iter().enumerate() {
+            let c = source.entries[0].components[j];
+            let (k, n) = if j == 2 { (16, 8) } else { (8, 16) };
+            st.tensors.insert(format!("model.llm.layers.0.mlp.experts.0.{proj}_proj.trellis"), TensorLoc {
+                shard_idx: 0, dtype: "I16".into(), shape: vec![k, n, c.k2 as usize * 8],
+                file_offset: 0, nbytes: c.len,
+            });
+        }
+        validate_pack(&dir.0, &st, &path, &pack, &cfg)?;
+        let down = st.tensors.get_mut("model.llm.layers.0.mlp.experts.0.down_proj.trellis").unwrap();
+        down.nbytes = pack.entries[0].components[2].len;
+        assert!(validate_pack(&dir.0, &st, &path, &pack, &cfg).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn slim_bundle_requires_matching_widths_and_sampled_pack_bytes() {
         let (dir, cfg, pack, st) = pack_fixture("slim-pack");
         let path = dir.0.join("experts.m3tis");
@@ -1012,6 +1217,15 @@ mod tests {
         file.write_all_at(&[1], pack.entries[0].components[2].offset).unwrap();
         let err = validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap_err().to_string();
         assert!(err.contains("content differs") && err.contains("sampled SHA-256"), "{err}");
+
+        // A no-op block map still has the original byte layout and must check the sample.
+        let sidecar = Exl3BlockMap::path(&path);
+        Exl3BlockMap {
+            layers: 1, experts_per_layer: 1, orig_inter: 256, kept_inter: 256, masks: vec![3],
+        }.write(&sidecar).unwrap();
+        let err = validate_pack(&dir.0, &st, &path, &pack, &cfg).unwrap_err().to_string();
+        assert!(err.contains("sampled SHA-256"), "{err}");
+        fs::remove_file(sidecar).unwrap();
 
         // Adding routed trellises (unlisted or listed) must NOT bypass shard-list or digest checks.
         let mut st_full = st;
@@ -1306,7 +1520,7 @@ mod tests {
         };
         let pack = PackCatalog::open(&path).unwrap();
         let mut moe =
-            Inkling2Exl3Moe::open(&ctx, &stream, &path, &pack, &cfg, &opts, ROWS, scales).unwrap();
+            Inkling2Exl3Moe::open(&ctx, &stream, &path, &pack, &cfg, &opts, ROWS, scales, None).unwrap();
 
         let x: Vec<_> = (0..D)
             .map(|i| f32_to_bf16(((i * 73 % 193) as f32 - 96.0) / 64.0))
@@ -1495,7 +1709,7 @@ mod tests {
         };
         let pack = PackCatalog::open(&path).unwrap();
         let mut moe =
-            Inkling2Exl3Moe::open(&ctx, &stream, &path, &pack, &cfg, &opts, ROWS, make_scales())
+            Inkling2Exl3Moe::open(&ctx, &stream, &path, &pack, &cfg, &opts, ROWS, make_scales(), None)
                 .unwrap();
 
         let x: Vec<_> = (0..D)
@@ -1552,6 +1766,7 @@ mod tests {
         moe.forward(&cfg, &stream, &ops, 0, logits.ptr(), 0, input.ptr(), out_plain.ptr(), ROWS, false)
             .unwrap();
         moe.reap_profile = Some(ReapProfile::new(1, E));
+        moe.reap_trace_dir = Some(dir.0.clone());
         moe.forward(&cfg, &stream, &ops, 0, logits.ptr(), 0, input.ptr(), out_reap.ptr(), ROWS, false)
             .unwrap();
         let mut plain_h = vec![0u16; ROWS * D];
@@ -1563,6 +1778,14 @@ mod tests {
         stream.synchronize().unwrap();
         assert_eq!(plain_h, reap_h, "REAP calibration altered prefill output");
 
+        moe.reap_trace_dir = None;
+        let trace = m3tis_format::reap::ReapTrace::read(&fs::read(dir.0.join("layer_00.bin")).unwrap(), 0).unwrap();
+        assert_eq!(trace.latent_in, x_rep);
+        for r in 0..ROWS {
+            let src = r * (K + 1);
+            assert_eq!(trace.tags[r * K..][..K], moe.h_picks.as_i32_mut()[src..][..K]);
+            assert_eq!(trace.weights[r * K..][..K], moe.h_wts.as_f32_mut()[src..][..K]);
+        }
         let prof = moe.reap_profile.take().unwrap();
         assert_eq!(prof.total_tokens, ROWS as u64);
         for e in 0..16 {
@@ -1586,7 +1809,7 @@ mod tests {
         assert_eq!(pruned_pack.live_experts(), 16);
 
         let mut moe_pruned = Inkling2Exl3Moe::open(
-            &ctx, &stream, &pruned_path, &pruned_pack, &cfg, &opts, ROWS, make_scales(),
+            &ctx, &stream, &pruned_path, &pruned_pack, &cfg, &opts, ROWS, make_scales(), None,
         )
         .unwrap();
         let mut bias_h = vec![0.0f32; E];

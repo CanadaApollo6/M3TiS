@@ -32,9 +32,10 @@ use m3tis_cuda::inkling2_ops::Inkling2OpsKernels;
 use m3tis_cuda::linear::LinearKernels;
 use m3tis_cuda::nemotron_h_ops::NemotronHOps;
 use m3tis_cuda::{CudaContext, CudaGraphExec, Stream};
+use m3tis_format::reap::ReapProfile;
 use m3tis_format::safetensors::SafetensorsIndex;
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -61,6 +62,8 @@ pub struct NemotronHEngine {
     decode_graph: Option<CudaGraphExec>,
     graphs_enabled: bool,
     prefix_cache: PrefixCache,
+    reap_trace_dir: Option<PathBuf>,
+    reap_profile: Option<ReapProfile>,
     load_summary: LoadSummary,
     #[cfg(test)]
     fail_on_prefill_chunk: Option<usize>,
@@ -226,6 +229,8 @@ impl NemotronHEngine {
             decode_graph: None,
             graphs_enabled,
             prefix_cache,
+            reap_trace_dir: None,
+            reap_profile: None,
             load_summary,
             #[cfg(test)]
             fail_on_prefill_chunk: None,
@@ -271,6 +276,10 @@ impl NemotronHEngine {
         Ok(())
     }
 
+    fn reap_active(&self) -> bool {
+        self.reap_profile.is_some() || self.reap_trace_dir.is_some()
+    }
+
     fn forward_one_token(&mut self, tok: i32, pos: usize) -> Result<()> {
         if pos >= self.state.max_ctx {
             return Err(format!(
@@ -280,7 +289,7 @@ impl NemotronHEngine {
             .into());
         }
         self.stage_tokens(&[tok])?;
-        if self.graphs_enabled {
+        if self.graphs_enabled && !self.reap_active() {
             self.stream
                 .memset_d32_async(self.scratch.d_ctrl.ptr(), pos as u32, 1)?;
             if self.decode_graph.is_none() {
@@ -297,6 +306,8 @@ impl NemotronHEngine {
                     &self.linear,
                     self.exl3_dense.as_ref(),
                     self.exl3_moe.as_ref(),
+                    None,
+                    None,
                     1,
                     0,
                     true,
@@ -322,6 +333,8 @@ impl NemotronHEngine {
                 &self.linear,
                 self.exl3_dense.as_ref(),
                 self.exl3_moe.as_ref(),
+                None,
+                None,
                 1,
                 pos,
                 false,
@@ -350,7 +363,8 @@ impl NemotronHEngine {
             let chunk = (tokens.len() - off).min(MAX_PREFILL_CHUNK);
             let is_last = off + chunk == tokens.len();
             let pos0 = start_pos + off;
-            if chunk == 1 && is_last {
+            // Even a one-token prefill tail needs a host trace and calibration observation.
+            if chunk == 1 && is_last && !self.reap_active() {
                 self.forward_one_token(tokens[off], pos0)?;
             } else {
                 self.stage_tokens(&tokens[off..off + chunk])?;
@@ -366,6 +380,8 @@ impl NemotronHEngine {
                     &self.linear,
                     self.exl3_dense.as_ref(),
                     self.exl3_moe.as_ref(),
+                    self.reap_trace_dir.as_deref(),
+                    self.reap_profile.as_mut(),
                     chunk,
                     pos0,
                     false,
@@ -379,6 +395,9 @@ impl NemotronHEngine {
             }
         }
         self.stream.synchronize()?;
+        if let Some(profile) = &mut self.reap_profile {
+            profile.add_tokens(tokens.len() as u64);
+        }
         self.state.pos = start_pos + tokens.len();
         self.state.prefix_tokens.truncate(start_pos);
         self.state.prefix_tokens.extend_from_slice(tokens);
@@ -536,6 +555,26 @@ impl InferenceEngine for NemotronHEngine {
         }
     }
 
+    fn set_reap_trace_dir(&mut self, dir: Option<&Path>) -> Result<()> {
+        if let Some(path) = dir {
+            std::fs::create_dir_all(path)?;
+        }
+        self.reap_trace_dir = dir.map(Path::to_owned);
+        Ok(())
+    }
+
+    fn set_reap_calibration(&mut self, enable: bool) -> Result<()> {
+        self.reap_profile = enable.then(|| {
+            ReapProfile::new(self.cfg.num_moe_layers, self.cfg.n_routed_experts)
+                .with_top_k(self.cfg.num_experts_per_tok)
+        });
+        Ok(())
+    }
+
+    fn take_reap_profile(&mut self) -> Option<ReapProfile> {
+        self.reap_profile.take()
+    }
+
     fn think_token_ids(&self) -> Option<(i32, i32)> {
         Some((THINK_OPEN_ID, THINK_CLOSE_ID))
     }
@@ -567,15 +606,20 @@ impl NemotronHEngine {
         on_token: &mut dyn FnMut(i32) -> bool,
     ) -> Result<GenerateResult> {
         let t_pf = Instant::now();
-        let hit = self
-            .prefix_cache
-            .prepare(&self.stream, &self.cfg, &mut self.state, req.prompt_tokens)?;
+        let reap_active = self.reap_active();
+        let hit = if reap_active {
+            self.state.reset(&self.stream)?;
+            prefix_cache::PrefixHit::default()
+        } else {
+            self.prefix_cache
+                .prepare(&self.stream, &self.cfg, &mut self.state, req.prompt_tokens)?
+        };
         if hit.tokens < req.prompt_tokens.len() {
             self.ingest_range(&req.prompt_tokens[hit.tokens..], hit.tokens)?;
         }
         let prefill_secs = t_pf.elapsed().as_secs_f64();
 
-        if self.prefix_cache.enabled() && self.state.pos == req.prompt_tokens.len() {
+        if !reap_active && self.prefix_cache.enabled() && self.state.pos == req.prompt_tokens.len() {
             if let Err(err) = self
                 .prefix_cache
                 .save(&self.stream, &self.cfg, &self.state, hit)
@@ -634,5 +678,122 @@ impl NemotronHEngine {
             spec_stats: SpecDecodeStats::default(),
             finish_reason,
         })
+    }
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::*;
+    use m3tis_format::safetensors_write::{SafetensorsShardWriter, TensorMeta, dtype_nbytes};
+    use std::fs;
+
+    struct Checkpoint(PathBuf);
+
+    impl Drop for Checkpoint {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sliced_checkpoint(tag: &str) -> Result<Checkpoint> {
+        let path = std::env::temp_dir().join(format!("nemotron-sliced-{tag}-{}", std::process::id()));
+        fs::create_dir(&path)?;
+        let dir = Checkpoint(path);
+        fs::write(dir.0.join("config.json"), r#"{
+            "model_type":"nemotron_h","num_hidden_layers":2,"hybrid_override_pattern":"-E",
+            "hidden_size":128,"vocab_size":128,"tie_word_embeddings":true,"intermediate_size":128,
+            "n_routed_experts":1,"num_experts_per_tok":1,"routed_scaling_factor":2.5,
+            "moe_intermediate_size":1024,"n_shared_experts":1,"moe_shared_expert_intermediate_size":3712
+        }"#)?;
+        let mut meta = Vec::new();
+        let mut add = |name: &str, dtype: &str, shape: Vec<usize>| {
+            let nbytes = dtype_nbytes(dtype, &shape).unwrap();
+            meta.push(TensorMeta { name: name.into(), dtype: dtype.into(), shape, nbytes });
+        };
+        add("backbone.embeddings.weight", "BF16", vec![128, 128]);
+        add("backbone.norm_f.weight", "BF16", vec![128]);
+        add("backbone.layers.0.norm.weight", "BF16", vec![128]);
+        add("backbone.layers.0.mixer.up_proj.weight", "BF16", vec![128, 128]);
+        add("backbone.layers.0.mixer.down_proj.weight", "BF16", vec![128, 128]);
+        add("backbone.layers.1.norm.weight", "BF16", vec![128]);
+        add("backbone.layers.1.mixer.gate.weight", "BF16", vec![1, 128]);
+        add("backbone.layers.1.mixer.gate.e_score_correction_bias", "F32", vec![1]);
+        for (name, k, n, k2) in [
+            ("experts.0.up_proj", 128, 1024, 7),
+            ("experts.0.down_proj", 1024, 128, 10),
+            ("shared_experts.up_proj", 128, 3712, 8),
+            ("shared_experts.down_proj", 3712, 128, 8),
+        ] {
+            let p = format!("backbone.layers.1.mixer.{name}");
+            add(&format!("{p}.mul1"), "I32", vec![]);
+            add(&format!("{p}.trellis"), "I16", vec![k / 16, n / 16, k2 * 8]);
+            add(&format!("{p}.suh"), "F16", vec![k]);
+            add(&format!("{p}.svh"), "F16", vec![n]);
+        }
+        let mut writer = SafetensorsShardWriter::create(&dir.0.join("model.safetensors"), &meta, None)?;
+        for t in &meta {
+            let word = match t.dtype.as_str() {
+                "BF16" if !t.name.contains(".mixer.") => 0x3f80u16,
+                "F16" => 0x3000,
+                "I16" => {
+                    let bytes: Vec<_> = (0..t.nbytes as u32)
+                        .map(|i| (i.wrapping_mul(0x9e3779b9) >> 24) as u8).collect();
+                    writer.write_tensor_bytes(&bytes)?;
+                    continue;
+                }
+                _ => 0,
+            };
+            writer.write_tensor_bytes(&word.to_le_bytes().repeat(t.nbytes as usize / 2))?;
+        }
+        writer.finish()?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn sliced_exl3_preserves_shared_width() -> Result<()> {
+        let dir = sliced_checkpoint("cpu")?;
+        let mut cfg = NemotronHEngine::preflight_cpu(&dir.0)?;
+        assert_eq!(cfg.moe_intermediate_size, 1024);
+        assert_eq!(cfg.moe_shared_expert_intermediate_size, 3712);
+        assert_eq!(cfg.num_moe_layers, 1);
+        cfg.moe_intermediate_size = 1856;
+        assert!(weights::validate_cpu_headers(&cfg, &SafetensorsIndex::open_dir(&dir.0)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires GPU"]
+    fn sliced_exl3_reap_prefill_gpu() -> Result<()> {
+        let dir = sliced_checkpoint("gpu")?;
+        let opts = LoadOptions { max_ctx: 128, prefix_cache_slots: 2, ..LoadOptions::default() };
+        let mut engine = NemotronHEngine::load(&CudaContext::new(0)?, &dir.0, &opts)?;
+        let tokens = [3; MAX_PREFILL_CHUNK + 1];
+        let req = GenerateRequest {
+            prompt_tokens: &tokens, vision_spans: &[], max_tokens: 0, max_drafts: 0,
+            conf_threshold: 0.0, temperature: 0.0, top_p: 1.0, min_p: 0.0,
+            seed: 42, fwd_opts: Default::default(),
+        };
+        engine.generate_stream(&req, &mut |_| false)?;
+        let logits = engine.last_logits_host()?;
+        engine.set_reap_calibration(true)?;
+        engine.set_reap_trace_dir(Some(&dir.0))?;
+        for _ in 0..2 {
+            let result = engine.generate_stream(&req, &mut |_| false)?;
+            assert_eq!(result.prefix_cached_tokens, 0);
+            assert_eq!(engine.last_logits_host()?, logits);
+        }
+        engine.set_reap_trace_dir(None)?;
+        let profile = engine.take_reap_profile().unwrap();
+        let rows = 2 * tokens.len();
+        assert_eq!(profile.total_tokens, rows as u64);
+        assert_eq!(profile.stats[0].count, rows as u64);
+        assert!(profile.stats[0].ean_sum > 0.0);
+        assert_eq!(profile.stats[0].weighted_freq_sum, rows as f64 * 2.5);
+        engine.forward_logits(&tokens)?;
+        let trace = m3tis_format::reap::ReapTrace::read(&fs::read(dir.0.join("layer_00.bin"))?, 0)?;
+        assert_eq!(trace.tags, vec![0; rows]);
+        assert_eq!(trace.weights, vec![2.5; rows]);
+        assert_eq!(trace.latent_in, vec![0x3f80; rows * 128]);
+        Ok(())
     }
 }
