@@ -133,7 +133,7 @@ fn print_usage() {
     eprintln!("      [--prefix-cache-slots 4] [--prefix-cache-dir <dir> | --no-prefix-cache-dir] [--prefix-cache-max-gib 8.0]");
     eprintln!("      [--dense-exl3 | --no-dense-exl3] [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0]");
     eprintln!("      [--weight-patch <patch.safetensors>] (run and serve, Qwen3 or GLM-5.3)");
-    eprintln!("      [--ram-gib 28] [--thinking | --no-thinking]");
+    eprintln!("      [--ram-gib 28] [--thinking | --no-thinking] [--thinking-budget <N>] (0 = unlimited)");
     eprintln!("  m3tis acp [stop|status] [--url http://127.0.0.1:8080] [--model <id>] [--preset <p>] [--ark-gdn <dir>] [--dsa-selector native|dosa-plus|auto] [--dsa-min-keys N] [--runtime bash|python|both] [--mode code|ask|yolo] [--no-spawn] [--stop-on-exit] [-- <serve flags...>]");
     eprintln!("  m3tis tool [list|search|schema|call] ...  (MCP control-plane CLI used inside `m3tis acp` sessions)");
     eprintln!("  m3tis pi [setup|launch|status] [--url http://127.0.0.1:8080/v1] [--model glm-5.3-flash] [-- <pi args...>]");
@@ -529,6 +529,7 @@ const KNOWN_CLI_FLAGS: &[&str] = &[
     "--suffixes",
     "--temp",
     "--thinking",
+    "--thinking-budget",
     "--tokens",
     "--tree-verify",
     "--url",
@@ -2817,6 +2818,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
     } else {
         cat.map_or(false, |c| c.default_thinking)
     };
+    let thinking_budget = parse_flag_checked(args, "--thinking-budget", 0usize)?;
     let drafter_dir = if solospec_dir.is_some() {
         None
     } else {
@@ -3030,6 +3032,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         max_drafts: eff_max_drafts,
         draft_conf: eff_draft_conf,
         default_thinking,
+        default_thinking_budget: (thinking_budget > 0).then_some(thinking_budget),
     };
     server::run_server(engine.as_mut(), &tokenizer, &srv_cfg)
 }
@@ -3287,6 +3290,8 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let preflight_target: m3tis_acp::PreflightTargetFn =
         std::sync::Arc::new(|dir: &Path, serve_args: &[String]| {
             let (kv_offload_mib, kv_offload_dir) = parse_kv_offload(serve_args)
+                .map_err(|e| format!("model preflight failed: {e}"))?;
+            let _ = parse_flag_checked(serve_args, "--thinking-budget", 0usize)
                 .map_err(|e| format!("model preflight failed: {e}"))?;
             let drafter =
                 DrafterChoice::from_args(serve_args, m3tis_models::qwen4_exp::mtp_enabled())
@@ -3664,7 +3669,7 @@ mod tests {
     #[test]
     fn parse_flag_checked_rejects_missing_and_tuning_flag_values() {
         let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
-        for bad_opt in ["--thinking", "--dense-q3", "--no-tree-verify", "--no-adaptive-draft"] {
+        for bad_opt in ["--thinking", "--thinking-budget", "--dense-q3", "--no-tree-verify", "--no-adaptive-draft"] {
             let err = parse_flag_checked::<String>(&s(&["--prompt", "hi", "--suffixes", bad_opt]), "--suffixes", String::new())
                 .unwrap_err();
             assert!(err.to_string().contains("missing value"), "expected missing value for {bad_opt}, got: {err}");

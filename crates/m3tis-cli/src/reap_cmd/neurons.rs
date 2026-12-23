@@ -163,12 +163,14 @@ usage: m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0
        [--arch mistral5|ernie55|deepseek_v4] [--out-format auto|mxfp4|mxfp8]
        [--widths 256,512,...,<H>] [--min-width <first width>]
        [--max-refit-width 2048] [--alpha 0.5] [--gptq-damp 0.5] [--min-cal-toks 32]
-       [--control-weight <f>] [--control-ids <csv>] [--tokens-file <path>]
+       [--control-weight <f>] [--control-window <N>] [--control-ids <csv>] [--tokens-file <path>]
        [--no-gptq] [--delete-only] [--no-rel-norm] [--skip-layers <a,b..c>] [--force]
        --eval-holdout reports odd-route error after even-route fitting at production widths.
        --eval-holdout-only also allocates widths on even routes and writes no pack.
        --control-weight defaults to 1.0. Higher values give control tokens more weight in
        scoring and refitting and require <traces_dir>/tokens.u32 or --tokens-file.
+       --control-window ramps the weight up over the N tokens before each control token.
+       It defaults to 0 and requires --control-weight above 1 when enabled.
        --control-ids overrides the Mistral 5 Tekken defaults or the special and control
        tokens in tokenizer.json with a comma-separated list of unsigned 32-bit IDs.
        Target mean width across traced layers is H*(1-ratio), where H is the uncompacted
@@ -196,6 +198,7 @@ struct Args {
     min: Option<usize>,
     opts: RefitOptions,
     control_weight: f64,
+    control_window: usize,
     control_ids: Option<BTreeSet<u32>>,
     tokens_file: Option<PathBuf>,
     no_rel_norm: bool,
@@ -247,6 +250,7 @@ impl Args {
                 "--alpha" => a.opts.alpha = value()?.parse()?,
                 "--gptq-damp" => a.opts.gptq_damp = value()?.parse()?,
                 "--control-weight" => a.control_weight = parse_control_weight(value()?)?,
+                "--control-window" => a.control_window = value()?.parse()?,
                 "--control-ids" => a.control_ids = Some(parse_control_ids(value()?)?),
                 "--tokens-file" => a.tokens_file = Some(parse_tokens_file(value()?)?),
                 "--no-gptq" => a.opts.do_gptq = false,
@@ -287,6 +291,9 @@ impl Args {
         {
             return Err("--alpha and --gptq-damp must be finite and nonnegative".into());
         }
+        if a.control_weight == 1.0 && a.control_window > 0 {
+            return Err("--control-window > 0 requires --control-weight > 1.0".into());
+        }
         if a.control_weight == 1.0 && (a.control_ids.is_some() || a.tokens_file.is_some()) {
             return Err("--control-ids and --tokens-file require --control-weight > 1.0".into());
         }
@@ -321,9 +328,13 @@ impl Args {
         {
             return Err("output aliases the control-token file".into());
         }
-        load_gate_scales(path, self.control_weight, self.control_ids.as_ref(), || {
-            default_control_ids(ckpt, arch)
-        })
+        load_gate_scales(
+            path,
+            self.control_weight,
+            self.control_window,
+            self.control_ids.as_ref(),
+            || default_control_ids(ckpt, arch),
+        )
         .map(Some)
     }
 
@@ -394,6 +405,7 @@ pub(super) fn parse_tokens_file(path: &str) -> Result<PathBuf> {
 pub(super) fn load_gate_scales(
     path: &Path,
     control_weight: f64,
+    control_window: usize,
     control_ids: Option<&BTreeSet<u32>>,
     default_ids: impl FnOnce() -> Result<BTreeSet<u32>>,
 ) -> Result<Vec<f32>> {
@@ -425,15 +437,25 @@ pub(super) fn load_gate_scales(
         return Err("--control-weight is too large for f32 gate scaling".into());
     }
     let mut matched = 0usize;
-    let mut scales = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
+    let mut windowed = 0usize;
+    let mut scales = vec![1.0; bytes.len() / 4];
+    // The nearest following control gives the maximum ramp weight, even in overlapping windows.
+    let mut remaining = 0usize;
+    for (gate, chunk) in scales.iter_mut().zip(bytes.chunks_exact(4)).rev() {
         let token = u32::from_le_bytes(chunk.try_into().unwrap());
         if ids.contains(&token) {
             matched += 1;
-            scales.push(scale);
+            *gate = scale;
+            remaining = control_window;
+        } else if remaining > 0 {
+            let weight =
+                1.0 + (control_weight - 1.0) * remaining as f64 / (control_window as f64 + 1.0);
+            *gate = weight.sqrt() as f32;
+            remaining -= 1;
         } else {
-            scales.push(1.0);
+            continue;
         }
+        windowed += 1;
     }
     let ids = ids.iter().map(|&id| id as usize).collect::<Vec<_>>();
     println!(
@@ -442,6 +464,11 @@ pub(super) fn load_gate_scales(
         scales.len(),
         super::format_layer_ranges(&ids)
     );
+    if control_window > 0 {
+        println!(
+            "REAP++: {matched} control tokens, {windowed} total windowed tokens (window {control_window}, including controls)"
+        );
+    }
     if matched == 0 {
         eprintln!(
             "REAP++: warning: --control-weight {} matched 0/{} tokens (check --control-ids / --tokens-file)",
@@ -1269,6 +1296,7 @@ mod tests {
     fn control_flags_cpu() -> Result<()> {
         let a = parse_neurons("")?;
         assert_eq!(a.control_weight, 1.0);
+        assert_eq!(parse_neurons("--control-window 0")?.control_window, 0);
         assert!(a.control_ids.is_none() && a.tokens_file.is_none());
         let a =
             parse_neurons("--control-weight 2.5 --control-ids 35,0,35 --tokens-file custom.u32")?;
@@ -1288,6 +1316,9 @@ mod tests {
             "--control-ids 35",
             "--tokens-file custom.u32",
             "--control-weight 1 --control-ids 35",
+            "--control-window 2",
+            "--control-weight 1 --control-window 2",
+            "--control-weight 4 --control-window -1",
             "--control-weight 1 --tokens-file custom.u32",
             "--control-ids",
             "--control-ids 1,,2",
@@ -1371,6 +1402,29 @@ mod tests {
         fs::hard_link(&path, &a.paths[2])?;
         let err = a.gate_scales(dir, ModelArch::Mistral5).unwrap_err();
         assert!(err.to_string().contains("aliases"));
+        Ok(())
+    }
+
+    #[test]
+    fn control_window_ramp_and_overlap_cpu() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        write_trace_tokens(tmp.path(), &[42, 1, 2, 3, 4, 42, 6, 42, 8])?;
+        let scales = |flags: &str| -> Result<Vec<f32>> {
+            let mut a = parse_neurons(&format!("--control-weight 9 --control-ids 42 {flags}"))?;
+            a.paths[1] = tmp.path().to_owned();
+            Ok(a.gate_scales(tmp.path(), ModelArch::Mistral5)?.unwrap())
+        };
+        let original = [3., 1., 1., 1., 1., 3., 1., 3., 1.];
+        assert_eq!(scales("")?, original);
+        assert_eq!(scales("--control-window 0")?, original);
+        assert_eq!(
+            scales("--control-window 3")?,
+            [9., 1., 3., 5., 7., 9., 7., 9., 1.].map(|w: f64| w.sqrt() as f32)
+        );
+        assert_eq!(
+            scales(&format!("--control-window {}", usize::MAX))?,
+            [3., 3., 3., 3., 3., 3., 3., 3., 1.]
+        );
         Ok(())
     }
 

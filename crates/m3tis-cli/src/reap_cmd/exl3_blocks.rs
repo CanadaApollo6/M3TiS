@@ -27,10 +27,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) const USAGE: &str =
     "usage: m3tis reap prune-exl3 <in.m3tis|nemotron_dir> --out <out.m3tis|out_dir> --keep-inter <K>
        [--ckpt <src_dir>] [--traces-dir <dir>] [--score weight-norm|trace-energy]
-       [--control-weight <f>] [--control-ids <csv>] [--tokens-file <path>]
+       [--control-weight <f>] [--control-window <N>] [--control-ids <csv>] [--tokens-file <path>]
        [--no-refit] [--alpha 0.5] [--min-cal-toks 16] [--force] [--dry-run]
        Control weights above 1 require traces. IDs default to tokenizer.json added tokens
        and token rows default to <traces_dir>/tokens.u32.
+       --control-window ramps the weight up over the N tokens before each control token.
+       It defaults to 0 and requires --control-weight above 1 when enabled.
        --dry-run validates inputs and prints projected sizes without writing or using CUDA.
        With traces, every fifth route per expert is reserved for refit validation and
        reported as holdout 20% (slice and final relative errors).
@@ -43,6 +45,7 @@ struct Args {
     ckpt: PathBuf,
     traces: Option<PathBuf>,
     control_weight: f64,
+    control_window: usize,
     control_ids: Option<BTreeSet<u32>>,
     tokens_file: Option<PathBuf>,
     dry_run: bool,
@@ -73,6 +76,7 @@ impl Args {
             dst: PathBuf::new(),
             traces: None,
             control_weight: 1.0,
+            control_window: 0,
             control_ids: None,
             tokens_file: None,
             dry_run: false,
@@ -100,6 +104,7 @@ impl Args {
                 "--keep-inter" => a.keep = val()?.parse()?,
                 "--traces-dir" => a.traces = Some(val()?.into()),
                 "--control-weight" => a.control_weight = neurons::parse_control_weight(val()?)?,
+                "--control-window" => a.control_window = val()?.parse()?,
                 "--control-ids" => a.control_ids = Some(neurons::parse_control_ids(val()?)?),
                 "--tokens-file" => a.tokens_file = Some(neurons::parse_tokens_file(val()?)?),
                 "--dry-run" => a.dry_run = true,
@@ -130,6 +135,8 @@ impl Args {
                 );
             }
             a.tokens_file.get_or_insert_with(|| dir.join(TRACE_TOKENS));
+        } else if a.control_window > 0 {
+            return Err("--control-window > 0 requires --control-weight > 1.0".into());
         } else if a.control_ids.is_some() || a.tokens_file.is_some() {
             return Err("--control-ids and --tokens-file require --control-weight > 1.0".into());
         }
@@ -1631,9 +1638,13 @@ impl<'a> TraceReader<'a> {
             .tokens_file
             .as_ref()
             .map(|path| {
-                neurons::load_gate_scales(path, a.control_weight, a.control_ids.as_ref(), || {
-                    neurons::tokenizer_control_ids(&a.ckpt)
-                })
+                neurons::load_gate_scales(
+                    path,
+                    a.control_weight,
+                    a.control_window,
+                    a.control_ids.as_ref(),
+                    || neurons::tokenizer_control_ids(&a.ckpt),
+                )
             })
             .transpose()?;
         Ok(Self {
@@ -3691,6 +3702,9 @@ mod tests {
             "--control-weight 0.5 --traces-dir .",
             "--control-weight 2 --traces-dir . --control-ids 1,,2",
             "--control-ids 123 --traces-dir .",
+            "--control-window 2 --traces-dir .",
+            "--control-weight 1 --control-window 2 --traces-dir .",
+            "--control-weight 4 --control-window -1 --traces-dir .",
             "--tokens-file custom.u32 --traces-dir .",
         ] {
             let args = format!("in --out out --keep-inter 256 {flags}");
@@ -3772,6 +3786,25 @@ mod tests {
                 ]
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_control_window_scales_trace_rows() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(
+            tmp.path().join(TRACE_TOKENS),
+            [1u32, 2, 7, 3].map(u32::to_le_bytes).concat(),
+        )?;
+        let args = format!(
+            "in --out out --keep-inter 256 --traces-dir {} --control-weight 7 --control-ids 7 --control-window 2",
+            tmp.path().display()
+        );
+        let a = Args::parse(&args.split_whitespace().map(str::to_owned).collect::<Vec<_>>())?;
+        assert_eq!(
+            TraceReader::new(&a)?.gate_scales.unwrap(),
+            [3., 5., 7., 1.].map(|w: f64| w.sqrt() as f32)
         );
         Ok(())
     }

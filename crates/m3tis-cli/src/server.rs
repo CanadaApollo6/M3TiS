@@ -32,7 +32,7 @@ use m3tis_models::engine::{
     ChatTemplateKind, EngineHealth, GenerateRequest, InferenceEngine, SharedPrefixBatchRequest,
     SharedPrefixBatchResult, MAX_SHARED_PREFIX_BATCH,
 };
-use m3tis_models::glm53::{ForwardOpts, SpecDecodeStats};
+use m3tis_models::glm53::{ForwardOpts, GenerateResult, SpecDecodeStats};
 use m3tis_models::vision::{EncodedImage, VisionEmbedSpan, VisionImageLayout, VisionSpec};
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
@@ -51,6 +51,7 @@ pub struct ServerConfig {
     pub max_drafts: usize,
     pub draft_conf: f64,
     pub default_thinking: bool,
+    pub default_thinking_budget: Option<usize>,
 }
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -426,7 +427,7 @@ trait CoalesceCandidate {
     fn prompt_tokens(&self) -> &[i32];
     fn seq_count(&self) -> usize;
     fn image_fingerprints(&self) -> &[ImageSpanFingerprint];
-    fn has_cache_ops(&self) -> bool {
+    fn requires_single_sequence(&self) -> bool {
         false
     }
 }
@@ -459,8 +460,8 @@ fn coalesce_batch_jobs<T: CoalesceCandidate>(
 
         let compatible = if can_fit
             && new_shared >= 1
-            && !chosen[0].has_cache_ops()
-            && !cand.has_cache_ops()
+            && !chosen[0].requires_single_sequence()
+            && !cand.requires_single_sequence()
         {
             let any_divergent = chosen
                 .iter()
@@ -497,6 +498,164 @@ fn coalesce_batch_jobs<T: CoalesceCandidate>(
     }
 }
 
+struct ThinkingBudget {
+    limit: usize,
+    in_think: bool,
+    open: Option<i32>,
+    close: i32,
+    tool_close: Option<i32>,
+    close_ids: Vec<i32>,
+    turn_ends: [Option<i32>; 3],
+}
+
+impl ThinkingBudget {
+    fn new(
+        limit: usize,
+        template: ChatTemplateKind,
+        tokenizer: &BpeTokenizer,
+        prompt: &[i32],
+    ) -> Option<Self> {
+        use ChatTemplateKind::*;
+        let (start, end, forced) = match template {
+            Mistral5 => ("[THINK]", "[/THINK]", "[/THINK]"),
+            ChatMl => ("<think>", "</think>", "\n</think>\n\n"),
+            ChatMlQwen38 | ChatMlQwen4 | Glm5 | NemotronH | DeepseekV41 => {
+                ("<think>", "</think>", "</think>")
+            }
+            Ernie55 => (ernie55::THINK, ernie55::THINK_END, ernie55::THINK_END),
+            Intellect4 => (intellect4::ENVIRONMENT_CLOSE, intellect4::USER_OPEN, "<｜user｜><｜content｜>"),
+            Inkling2 => (
+                "<|content_thinking|>",
+                "<|end_message|>",
+                "<|end_message|><|message_model|><|content_text|>",
+            ),
+            MuseGlimmer | DeepseekV4Unsupported => return None,
+        };
+        let close = tokenizer.token_id(end)?;
+        let close_ids = tokenizer.encode(forced);
+        if !close_ids.contains(&close) || tokenizer.decode(&close_ids, false) != forced {
+            return None;
+        }
+        let (open, in_think, tool_close) = if template == Intellect4 {
+            // After the environment, untagged model output is reasoning.
+            if close_ids != [128004, 128010] {
+                return None;
+            }
+            (None, true, tokenizer.token_id(intellect4::TOOL_OPEN))
+        } else {
+            let open = tokenizer.token_id(start)?;
+            let last = prompt.iter().rev().find(|&&id| id == open || id == close);
+            let tool_close = (template == Ernie55)
+                .then(|| tokenizer.token_id(ernie55::CALL))
+                .flatten();
+            (Some(open), last == Some(&open), tool_close)
+        };
+        // Some engines deliver the terminal token to the callback before reporting EOS.
+        let turn_ends = match template {
+            Mistral5 => [tokenizer.token_id("</s>").or(Some(2)), None, None],
+            Intellect4 | DeepseekV41 => [Some(1), tokenizer.token_id(intellect4::RETURN), None],
+            Inkling2 => [tokenizer.token_id("<|content_model_end_sampling|>"), None, None],
+            Glm5 => ["<|endoftext|>", "<|user|>", "<|observation|>"].map(|s| tokenizer.token_id(s)),
+            Ernie55 | NemotronH => ControlIds::for_template(template, tokenizer)?.turn_ends,
+            _ => [tokenizer.token_id("<|im_end|>"), tokenizer.token_id("<|endoftext|>"), None],
+        };
+        Some(Self { limit, in_think, open, close, tool_close, close_ids, turn_ends })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputToken {
+    choice: usize,
+    id: i32,
+    forced: bool,
+}
+
+impl OutputToken {
+    fn generated(choice: usize, id: i32) -> Self {
+        Self { choice, id, forced: false }
+    }
+}
+
+fn generate_single(
+    engine: &mut dyn InferenceEngine,
+    req: &GenerateRequest<'_>,
+    cache_ops: Option<&AkvCacheOps>,
+    budget: Option<ThinkingBudget>,
+    mut send: impl FnMut(OutputToken) -> bool,
+) -> Result<(GenerateResult, usize), Box<dyn Error>> {
+    let Some(mut budget) = budget else {
+        let result = engine
+            .generate_stream_with_cache_ops(req, cache_ops, &mut |id| send(OutputToken::generated(0, id)))?;
+        let prefill = if req.max_tokens == 0 { 0 } else { result.prompt_tokens };
+        return Ok((result, prefill));
+    };
+
+    let prompt_len = req.prompt_tokens.len() - cache_ops.map_or(0, AkvCacheOps::total_dropped);
+    let capacity = req.max_tokens.min(engine.max_ctx().saturating_sub(prompt_len));
+    let mut emitted = Vec::new();
+    let mut think_tokens = 0;
+    let mut budget_hit = false;
+    let mut first = engine.generate_stream_with_cache_ops(req, cache_ops, &mut |id| {
+        if !send(OutputToken::generated(0, id)) {
+            return false;
+        }
+        emitted.push(id);
+        if budget.turn_ends.contains(&Some(id)) {
+            return true;
+        }
+        if id == budget.close || Some(id) == budget.tool_close {
+            budget.in_think = false;
+        } else if Some(id) == budget.open {
+            budget.in_think = true;
+        } else if budget.in_think {
+            think_tokens += 1;
+            budget_hit = think_tokens >= budget.limit
+                && capacity.saturating_sub(emitted.len()) > budget.close_ids.len();
+        }
+        !budget_hit
+    })?;
+    let mut prefill = first.prompt_tokens;
+    if !budget_hit {
+        return Ok((first, prefill));
+    }
+
+    for id in budget.close_ids {
+        if !send(OutputToken { choice: 0, id, forced: true }) {
+            return Ok((first, prefill));
+        }
+        emitted.push(id);
+    }
+    let prompt = [req.prompt_tokens, &emitted].concat();
+    let next = GenerateRequest {
+        prompt_tokens: &prompt,
+        max_tokens: req.max_tokens - emitted.len(),
+        seed: req.seed.wrapping_add(emitted.len() as u64),
+        ..*req
+    };
+    // Drops still refer to the original prefix. Keep the same vision spans and cache semantics.
+    let mut forward = |id| send(OutputToken::generated(0, id));
+    let second = match cache_ops {
+        Some(_) => engine.generate_stream_with_cache_ops(&next, cache_ops, &mut forward)?,
+        None => engine.generate_stream(&next, &mut forward)?,
+    };
+    prefill += second.prompt_tokens.saturating_sub(second.prefix_cached_tokens);
+    emitted.extend(second.generated_tokens);
+    first.generated_tokens = emitted;
+    first.finish_reason = second.finish_reason;
+    first.decode_steps += second.decode_steps;
+    first.prefill_secs += second.prefill_secs;
+    first.decode_secs += second.decode_secs;
+    first.spec_stats.rounds += second.spec_stats.rounds;
+    first.spec_stats.total_drafted += second.spec_stats.total_drafted;
+    first.spec_stats.total_accepted += second.spec_stats.total_accepted;
+    first.spec_stats.tree_b_wins += second.spec_stats.tree_b_wins;
+    first.spec_stats.tree_b_accepted += second.spec_stats.tree_b_accepted;
+    first.spec_stats.draft_secs += second.spec_stats.draft_secs;
+    first.spec_stats.verify_secs += second.spec_stats.verify_secs;
+    first.spec_stats.commit_secs += second.spec_stats.commit_secs;
+    Ok((first, prefill))
+}
+
 struct EngineJob {
     prompt_tokens: Vec<i32>,
     images: Vec<DecodedImage>,
@@ -512,8 +671,9 @@ struct EngineJob {
     seed: u64,
     fwd_opts: ForwardOpts,
     cache_ops: Option<AkvCacheOps>,
+    thinking_budget: Option<ThinkingBudget>,
     choice_cancels: Vec<Arc<AtomicBool>>,
-    tok_tx: Option<SyncSender<(usize, i32)>>,
+    tok_tx: Option<SyncSender<OutputToken>>,
     done_tx: Option<SyncSender<Result<InferDone, String>>>,
 }
 
@@ -527,8 +687,8 @@ impl CoalesceCandidate for EngineJob {
     fn image_fingerprints(&self) -> &[ImageSpanFingerprint] {
         &self.image_fps
     }
-    fn has_cache_ops(&self) -> bool {
-        self.cache_ops.is_some()
+    fn requires_single_sequence(&self) -> bool {
+        self.cache_ops.is_some() || self.thinking_budget.is_some()
     }
 }
 
@@ -1109,6 +1269,13 @@ pub fn run_server(
             }
         });
 
+        meta.run_engine_jobs(engine, job_rx);
+    });
+    Ok(())
+}
+
+impl ServerMeta {
+    fn run_engine_jobs(&self, engine: &mut dyn InferenceEngine, job_rx: mpsc::Receiver<EngineJob>) {
         // Dedicated single GPU/CUDA owner loop on the thread that created the CUDA context.
         // Coalesces concurrent shared-prefix requests into a single lockstep GPU batch while
         // keeping single-user (`active_gen == 1`, `n == 1`) requests on the 0ms-overhead B=1 fast path.
@@ -1127,9 +1294,9 @@ pub fn run_server(
             while let Ok(j) = job_rx.try_recv() {
                 pending.push_back(j);
             }
-            if first.n < MAX_SHARED_PREFIX_BATCH && first.cache_ops.is_none() {
+            if first.n < MAX_SHARED_PREFIX_BATCH && !first.requires_single_sequence() {
                 let deadline = Instant::now() + COALESCE_WAIT;
-                while meta.active_gen.load(Ordering::Acquire) > 1 + pending.len() {
+                while self.active_gen.load(Ordering::Acquire) > 1 + pending.len() {
                     let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                         break;
                     };
@@ -1208,14 +1375,16 @@ pub fn run_server(
                             seed: job.seed,
                             fwd_opts: job.fwd_opts,
                         };
-                        engine.generate_stream_with_cache_ops(
+                        generate_single(
+                            engine,
                             &gen_req,
                             job.cache_ops.as_ref(),
-                            &mut |tok_id| {
+                            job.thinking_budget.take(),
+                            |token| {
                                 send_tok_with_backpressure(
                                     &tok_tx,
                                     cancel,
-                                    (0, tok_id),
+                                    token,
                                     &mut send_timed_out,
                                 )
                             },
@@ -1225,15 +1394,14 @@ pub fn run_server(
                 };
                 drop(tok_tx);
                 let post_stats = engine.pool_stats();
-                if let Ok(mut h) = meta.health.lock() {
+                if let Ok(mut h) = self.health.lock() {
                     *h = engine.health();
                 }
                 let payload = if send_timed_out {
                     Err("stream consumer timed out".to_owned())
                 } else {
                     match res {
-                        Ok(r) => {
-                            let pf_toks = if job.max_tokens == 0 { 0 } else { r.prompt_tokens };
+                        Ok((r, pf_toks)) => {
                             Ok(InferDone {
                                 choices: vec![BatchSeqResult {
                                     executed_steps: r.decode_steps,
@@ -1367,7 +1535,7 @@ pub fn run_server(
                     Err(e) => Err(e),
                 };
 
-                if let Ok(mut h) = meta.health.lock() {
+                if let Ok(mut h) = self.health.lock() {
                     *h = engine.health();
                 }
 
@@ -1377,15 +1545,14 @@ pub fn run_server(
                 }
             }
         }
-    });
-    Ok(())
+    }
 }
 
 struct BatchJobSink {
     prompt_tokens: usize,
     n: usize,
     choice_cancels: Vec<Arc<AtomicBool>>,
-    tok_tx: Option<SyncSender<(usize, i32)>>,
+    tok_tx: Option<SyncSender<OutputToken>>,
     done_tx: Option<SyncSender<Result<InferDone, String>>>,
     choices: Vec<Option<BatchSeqResult>>,
     remaining: usize,
@@ -1415,7 +1582,7 @@ impl CoalescedBatchDispatcher {
                     let ok = send_tok_nonblocking(
                         tok_tx,
                         &sink.choice_cancels[ci],
-                        (ci, token),
+                        OutputToken::generated(ci, token),
                         &mut sink.timed_out,
                     );
                     if sink.timed_out {
@@ -1432,7 +1599,7 @@ impl CoalescedBatchDispatcher {
                     send_tok_with_backpressure(
                         tok_tx,
                         &sink.choice_cancels[ci],
-                        (ci, token),
+                        OutputToken::generated(ci, token),
                         &mut sink.timed_out,
                     )
                 }
@@ -1522,9 +1689,9 @@ impl CoalescedBatchDispatcher {
 }
 
 fn send_tok_nonblocking(
-    tok_tx: &SyncSender<(usize, i32)>,
+    tok_tx: &SyncSender<OutputToken>,
     cancel: &AtomicBool,
-    item: (usize, i32),
+    item: OutputToken,
     send_timed_out: &mut bool,
 ) -> bool {
     if cancel.load(Ordering::Acquire) {
@@ -1541,9 +1708,9 @@ fn send_tok_nonblocking(
 }
 
 fn send_tok_with_backpressure(
-    tok_tx: &SyncSender<(usize, i32)>,
+    tok_tx: &SyncSender<OutputToken>,
     cancel: &AtomicBool,
-    item: (usize, i32),
+    item: OutputToken,
     send_timed_out: &mut bool,
 ) -> bool {
     if cancel.load(Ordering::Acquire) {
@@ -2094,11 +2261,12 @@ fn submit_engine_job(
     min_p: f32,
     seed: u64,
     cache_ops: Option<AkvCacheOps>,
+    thinking_budget: Option<ThinkingBudget>,
     cfg: &ServerConfig,
 ) -> Result<
     Option<(
         Vec<Arc<AtomicBool>>,
-        mpsc::Receiver<(usize, i32)>,
+        mpsc::Receiver<OutputToken>,
         mpsc::Receiver<Result<InferDone, String>>,
     )>,
     Box<dyn Error>,
@@ -2113,7 +2281,7 @@ fn submit_engine_job(
         .collect();
     let choice_cancels: Vec<Arc<AtomicBool>> =
         (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect();
-    let (tok_tx, tok_rx) = mpsc::sync_channel::<(usize, i32)>(TOKEN_CHANNEL_CAP * n.max(1));
+    let (tok_tx, tok_rx) = mpsc::sync_channel::<OutputToken>(TOKEN_CHANNEL_CAP * n.max(1));
     let (done_tx, done_rx) = mpsc::sync_channel::<Result<InferDone, String>>(1);
     let job = EngineJob {
         prompt_tokens,
@@ -2130,6 +2298,7 @@ fn submit_engine_job(
         seed,
         fwd_opts: cfg.fwd_opts,
         cache_ops,
+        thinking_budget,
         choice_cancels: choice_cancels.clone(),
         tok_tx: Some(tok_tx),
         done_tx: Some(done_tx),
@@ -2313,6 +2482,7 @@ fn decode_literals(mut deltas: Vec<StreamDelta>) -> Vec<StreamDelta> {
 /// Per-choice token decoder + stop matcher + reasoning/tool parser shared by both SSE and JSON paths.
 struct ChoiceDecoder {
     dec: StreamDecoder,
+    budget_tags: Option<[i32; 2]>,
     matcher: StopMatcher,
     glm_parser: Option<Glm53StreamParser>,
     ink_parser: Option<Inkling2StreamParser>,
@@ -2346,6 +2516,7 @@ impl ChoiceDecoder {
         let is_nemotron_h = chat_template == ChatTemplateKind::NemotronH;
         Self {
             dec: StreamDecoder::new(),
+            budget_tags: None,
             matcher: StopMatcher::new(stop_seqs),
             ds: (chat_template == ChatTemplateKind::DeepseekV41).then(|| DeepseekV41StreamParser::new(enable_thinking, call_prefix)),
             intellect: (chat_template == ChatTemplateKind::Intellect4).then(|| Intellect4StreamParser::new(tools, call_prefix)),
@@ -2419,6 +2590,15 @@ impl ChoiceDecoder {
                 }
             }
         }
+    }
+
+    fn push_output(&mut self, tokenizer: &BpeTokenizer, token: OutputToken) -> (Vec<StreamDelta>, bool) {
+        // Control parsers flush their decoder; drop any unfinished UTF-8 from the cut reasoning
+        // rather than emitting U+FFFD or bleeding trailing bytes into the answer.
+        if token.forced {
+            self.dec = StreamDecoder::new();
+        }
+        self.push_token(tokenizer, token.id)
     }
 
     fn push_token(&mut self, tokenizer: &BpeTokenizer, tok_id: i32) -> (Vec<StreamDelta>, bool) {
@@ -2579,7 +2759,10 @@ impl ChoiceDecoder {
             return (deltas, hit_stop);
         }
 
-        let piece = self.dec.push(tokenizer, tok_id, self.skip_special_decode);
+        // Text-based parsers need the budget's tags even when marked special in the tokenizer.
+        let skip_special = self.skip_special_decode
+            && !self.budget_tags.is_some_and(|tags| tags.contains(&tok_id));
+        let piece = self.dec.push(tokenizer, tok_id, skip_special);
         if piece.is_empty() {
             return (deltas, false);
         }
@@ -2763,7 +2946,16 @@ fn handle_chat_completions(
         .unwrap_or(default_min_p)
         .clamp(0.0, 1.0) as f32;
     let do_stream = req.get_bool("stream").unwrap_or(false);
-    let (enable_thinking, reasoning_effort) = match resolve_thinking_mode(&req, cfg.default_thinking) {
+    let thinking = resolve_thinking_mode(&req, cfg.default_thinking).and_then(|(enabled, effort)| {
+        let budget = req
+            .get("thinking_budget")
+            .map(|v| parse_exact_usize(v, "thinking_budget"))
+            .transpose()?
+            .or(cfg.default_thinking_budget)
+            .filter(|&n| enabled && n > 0);
+        Ok((enabled, effort, budget))
+    });
+    let (enable_thinking, reasoning_effort, budget) = match thinking {
         Ok(v) => v,
         Err(e) => {
             let msg = format!(
@@ -2975,6 +3167,23 @@ fn handle_chat_completions(
         return Ok(());
     }
 
+    let thinking_budget = budget.and_then(|limit| {
+        let effective = cache_ops.as_ref().map(|ops| ops.apply_to_tokens(&prompt_tokens));
+        let prompt = effective.as_deref().unwrap_or(&prompt_tokens);
+        ThinkingBudget::new(limit, meta.chat_template, tokenizer, prompt)
+    });
+    if thinking_budget.is_some() && n_choices > 1 {
+        write_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            br#"{"error":{"message":"thinking_budget requires n == 1","type":"invalid_request_error"}}"#,
+        )?;
+        return Ok(());
+    }
+    let prompt_thinking = thinking_budget.as_ref().map(|b| b.in_think);
+    let budget_tags = thinking_budget.as_ref().and_then(|b| b.open.map(|open| [open, b.close]));
     let req_seq = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
     let req_id = format!("chatcmpl-m3tis-{req_seq}");
     let call_prefix = format!("call_m3tis_{req_seq}");
@@ -2993,12 +3202,38 @@ fn handle_chat_completions(
         min_p,
         seed,
         cache_ops,
+        thinking_budget,
         cfg,
     )?
     else {
         return Ok(());
     };
 
+    let make_decoder = |c| {
+        let cp = if n_choices == 1 {
+            call_prefix.clone()
+        } else {
+            format!("{call_prefix}_{c}")
+        };
+        let mut decoder = ChoiceDecoder::new(
+            meta.chat_template,
+            tokenizer,
+            prompt_thinking.unwrap_or(enable_thinking),
+            &tools,
+            stop_seqs.clone(),
+            &cp,
+        );
+        decoder.budget_tags = budget_tags;
+        if prompt_thinking == Some(true) {
+            if let Some(parser) = &mut decoder.mistral_parser {
+                parser.push_control_tag(Mistral5ControlTag::ThinkOpen);
+            }
+            if let Some(parser) = &mut decoder.ink_parser {
+                parser.push("<|content_thinking|>");
+            }
+        }
+        decoder
+    };
     if do_stream {
         let _live = crate::live_stats::begin(prompt_len);
         if write_sse_headers(stream).is_err() {
@@ -3021,32 +3256,17 @@ fn handle_chat_completions(
             }
         }
 
-        let mut states: Vec<ChoiceDecoder> = (0..n_choices)
-            .map(|c| {
-                let cp = if n_choices == 1 {
-                    call_prefix.clone()
-                } else {
-                    format!("{call_prefix}_{c}")
-                };
-                ChoiceDecoder::new(
-                    meta.chat_template,
-                    tokenizer,
-                    enable_thinking,
-                    &tools,
-                    stop_seqs.clone(),
-                    &cp,
-                )
-            })
-            .collect();
+        let mut states: Vec<ChoiceDecoder> = (0..n_choices).map(make_decoder).collect();
         let mut write_failed = false;
 
         let mut active_choices = n_choices;
-        for (c, tok_id) in &tok_rx {
+        for token in &tok_rx {
+            let c = token.choice;
             if c >= n_choices || states[c].stopped {
                 continue;
             }
             crate::live_stats::token();
-            let (deltas, hit_stop) = states[c].push_token(tokenizer, tok_id);
+            let (deltas, hit_stop) = states[c].push_output(tokenizer, token);
             for delta in deltas {
                 let chunk = format_sse_delta(&req_id, created, &req_model, c, &delta);
                 if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
@@ -3136,33 +3356,20 @@ fn handle_chat_completions(
             tool_calls: Vec<ParsedToolCall>,
         }
         let mut accs: Vec<JsonChoiceAccum> = (0..n_choices)
-            .map(|c| {
-                let cp = if n_choices == 1 {
-                    call_prefix.clone()
-                } else {
-                    format!("{call_prefix}_{c}")
-                };
-                JsonChoiceAccum {
-                    decoder: ChoiceDecoder::new(
-                        meta.chat_template,
-                        tokenizer,
-                        enable_thinking,
-                        &tools,
-                        stop_seqs.clone(),
-                        &cp,
-                    ),
-                    reasoning: String::new(),
-                    content: String::new(),
-                    tool_calls: Vec::new(),
-                }
+            .map(|c| JsonChoiceAccum {
+                decoder: make_decoder(c),
+                reasoning: String::new(),
+                content: String::new(),
+                tool_calls: Vec::new(),
             })
             .collect();
         let mut active_choices = n_choices;
-        for (c, tok_id) in &tok_rx {
+        for token in &tok_rx {
+            let c = token.choice;
             if c >= n_choices || accs[c].decoder.stopped {
                 continue;
             }
-            let (deltas, hit_stop) = accs[c].decoder.push_token(tokenizer, tok_id);
+            let (deltas, hit_stop) = accs[c].decoder.push_output(tokenizer, token);
             for delta in deltas {
                 match delta {
                     StreamDelta::Reasoning(s) => accs[c].reasoning.push_str(&s),
@@ -3425,6 +3632,7 @@ fn handle_completions(
         min_p,
         seed,
         cache_ops,
+        None,
         cfg,
     )?
     else {
@@ -3468,7 +3676,7 @@ fn handle_completions(
         }
         let mut write_failed = false;
         let mut active_choices = n_choices;
-        for (c, tok_id) in &tok_rx {
+        for OutputToken { choice: c, id: tok_id, .. } in &tok_rx {
             if c >= n_choices || accs[c].stopped {
                 continue;
             }
@@ -3573,7 +3781,7 @@ fn handle_completions(
     }
 
     let mut active_choices = n_choices;
-    for (c, tok_id) in &tok_rx {
+    for OutputToken { choice: c, id: tok_id, .. } in &tok_rx {
         if c >= n_choices || accs[c].stopped {
             continue;
         }
@@ -3784,6 +3992,403 @@ mod tests {
         format_qwen35_messages_segments, format_qwen38_messages_segments,
         format_qwen4_messages_segments,
     };
+    use m3tis_models::{engine::ModelArch, glm53::LoadSummary};
+
+    #[test]
+    fn thinking_budget_replays_prefix_and_reports_one_completion() {
+        for stream in [false, true] {
+            let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[&[34, 100, 101, 101], &[102]]);
+            let response = engine.chat(&format!(r#""stream":{stream},"max_tokens":8"#), Some(2));
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(engine.requests.len(), 2);
+            let (prompt, max, seed) = &engine.requests[0];
+            assert_eq!((*max, *seed), (8, 99));
+            let mut replay = prompt.clone();
+            replay.extend([34, 100, 101, 35]);
+            assert_eq!(engine.requests[1], (replay, 4, 103));
+
+            let body = response.split_once("\r\n\r\n").unwrap().1;
+            let chunks = if stream {
+                assert!(body.ends_with("data: [DONE]\n\n"));
+                body.lines()
+                    .filter_map(|s| s.strip_prefix("data: "))
+                    .take_while(|s| *s != "[DONE]")
+                    .map(|s| parse_json(s.as_bytes()).unwrap())
+                    .collect::<Vec<_>>()
+            } else {
+                vec![parse_json(body.as_bytes()).unwrap()]
+            };
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            for chunk in &chunks {
+                let choice = &chunk.get("choices").unwrap().as_arr().unwrap()[0];
+                let delta = choice.get(if stream { "delta" } else { "message" }).unwrap();
+                reasoning.push_str(delta.get_str("reasoning_content").unwrap_or(""));
+                content.push_str(delta.get_str("content").unwrap_or(""));
+            }
+            assert_eq!((reasoning.as_str(), content.as_str()), ("planx", "Hi"));
+            let last = chunks.last().unwrap();
+            let choice = &last.get("choices").unwrap().as_arr().unwrap()[0];
+            assert_eq!(choice.get_str("finish_reason"), Some("stop"));
+            let usage = last.get("usage").unwrap();
+            assert_eq!(usage.get_i64("prompt_tokens"), Some(prompt.len() as i64));
+            assert_eq!(usage.get_i64("completion_tokens"), Some(5));
+            assert_eq!(usage.get_i64("total_tokens"), Some(prompt.len() as i64 + 5));
+            if !stream {
+                let stats = last.get("m3tis_stats").unwrap();
+                assert_eq!(stats.get_f64("prefill_secs"), Some(3.0));
+                assert_eq!(stats.get_f64("decode_tps"), Some(2.0));
+                assert_eq!(stats.get_f64("tok_per_round"), Some(2.5));
+                assert_eq!(stats.get_i64("prefix_cached_tokens"), Some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn thinking_budget_natural_close_eos_and_insufficient_space_stay_single_pass() {
+        for ids in [&[34, 100, 35, 102][..], &[34, 100, 2], &[100, 101, 102]] {
+            let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[ids]);
+            let response = engine.chat(r#""max_tokens":12"#, Some(2));
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(engine.requests.len(), 1);
+            if ids.contains(&35) {
+                assert!(response.contains(r#""content":"Hi","reasoning_content":"plan""#));
+            }
+        }
+        for max in [4, 5] {
+            let mut engine = ScriptedEngine::new(ModelArch::Qwen35Moe, &[&[100, 101, 101, 101, 101]]);
+            let response = engine.chat(&format!(r#""max_tokens":{max}"#), Some(1));
+            assert!(response.contains(r#""finish_reason":"length""#), "{response}");
+            assert!(response.contains(&format!(r#""completion_tokens":{max}"#)));
+            assert!(response.contains(&format!(r#""reasoning_content":"plan{}""#, "x".repeat(max - 1))));
+            assert_eq!(engine.requests.len(), 1);
+        }
+        let mut engine = ScriptedEngine::new(ModelArch::Qwen4Exp, &[&[100, 41, 102]]);
+        let response = engine.chat(r#""max_tokens":12"#, Some(2));
+        assert!(response.contains(r#""content":"Hi","reasoning_content":"plan""#), "{response}");
+        assert_eq!(engine.requests.len(), 1);
+    }
+
+    #[test]
+    fn thinking_budget_drops_incomplete_utf8_before_injected_controls() {
+        for stream in [false, true] {
+            let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[&[34, 110], &[102]]);
+            let response = engine.chat(&format!(r#""stream":{stream}"#), Some(1));
+            assert_eq!(engine.requests.len(), 2);
+            assert!(response.contains("Hi"), "{response}");
+            assert!(!response.contains(char::REPLACEMENT_CHARACTER), "{response}");
+        }
+    }
+
+    #[test]
+    fn thinking_budget_ernie55_tool_call_closes_reasoning_without_think_end() {
+        // ERNIE-5.5 allows `<ernie:tool_call>` to terminate reasoning without `</ernie:think>`.
+        // Tokens emitted inside the tool call must not trigger a forced `</ernie:think>`.
+        let mut engine = ScriptedEngine::new(
+            ModelArch::Ernie55,
+            &[&[100, 48, 100, 101, 102, 49]],
+        );
+        let response = engine.chat(r#""max_tokens":16"#, Some(2));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(engine.requests.len(), 1);
+    }
+
+    #[test]
+    fn thinking_budget_request_precedence_and_errors() {
+        for field in [r#""thinking_budget":0"#, r#""thinking":false"#, r#""reasoning_effort":"none""#] {
+            let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[&[34, 100, 101, 35, 102]]);
+            let response = engine.chat(field, Some(1));
+            assert_eq!(engine.requests.len(), 1);
+            assert!(response.contains(r#""reasoning_content":"planx""#), "{response}");
+        }
+        for field in ["-1", "1.25", "null", "true", r#""4""#, "9007199254740992"] {
+            let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[]);
+            let response = engine.chat(&format!(r#""thinking_budget":{field}"#), None);
+            assert!(
+                response.starts_with("HTTP/1.1 400") && response.contains("thinking_budget"),
+                "{response}"
+            );
+            assert!(engine.requests.is_empty());
+        }
+        let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[]);
+        let response = engine.chat(r#""n":2"#, Some(2));
+        assert!(response.starts_with("HTTP/1.1 400") && response.contains("thinking_budget requires n == 1"));
+        let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[&[102], &[102]]);
+        let response = engine.chat(r#""n":2,"thinking_budget":0"#, Some(2));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(engine.requests.len(), 2);
+    }
+
+    #[test]
+    fn thinking_budget_template_controls_and_request_override() {
+        for (arch, first, close) in [
+            (ModelArch::Qwen35Moe, &[100][..], &[10, 41, 10, 10][..]),
+            (ModelArch::Qwen4Exp, &[100], &[41]),
+            (ModelArch::Qwen4Moe, &[100], &[41]),
+            (ModelArch::Glm5Next, &[100], &[41]),
+            (ModelArch::NemotronH, &[100], &[41]),
+            (ModelArch::DeepseekV4, &[100], &[41]),
+            (ModelArch::Ernie55, &[100], &[43]),
+            (ModelArch::Inkling2, &[45, 44, 100], &[46, 45, 47]),
+        ] {
+            let mut engine = ScriptedEngine::new(arch, &[first, &[102]]);
+            let response = engine.chat(r#""thinking_budget":1"#, Some(10));
+            assert_eq!(engine.requests.len(), 2, "{arch:?} {response}");
+            let suffix = &engine.requests[1].0[engine.requests[0].0.len()..];
+            assert_eq!(suffix, [first, close].concat(), "{arch:?}");
+            assert!(response.contains(r#""content":"Hi""#), "{arch:?} {response}");
+            assert!(response.contains(r#""reasoning_content":"plan""#), "{arch:?} {response}");
+        }
+    }
+
+    #[test]
+    fn thinking_budget_intellect4_starts_in_reasoning_and_respects_tool_and_user() {
+        for first in [&[100][..], &[100, 128004, 128010, 102], &[100, 128006, 101]] {
+            let mut engine = ScriptedEngine::new(ModelArch::DeepseekV4, &[first, &[102]]);
+            engine.template = ChatTemplateKind::Intellect4;
+            let forced = first.len() == 1;
+            let response = engine.chat(r#""max_tokens":10"#, Some(if forced { 1 } else { 2 }));
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            if forced {
+                assert!(engine.requests[1].0.ends_with(&[100, 128004, 128010]));
+                assert!(response.contains(r#""content":"Hi""#), "{response}");
+            } else {
+                assert_eq!(engine.requests.len(), 1);
+            }
+        }
+    }
+
+    fn budget_request(prompt_tokens: &[i32]) -> GenerateRequest<'_> {
+        GenerateRequest {
+            prompt_tokens,
+            vision_spans: &[],
+            max_tokens: 16,
+            max_drafts: 0,
+            conf_threshold: 0.0,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: u64::MAX,
+            fwd_opts: ForwardOpts::default(),
+        }
+    }
+
+    #[test]
+    fn thinking_budget_open_prompt_context_limit_and_missing_controls() {
+        let tok = budget_tokenizer();
+        let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[&[100, 101], &[102]]);
+        let req = GenerateRequest { max_tokens: 3, ..budget_request(&[34, 35, 34]) };
+        let budget = ThinkingBudget::new(1, engine.template, &tok, req.prompt_tokens);
+        let (result, prefill) = generate_single(&mut engine, &req, None, budget, |_| true).unwrap();
+        assert_eq!(engine.requests[1], (vec![34, 35, 34, 100, 35], 1, 1));
+        assert_eq!(result.generated_tokens, [100, 35, 102]);
+        assert_eq!(result.finish_reason, "length");
+        assert_eq!((result.prompt_tokens, prefill), (3, 6));
+
+        let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[&[100, 101]]);
+        let mut prompt = vec![101; engine.max_ctx() - 2];
+        prompt[0] = 34;
+        let req = budget_request(&prompt);
+        let budget = ThinkingBudget::new(1, engine.template, &tok, &prompt);
+        let (result, _) = generate_single(&mut engine, &req, None, budget, |_| true).unwrap();
+        assert_eq!(result.generated_tokens, [100, 101]);
+        assert_eq!(engine.requests.len(), 1);
+
+        let plain = BpeTokenizer::from_json_bytes(br#"{"model":{"vocab":{"x":0},"merges":[]}}"#).unwrap();
+        assert!(ThinkingBudget::new(1, engine.template, &plain, &[0]).is_none());
+        assert!(ThinkingBudget::new(1, ChatTemplateKind::MuseGlimmer, &tok, &[0]).is_none());
+    }
+
+    #[test]
+    fn thinking_budget_replay_keeps_cache_drops() {
+        let mut engine = ScriptedEngine::new(ModelArch::Qwen4Exp, &[&[100], &[102]]);
+        let response = engine.chat(r#""cache_ops":{"drop_ranges":[[0,1]]}"#, Some(1));
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let mut expected = engine.requests[0].0.clone();
+        expected.extend([100, 41]);
+        assert_eq!(engine.requests[1].0, expected);
+    }
+
+    #[test]
+    fn thinking_budget_disconnected_consumer_cannot_start_pass_two() {
+        let tok = budget_tokenizer();
+        let mut engine = ScriptedEngine::new(ModelArch::Mistral5, &[&[34, 100, 101]]);
+        let req = budget_request(&[100]);
+        let budget = ThinkingBudget::new(2, engine.template, &tok, req.prompt_tokens);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let cancel = AtomicBool::new(false);
+        let mut consumer = Some(rx);
+        let mut timed_out = false;
+        let (result, _) = generate_single(&mut engine, &req, None, budget, |token| {
+            let sent = send_tok_with_backpressure(&tx, &cancel, token, &mut timed_out);
+            drop(consumer.take());
+            sent
+        })
+        .unwrap();
+        assert!(!timed_out);
+        assert_eq!(engine.requests.len(), 1);
+        assert_eq!(result.generated_tokens, [34, 100]);
+        assert_eq!(result.finish_reason, "cancelled");
+    }
+
+    fn budget_tokenizer() -> BpeTokenizer {
+        BpeTokenizer::from_json_bytes(
+            r#"{
+            "model":{"merges":[],"vocab":{"Ċ":10,"plan":100,"x":101,"Hi":102,"Ã":110,"©":111}},
+            "added_tokens":[
+                {"id":2,"content":"</s>","special":true},
+                {"id":34,"content":"[THINK]","special":true},
+                {"id":35,"content":"[/THINK]","special":true},
+                {"id":40,"content":"<think>","special":true},
+                {"id":41,"content":"</think>","special":true},
+                {"id":42,"content":"<ernie:think>","special":true},
+                {"id":43,"content":"</ernie:think>","special":true},
+                {"id":48,"content":"<ernie:tool_call>","special":true},
+                {"id":49,"content":"</ernie:tool_call>","special":true},
+                {"id":44,"content":"<|content_thinking|>","special":true},
+                {"id":45,"content":"<|message_model|>","special":true},
+                {"id":46,"content":"<|end_message|>","special":true},
+                {"id":47,"content":"<|content_text|>","special":true},
+                {"id":128000,"content":"<｜environment｜>","special":true},
+                {"id":128001,"content":"</｜environment｜>","special":true},
+                {"id":128004,"content":"<｜user｜>","special":true},
+                {"id":128006,"content":"<｜tool｜>","special":true},
+                {"id":128010,"content":"<｜content｜>","special":true}
+            ]
+        }"#
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    struct ScriptedEngine {
+        arch: ModelArch,
+        template: ChatTemplateKind,
+        passes: VecDeque<Vec<i32>>,
+        requests: Vec<(Vec<i32>, usize, u64)>,
+    }
+
+    impl ScriptedEngine {
+        fn new(arch: ModelArch, passes: &[&[i32]]) -> Self {
+            Self {
+                arch,
+                template: arch.default_chat_template(),
+                passes: passes.iter().map(|p| p.to_vec()).collect(),
+                requests: Vec::new(),
+            }
+        }
+
+        fn chat(&mut self, fields: &str, default: Option<usize>) -> String {
+            let tok = budget_tokenizer();
+            let cfg = ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                model_name: "test-budget".into(),
+                fwd_opts: ForwardOpts::default(),
+                max_drafts: 0,
+                draft_conf: 0.0,
+                default_thinking: true,
+                default_thinking_budget: default,
+            };
+            let meta = ServerMeta {
+                chat_template: self.template,
+                vision_spec: None,
+                max_ctx: self.max_ctx(),
+                health: Mutex::new(self.health()),
+                active_gen: AtomicUsize::new(0),
+            };
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"seed":99,{fields}}}"#);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::scope(|scope| {
+                let meta = &meta;
+                scope.spawn(move || {
+                    handle_chat_completions(&mut server, body.as_bytes(), meta, &tx, &tok, &cfg).unwrap();
+                });
+                meta.run_engine_jobs(self, rx);
+            });
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        }
+    }
+
+    impl InferenceEngine for ScriptedEngine {
+        fn arch(&self) -> ModelArch {
+            self.arch
+        }
+        fn chat_template(&self) -> ChatTemplateKind {
+            self.template
+        }
+        fn load_summary(&self) -> &LoadSummary {
+            unreachable!()
+        }
+        fn max_ctx(&self) -> usize {
+            1024
+        }
+        fn has_drafter(&self) -> bool {
+            false
+        }
+        fn pool_stats(&self) -> PoolStats {
+            PoolStats::default()
+        }
+        fn expert_hits(&self) -> &[u64] {
+            &[]
+        }
+        fn think_token_ids(&self) -> Option<(i32, i32)> {
+            panic!("use tokenizer controls")
+        }
+        fn health(&self) -> EngineHealth {
+            EngineHealth {
+                arch: self.arch.as_str(),
+                pure_attention: true,
+                drafter: false,
+                vision: false,
+                max_ctx: self.max_ctx(),
+                vram_slots: 0,
+                ram_slots: 0,
+                vram_am_pinned: 0,
+                ram_am_pinned: 0,
+                address_protected_layers: Vec::new(),
+            }
+        }
+        fn generate_stream(
+            &mut self,
+            req: &GenerateRequest<'_>,
+            on_token: &mut dyn FnMut(i32) -> bool,
+        ) -> Result<GenerateResult, Box<dyn Error>> {
+            self.requests.push((req.prompt_tokens.to_vec(), req.max_tokens, req.seed));
+            let pass = self.requests.len();
+            let mut result = GenerateResult {
+                prompt_tokens: req.prompt_tokens.len(),
+                prefix_cached_tokens: pass,
+                prefill_secs: pass as f64,
+                decode_secs: 1.0,
+                spec_stats: SpecDecodeStats {
+                    rounds: 1,
+                    total_drafted: 2,
+                    total_accepted: pass,
+                    ..Default::default()
+                },
+                finish_reason: "stop",
+                ..Default::default()
+            };
+            for id in self.passes.pop_front().expect("unexpected pass").into_iter().take(req.max_tokens) {
+                result.generated_tokens.push(id);
+                result.decode_steps += 1;
+                if !on_token(id) {
+                    result.finish_reason = "cancelled";
+                    break;
+                }
+                if result.generated_tokens.len() == req.max_tokens {
+                    result.finish_reason = "length";
+                }
+            }
+            Ok(result)
+        }
+    }
 
     #[test]
     fn openai_request_parses_tools_thinking_dialects_and_sse_tool_chunks() {
@@ -4209,7 +4814,7 @@ mod tests {
         }));
 
         // Job 0 finishes IMMEDIATELY before Job 1 completes or fails, with wave-isolated pool delta & decode_secs!
-        assert_eq!(tok_rx0.iter().collect::<Vec<_>>(), vec![(0, 111)]);
+        assert_eq!(tok_rx0.iter().collect::<Vec<_>>(), vec![OutputToken::generated(0, 111)]);
         let done0 = done_rx0
             .try_recv()
             .expect("job 0 must complete before job 1")
@@ -4222,7 +4827,7 @@ mod tests {
 
         // A later error in the batch fails ONLY Job 1, never the already-completed Job 0!
         disp.finish_err("simulated batch failure".to_owned());
-        assert_eq!(tok_rx1.iter().collect::<Vec<_>>(), vec![(0, 222)]);
+        assert_eq!(tok_rx1.iter().collect::<Vec<_>>(), vec![OutputToken::generated(0, 222)]);
         let err1 = done_rx1
             .try_recv()
             .expect("job 1 must receive terminal result")
@@ -4307,7 +4912,7 @@ mod tests {
             seq_idx: 1,
             result: &res1,
         }));
-        assert_eq!(tok_rx1.iter().collect::<Vec<_>>(), vec![(0, 99)]);
+        assert_eq!(tok_rx1.iter().collect::<Vec<_>>(), vec![OutputToken::generated(0, 99)]);
         let done1 = done_rx1.try_recv().unwrap().unwrap();
         assert_eq!(done1.prefix_cached_tokens, 12);
         assert_eq!(done1.choices[0].generated_tokens, vec![99]);
@@ -5417,6 +6022,7 @@ mod tests {
             max_drafts: 0,
             draft_conf: 0.0,
             default_thinking: false,
+            default_thinking_budget: None,
         };
 
         let run_http = |pure_attention: bool, req_raw: &str| -> (String, Option<EngineJob>) {
@@ -5459,7 +6065,7 @@ mod tests {
             let worker = std::thread::spawn(move || {
                 if let Ok(mut job) = job_rx.recv_timeout(Duration::from_millis(250)) {
                     if let Some(tx) = job.tok_tx.take() {
-                        let _ = tx.send((0, 8));
+                        let _ = tx.send(OutputToken::generated(0, 8));
                         drop(tx);
                     }
                     if let Some(dtx) = job.done_tx.take() {
