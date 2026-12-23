@@ -1318,6 +1318,14 @@ struct RamLayout {
 
 fn ranked_experts(catalog: &PackCatalog, is_cold: &[bool], pin_first: bool) -> [Vec<usize>; 2] {
     let epl = catalog.experts_per_layer.max(1);
+    // `m3tis pack` initializes `zipf_rank = key` (`0..N`) and synthetic fixtures use `0`.
+    // Only treat `zipf_rank` as a real traffic ranking when it differs from both defaults;
+    // otherwise pin the widest (highest-saliency REAP++) experts first to minimize RAM slab bytes.
+    let has_real_zipf = !catalog
+        .entries
+        .iter()
+        .enumerate()
+        .all(|(k, e)| e.zipf_rank == 0 || e.zipf_rank == k as u32);
     let mut groups = [Vec::new(), Vec::new()];
     for (k, entry) in catalog.entries.iter().enumerate() {
         if !entry.is_pruned() {
@@ -1328,7 +1336,7 @@ fn ranked_experts(catalog: &PackCatalog, is_cold: &[bool], pin_first: bool) -> [
         group.sort_unstable_by_key(|&k| {
             (
                 pin_first && k >= epl,
-                catalog.entries[k].zipf_rank,
+                if has_real_zipf { catalog.entries[k].zipf_rank } else { 0 },
                 std::cmp::Reverse(catalog.entries[k].total_disk_bytes()),
                 (k % epl) as u32,
                 (k / epl) as u32,
@@ -2456,23 +2464,13 @@ impl TieredExpertPool {
             raw_ram_budget
         };
         let layer_lru = layer_decode_width.is_some();
-        let ahead_slots = if bounded || ram_bytes_budget < (4usize << 30) {
+        let default_ahead_slots = if bounded || ram_bytes_budget < (4usize << 30) {
             0
         } else if layer_lru {
             catalog.experts_per_layer
         } else {
             layer_stream::AHEAD_RING_SLOTS
         };
-        // Layer LRU reserves one whole layer. Native MXFP4 also keeps its
-        // streaming buffers within the requested pinned host budget.
-        let staging_bytes = if is_native_mx {
-            ahead_slots * hot_per_exp + pf_stage_bytes
-        } else if layer_lru {
-            ahead_slots * hot_per_exp
-        } else {
-            0
-        };
-        let ram_bytes_budget = ram_bytes_budget.saturating_sub(staging_bytes);
 
         let epl = catalog.experts_per_layer;
         let mut cold_by_layer = vec![0usize; catalog.layers];
@@ -2493,13 +2491,42 @@ impl TieredExpertPool {
         } else {
             slot_mode
         };
-        let slots = budget_expert_slots(
-            &hot_by_layer, &cold_by_layer, hot_per_exp, cold_per_exp,
-            vram_bytes_budget, ram_bytes_budget, budget_mode,
-        );
+        let plan_with = |ahead_slots: usize| -> io::Result<(ExpertSlotBudget, RamLayout)> {
+            // Layer LRU reserves one whole layer. Native MXFP4 also keeps its
+            // streaming buffers within the requested pinned host budget.
+            let staging_bytes = if is_native_mx {
+                ahead_slots * hot_per_exp + pf_stage_bytes
+            } else if layer_lru {
+                ahead_slots * hot_per_exp
+            } else {
+                0
+            };
+            let usable = ram_bytes_budget.saturating_sub(staging_bytes);
+            let slots = budget_expert_slots(
+                &hot_by_layer, &cold_by_layer, hot_per_exp, cold_per_exp,
+                vram_bytes_budget, usable, budget_mode,
+            );
+            let layout = RamLayout::plan(&catalog, &is_cold, cold_strides, &slots, usable, budget_mode)?;
+            Ok((slots, layout))
+        };
+        // Skip allocating the 240-slot NVMe read-ahead ring when all native MX experts
+        // achieve persistent Resident VRAM+RAM coverage without it, reclaiming multi-GiB
+        // of pinned host RAM. Legacy layouts keep the streamer because ordinary demand
+        // can discard VRAM victims without writeback.
+        let (ahead_slots, slots, layout) = if is_native_mx && !bounded && !layer_lru && default_ahead_slots > 0 {
+            let (no_ahead_slots, no_ahead_layout) = plan_with(0)?;
+            if matches!(no_ahead_layout.residency, RamResidency::Resident { .. }) {
+                (0, no_ahead_slots, no_ahead_layout)
+            } else {
+                let (s, l) = plan_with(default_ahead_slots)?;
+                (default_ahead_slots, s, l)
+            }
+        } else {
+            let (s, l) = plan_with(default_ahead_slots)?;
+            (default_ahead_slots, s, l)
+        };
         let (vram_hot_slots, vram_cold_slots) = slots.vram;
         let pin_first = slots.pin_first;
-        let layout = RamLayout::plan(&catalog, &is_cold, cold_strides, &slots, ram_bytes_budget, budget_mode)?;
         let keep_hot_in_ram = slots.keep_hot_in_ram && layout.residency == RamResidency::Legacy;
         let mut ram_cache = MultiBucketRamCache::new(layout, policy);
         let mut ram_hot_slots = 0;
@@ -5678,13 +5705,24 @@ mod tests {
         assert_eq!(layout.residency, RamResidency::Resident { pins: [40, 0] });
         assert_eq!(layout.slab_bytes(), (40 * 4 + 20 * 8 + 32) * unit);
 
-        // Explicit zipf_rank takes priority over size when present.
-        let mut ranked_cat = catalog;
-        for (i, e) in ranked_cat.entries.iter_mut().enumerate() {
+        // Default `m3tis pack` identity ranks (`zipf_rank == key`) still pin largest-first.
+        let mut id_cat = catalog;
+        for (i, e) in id_cat.entries.iter_mut().enumerate() {
             e.zipf_rank = i as u32;
         }
+        let id_layout =
+            RamLayout::plan(&id_cat, &cold, [0; 3], &slots, 360 * unit, SlotMode::LayerWide)
+                .unwrap();
+        assert_eq!(id_layout.residency, RamResidency::Resident { pins: [40, 0] });
+        assert_eq!(id_layout.slab_bytes(), (40 * 4 + 20 * 8 + 32) * unit);
+
+        // Explicit non-identity zipf_rank takes priority over size when present.
+        let mut ranked_cat = id_cat;
+        for (i, e) in ranked_cat.entries.iter_mut().enumerate() {
+            e.zipf_rank = (i as u32).wrapping_add(1) % 100;
+        }
         let ranked = ranked_experts(&ranked_cat, &cold, false);
-        assert_eq!(&ranked[0][..5], &[0, 1, 2, 3, 4]);
+        assert_eq!(&ranked[0][..5], &[99, 0, 1, 2, 3]);
     }
 
     #[test]
