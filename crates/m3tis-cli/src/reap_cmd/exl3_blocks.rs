@@ -29,6 +29,8 @@ pub(super) const USAGE: &str =
        Control weights above 1 require traces. IDs default to tokenizer.json added tokens
        and token rows default to <traces_dir>/tokens.u32.
        --dry-run validates inputs and prints projected sizes without writing or using CUDA.
+       With traces, every fifth route per expert is reserved for refit validation and
+       reported as holdout 20% (slice and final relative errors).
        Only refitting with traces requires CUDA. --ckpt and --force apply to packs.
        Nemotron-H checkpoints require a new or empty output directory.";
 
@@ -156,7 +158,7 @@ fn decode_scale(bytes: &[u8], tensor: &str) -> Result<Vec<f64>> {
 }
 
 struct Source {
-    arch: ModelArch,
+    activation: Activation,
     st: SafetensorsIndex,
     prefix: String,
     first: usize,
@@ -166,15 +168,34 @@ struct Source {
 
 impl Source {
     fn open(dir: &Path, cat: &PackCatalog) -> Result<Self> {
-        let arch = detect_model_arch(dir)?;
-        if !matches!(
-            arch,
-            ModelArch::Qwen4Exp | ModelArch::Glm5Next | ModelArch::Inkling2
-        ) {
-            return Err(
-                format!("expected a Qwen4Exp, GLM-5.3 or Inkling-2 pack, got {arch:?}").into(),
-            );
-        }
+        let activation = match detect_model_arch(dir)? {
+            ModelArch::Qwen4Exp => Activation::SwiGlu,
+            ModelArch::Glm5Next => Activation::Glm,
+            ModelArch::Inkling2 => {
+                let config: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+                let cap = |key: &str, default: f64| -> Result<f32> {
+                    let v = config["text_config"][key]
+                        .as_f64()
+                        .or_else(|| config[key].as_f64())
+                        .unwrap_or(default) as f32;
+                    if !v.is_finite() || v <= 0. {
+                        return Err(format!("invalid Inkling-2 {key}").into());
+                    }
+                    Ok(v)
+                };
+                Activation::Situ {
+                    gate: cap("mlp_gate_softcap", 4.)?,
+                    up: cap("mlp_up_softcap", 25.)?,
+                }
+            }
+            arch => {
+                return Err(format!(
+                    "expected a Qwen4Exp, GLM-5.3 or Inkling-2 pack, got {arch:?}"
+                )
+                .into());
+            }
+        };
         let st = SafetensorsIndex::open_dir(dir)?;
         // GLM has a dense prefix. Infer the model-layer offset from routed tensors,
         // including slim bundles where the original trellises have been removed.
@@ -206,7 +227,7 @@ impl Source {
             return Err(format!("unsupported EXL3 dimensions {d} x {inter}").into());
         }
         Ok(Self {
-            arch,
+            activation,
             st,
             prefix,
             first,
@@ -266,7 +287,7 @@ impl Source {
             file.read_exact_at(blob, c.offset)?;
         }
         Ok(Expert {
-            arch: self.arch,
+            activation: self.activation,
             logical: self.inter,
             raw,
             scales,
@@ -294,7 +315,7 @@ fn rotate(block: &mut [f64]) {
 }
 
 struct Expert {
-    arch: ModelArch,
+    activation: Activation,
     logical: usize,
     // Nemotron-H has no gate. Its gate slots stay empty.
     raw: [Vec<u8>; 3],
@@ -413,24 +434,31 @@ fn gate_weight(trace: &ReapTrace, pos: usize, scales: Option<&[f32]>) -> f32 {
     trace.weights[pos] * scales.map_or(1., |s| s[pos / trace.topk])
 }
 
-fn activation(arch: ModelArch, g: f32, u: f32) -> f32 {
-    match arch {
-        ModelArch::Qwen4Exp => g / (1. + (-g).exp()) * u,
-        ModelArch::Glm5Next => {
+#[derive(Clone, Copy)]
+enum Activation {
+    SwiGlu,
+    Glm,
+    Situ { gate: f32, up: f32 },
+    Relu2,
+}
+
+fn activation(kind: Activation, g: f32, u: f32) -> f32 {
+    match kind {
+        Activation::SwiGlu => g / (1. + (-g).exp()) * u,
+        Activation::Glm => {
             let gate = bf16_round(g).min(10.);
             let up = bf16_round(u).clamp(-10., 10.);
             bf16_round(bf16_round(gate / (1. + (-gate).exp())) * up)
         }
-        ModelArch::Inkling2 => {
-            let gc = 4. * (g / 4.).tanh();
-            let uc = 25. * (u / 25.).tanh();
+        Activation::Situ { gate, up } => {
+            let gc = gate * (g / gate).tanh();
+            let uc = up * (u / up).tanh();
             gc * (1. / (1. + (-g).exp())) * uc
         }
-        ModelArch::NemotronH => {
+        Activation::Relu2 => {
             let u = u.max(0.);
             u * u
         }
-        _ => unreachable!("validated EXL3 architecture"),
     }
 }
 
@@ -455,21 +483,21 @@ impl Expert {
         routes: &[usize],
         gate_scales: Option<&[f32]>,
         encoder: &mut Option<Encoder>,
+        stats: &mut neurons::LayerHoldout,
     ) -> Result<(u32, [Vec<u8>; 3], bool)> {
         let (d, h) = (self.scales[2].len(), self.scales[3].len());
-        let gated = self.arch != ModelArch::NemotronH;
+        let gated = !matches!(self.activation, Activation::Relu2);
         let refit = args.can_refit(routes.len(), self.k2[2]);
         // An unvisited expert has no empirical ranking, so retain its highest-energy weights.
-        let samples = !routes.is_empty() && (args.trace_energy || refit);
+        let n_val = routes.len() / 5;
+        let samples = !routes.is_empty() && (args.trace_energy || n_val > 0);
         let mut scores = vec![0.; h / 128];
         let gate = gated.then(|| self.decode(0, &mut scores, samples));
         let up = self.decode(1, &mut scores, samples);
         let down = self.decode(2, &mut scores, samples);
-        let mut z = if refit {
-            Vec::with_capacity(routes.len() * h)
-        } else {
-            Vec::new()
-        };
+        // Keep the validation rows contiguous. A slice-only run needs no training buffer.
+        let fit_len = if refit { (routes.len() - n_val) * h } else { 0 };
+        let mut z = vec![0.; fit_len + n_val * h];
         if samples {
             let t = trace.unwrap();
             if args.trace_energy {
@@ -478,7 +506,14 @@ impl Expert {
             let mut g = vec![0.; h];
             let mut u = vec![0.; h];
             let mut out = vec![0.; d];
-            for &pos in routes {
+            let (fit, val) = z.split_at_mut(fit_len);
+            let mut training = fit.chunks_exact_mut(h);
+            let mut validation = val.chunks_exact_mut(h);
+            for (i, &pos) in routes.iter().enumerate() {
+                let held_out = i % 5 == 4;
+                if !held_out && !args.trace_energy && !refit {
+                    continue;
+                }
                 let weight = gate_weight(t, pos, gate_scales);
                 let start = pos / t.topk * d;
                 let x: Vec<_> = t.latent_in[start..start + d]
@@ -492,17 +527,19 @@ impl Expert {
                 }
                 project(&x, &up, &mut u);
                 for (a, &b) in g.iter_mut().zip(&u) {
-                    *a = activation(self.arch, *a, b) * weight;
+                    *a = activation(self.activation, *a, b) * weight;
                 }
-                if args.trace_energy {
+                if args.trace_energy && !held_out {
                     for (b, act) in g.chunks_exact(128).enumerate() {
                         out.fill(0.);
                         project(act, &down[b * 128 * d..(b + 1) * 128 * d], &mut out);
                         scores[b] += out.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
                     }
                 }
-                if refit {
-                    z.extend_from_slice(&g);
+                if held_out {
+                    validation.next().unwrap().copy_from_slice(&g);
+                } else if refit {
+                    training.next().unwrap().copy_from_slice(&g);
                 }
             }
         }
@@ -521,20 +558,15 @@ impl Expert {
             }
             slice_exl3_trellis_blocks(&self.raw[j], d, h, self.k2[j], mask, j == 2)
         });
-        let mut accepted = false;
-        if refit && let Some(w) = validated_refit(&z, &down, h, d, mask, args.alpha)? {
+        let (fit, val) = z.split_at(fit_len);
+        let mut accepted = None;
+        if refit && let Some(w) = validated_refit(fit, val, &down, h, d, mask, args.alpha)? {
             let su: Vec<_> = self.scales[4]
                 .chunks_exact(128)
                 .enumerate()
                 .filter(|(b, _)| mask & (1 << b) != 0)
                 .flat_map(|(_, s)| s.iter().copied())
                 .collect();
-            // A zero down scale (including a padded row) has no inverse.
-            if self.arch == ModelArch::NemotronH
-                && (su.contains(&0.) || self.scales[5].contains(&0.))
-            {
-                return Ok((mask, sliced, false));
-            }
             let tiles = rotate_down(&w, &su, &self.scales[5])?;
             drop(w);
             if encoder.is_none() {
@@ -554,41 +586,82 @@ impl Expert {
                 None,
                 true,
             );
-            if refit_beats_slice(&z, &down, &decoded, h, d, mask) {
+            if refit_beats_slice(val, &down, &decoded, h, d, mask) {
                 sliced[2] = encoded;
-                accepted = true;
+                accepted = Some(decoded);
             }
         }
-        Ok((mask, sliced, accepted))
+        if !val.is_empty() {
+            let (slice_err, err, y_sq) =
+                holdout_errors(val, &down, accepted.as_deref(), h, d, mask)?;
+            stats.add(err, y_sq, Some(slice_err), n_val);
+        }
+        Ok((mask, sliced, accepted.is_some()))
     }
 }
 
 fn validated_refit(
-    z: &[f32],
+    fit: &[f32],
+    val: &[f32],
     down: &[f32],
     h: usize,
     d: usize,
     mask: u32,
     alpha: f32,
 ) -> Result<Option<Vec<f32>>> {
-    // Screen the continuous correction before paying for the single full-data encode.
-    let m = z.len() / h;
-    if m < 5 {
+    if val.is_empty() {
         return Ok(None);
     }
-    let n_val = m / 5;
-    let mut fit = Vec::with_capacity((m - n_val) * h);
-    let mut val = Vec::with_capacity(n_val * h);
-    for (i, row) in z.chunks_exact(h).enumerate() {
-        let subset = if i % 5 == 4 { &mut val } else { &mut fit };
-        subset.extend_from_slice(row);
+    // Encode this same candidate. A second fit on all rows would train on the meter.
+    let candidate = refit_down(fit, down, h, d, mask, alpha)?;
+    Ok(refit_beats_slice(val, down, &candidate, h, d, mask).then_some(candidate))
+}
+
+fn holdout_errors(
+    val: &[f32],
+    down: &[f32],
+    decoded: Option<&[f32]>,
+    h: usize,
+    d: usize,
+    mask: u32,
+) -> Result<(f64, f64, f64)> {
+    let mut full = vec![0.; d];
+    let mut slice = vec![0.; d];
+    let mut pred = vec![0.; d];
+    let (mut slice_err, mut err, mut y_sq) = (0., 0., 0.);
+    for row in val.chunks_exact(h) {
+        full.fill(0.);
+        slice.fill(0.);
+        pred.fill(0.);
+        let mut kept = 0;
+        for (b, block) in row.chunks_exact(128).enumerate() {
+            let weights = &down[b * 128 * d..(b + 1) * 128 * d];
+            project(block, weights, &mut full);
+            if mask & (1 << b) != 0 {
+                project(block, weights, &mut slice);
+                if let Some(w) = decoded {
+                    project(block, &w[kept..kept + 128 * d], &mut pred);
+                    kept += 128 * d;
+                }
+            }
+        }
+        for j in 0..d {
+            let y = f64::from(full[j]);
+            y_sq += y * y;
+            slice_err += (f64::from(slice[j]) - y).powi(2);
+            if decoded.is_some() {
+                err += (f64::from(pred[j]) - y).powi(2);
+            }
+        }
     }
-    let candidate = refit_down(&fit, down, h, d, mask, alpha)?;
-    if !refit_beats_slice(&val, down, &candidate, h, d, mask) {
-        return Ok(None);
+    if !slice_err.is_finite() || !err.is_finite() || !y_sq.is_finite() {
+        return Err("nonfinite EXL3 holdout error".into());
     }
-    drop((fit, val, candidate));
-    refit_down(z, down, h, d, mask, alpha).map(Some)
+    Ok((
+        slice_err,
+        if decoded.is_some() { err } else { slice_err },
+        y_sq,
+    ))
 }
 
 fn axpy(y: &mut [f32], x: &[f32], a: f32) {
@@ -700,6 +773,9 @@ fn refit_down(
 }
 
 fn rotate_down(w: &[f32], su: &[f64], sv: &[f64]) -> Result<Vec<f32>> {
+    if w.iter().any(|v| !v.is_finite()) || su.iter().chain(sv).any(|v| !v.is_finite()) {
+        return Err("nonfinite EXL3 refit weight or scale".into());
+    }
     let d = sv.len();
     let mut tiles = vec![0.; w.len()];
     let mut block = vec![0.; 128 * 128];
@@ -707,8 +783,12 @@ fn rotate_down(w: &[f32], su: &[f64], sv: &[f64]) -> Result<Vec<f32>> {
         for c in (0..d).step_by(128) {
             for i in 0..128 {
                 for j in 0..128 {
-                    block[i * 128 + j] =
-                        f64::from(w[(r + i) * d + c + j]) / (su[r + i] * sv[c + j]);
+                    // Decoding always zeros these channels, so there is no inverse to fit.
+                    block[i * 128 + j] = if su[r + i] == 0. || sv[c + j] == 0. {
+                        0.
+                    } else {
+                        f64::from(w[(r + i) * d + c + j]) / (su[r + i] * sv[c + j])
+                    };
                 }
             }
             rotate(&mut block);
@@ -721,7 +801,7 @@ fn rotate_down(w: &[f32], su: &[f64], sv: &[f64]) -> Result<Vec<f32>> {
         }
     }
     if tiles.iter().any(|x| !x.is_finite()) {
-        return Err("zero scale or nonfinite EXL3 refit".into());
+        return Err("nonfinite EXL3 refit tile".into());
     }
     Ok(tiles)
 }
@@ -882,10 +962,12 @@ fn write_pack(a: &Args, cat: &PackCatalog, source: &Source, path: &Path) -> Resu
     let mut encoder = None;
     let mut reader = TraceReader::new(a)?;
     let mut refits = 0;
+    let mut summary = neurons::HoldoutSummary::default();
     let mut cursor = align_4k(SECTOR_BYTES + toc.len()) as u64;
     out.write_all(&vec![0; cursor as usize])?;
     for (l, entries) in cat.entries.chunks_exact(cat.experts_per_layer).enumerate() {
         let traces = reader.read(l, source.d, entries.len(), |e| entries[e].is_pruned())?;
+        let stats = summary.slice_layer(l);
         for entry in entries {
             let key = entry.key;
             let record = &mut toc[64 * key..64 * (key + 1)];
@@ -903,6 +985,7 @@ fn write_pack(a: &Args, cat: &PackCatalog, source: &Source, path: &Path) -> Resu
                 routes,
                 reader.gate_scales.as_deref(),
                 &mut encoder,
+                stats,
             )?;
             refits += usize::from(refit);
             map.masks[key] = mask;
@@ -950,6 +1033,9 @@ fn write_pack(a: &Args, cat: &PackCatalog, source: &Source, path: &Path) -> Resu
     out.get_ref().write_all_at(&header, 0)?;
     out.get_ref().write_all_at(&toc, SECTOR_BYTES as u64)?;
     out.get_ref().sync_all()?;
+    if a.traces.is_some() {
+        println!("{}", summary.report("EXL3 refit holdout 20%"));
+    }
     Ok(map)
 }
 
@@ -1400,6 +1486,7 @@ mod nemotron {
             traces: Option<&Traces>,
             gate_scales: Option<&[f32]>,
             encoder: &mut Option<Encoder>,
+            stats: &mut neurons::LayerHoldout,
             writer: &mut SafetensorsShardWriter<'_>,
         ) -> Result<bool> {
             let read = |part: &str| self.st.read_vec(&format!("{}.{part}", job.base));
@@ -1410,7 +1497,7 @@ mod nemotron {
             // Mask the original padding in both the scoring input and stored bytes.
             up_svh[2 * logical..].fill(0);
             let expert = Expert {
-                arch: ModelArch::NemotronH,
+                activation: Activation::Relu2,
                 logical,
                 raw: [vec![], read("up_proj.trellis")?, read("down_proj.trellis")?],
                 scales: [
@@ -1425,8 +1512,14 @@ mod nemotron {
                 cb: Exl3Codebook::Mul1,
             };
             let routes = traces.map_or(&[][..], |t| t.routes[job.id].as_slice());
-            let (mask, [_, up, down], accepted) =
-                expert.prune(a, traces.map(|t| &t.data), routes, gate_scales, encoder)?;
+            let (mask, [_, up, down], accepted) = expert.prune(
+                a,
+                traces.map(|t| &t.data),
+                routes,
+                gate_scales,
+                encoder,
+                stats,
+            )?;
             let mut scale = vec![0; a.keep * 2];
             for (trellis, src) in [(up, up_svh), (down, down_suh)] {
                 copy_exl3_scale_blocks(&src, self.padded, mask, &mut scale);
@@ -1436,12 +1529,59 @@ mod nemotron {
             Ok(accepted)
         }
 
+        fn write_quantization(
+            &self,
+            src: &Path,
+            stage: &Path,
+            output: &SafetensorsIndex,
+        ) -> Result<()> {
+            let name = "quantization_config.json";
+            if !src.join(name).is_file() {
+                return Ok(());
+            }
+            let raw = fs::read(src.join(name))?;
+            let mut config: serde_json::Value = serde_json::from_slice(&raw)?;
+            let Some(storage) = config.get_mut("tensor_storage") else {
+                fs::write(stage.join(name), raw)?;
+                return Ok(());
+            };
+            let storage = storage.as_object_mut().ok_or("invalid tensor_storage")?;
+            for job in self.shards.iter().flat_map(|s| &s.experts) {
+                for proj in ["up_proj", "down_proj"] {
+                    let base = format!("{}.{proj}", job.base);
+                    let Some(entry) = storage.get_mut(&base) else {
+                        continue;
+                    };
+                    let Some(stored) = entry.get_mut("stored_tensors") else {
+                        continue;
+                    };
+                    let stored = stored
+                        .as_object_mut()
+                        .ok_or_else(|| format!("invalid stored_tensors at {base}"))?;
+                    for suffix in ["trellis", "suh", "svh", "mul1"] {
+                        let name = format!("{base}.{suffix}");
+                        if let Some(meta) = stored.get_mut(&name) {
+                            let loc = output.get(&name)?;
+                            let meta = meta
+                                .as_object_mut()
+                                .ok_or_else(|| format!("invalid tensor metadata at {name}"))?;
+                            meta.insert("shape".into(), serde_json::to_value(&loc.shape)?);
+                            meta.insert("n_bytes".into(), loc.nbytes.into());
+                        }
+                    }
+                }
+            }
+            fs::write(stage.join(name), serde_json::to_vec_pretty(&config)?)?;
+            Ok(())
+        }
+
         fn write(&self, a: &Args, stage: &Path) -> Result<()> {
             let mut reader = TraceReader::new(a)?;
             let mut traces = None;
             let mut encoder = None;
             let mut map = BTreeMap::new();
             let mut total = 0;
+            let mut summary = neurons::HoldoutSummary::default();
             let mut refits = 0;
             for (i, shard) in self.shards.iter().enumerate() {
                 let name = format!("model-{:05}-of-{:05}.safetensors", i + 1, self.shards.len());
@@ -1455,6 +1595,7 @@ mod nemotron {
                         traces.as_ref(),
                         reader.gate_scales.as_deref(),
                         &mut encoder,
+                        summary.slice_layer(job.moe),
                         &mut writer,
                     )?);
                     if job.id + 1 == self.cfg.n_routed_experts {
@@ -1503,7 +1644,6 @@ mod nemotron {
                     "generation_config.json"
                         | "chat_template.jinja"
                         | "special_tokens_map.json"
-                        | "quantization_config.json"
                         | "configuration_nemotron_h.py"
                         | "modeling_nemotron_h.py"
                         | "vocab.json"
@@ -1523,18 +1663,42 @@ mod nemotron {
             } else {
                 "weight-norm"
             };
+            let mut header = String::new();
+            let mut notice = "";
+            let readme = a.src.join("README.md");
+            if readme.is_file() {
+                let text = fs::read_to_string(readme)?;
+                fs::write(stage.join("SOURCE_README.md"), &text)?;
+                notice = "\nSee [SOURCE_README.md](SOURCE_README.md) for the original model card and license notice.\n";
+                let mut lines = text.split_inclusive('\n');
+                if let Some(first) = lines.next().filter(|line| line.trim_end() == "---") {
+                    let mut end = first.len();
+                    for line in lines {
+                        end += line.len();
+                        if line.trim_end() == "---" {
+                            header.push_str(&text[..end]);
+                            header.push('\n');
+                            break;
+                        }
+                    }
+                }
+            }
             fs::write(
                 stage.join("README.md"),
                 format!(
-                    "# Nemotron-H EXL3 REAP++\n\nRouted experts retain {} of {} padded channels ({} originally active) in 128-channel blocks. Ranking used {score}. Shared experts are unchanged. {refits} down projections passed refit validation.\n",
+                    "{header}# Nemotron-H EXL3 REAP++\n\nRouted experts retain {} of {} padded channels ({} originally active) in 128-channel blocks. Ranking used {score}. Shared experts are unchanged. {refits} down projections passed refit validation.\n{notice}",
                     a.keep, self.padded, self.cfg.moe_intermediate_size
                 ),
             )?;
             let output = SafetensorsIndex::open_dir(stage)?;
+            self.write_quantization(&a.src, stage, &output)?;
             if output.tensors.len() != self.st.tensors.len()
                 || NemotronHConfig::from_ckpt_dir(stage)?.moe_intermediate_size != a.keep
             {
                 return Err("staged Nemotron-H checkpoint failed validation".into());
+            }
+            if a.traces.is_some() {
+                println!("{}", summary.report("EXL3 refit holdout 20%"));
             }
             Ok(())
         }
@@ -1735,12 +1899,30 @@ mod tests {
     fn cpu_architecture_activations() {
         let (g, u) = (14.125_f32, -23.75_f32);
         assert_eq!(
-            activation(ModelArch::Qwen4Exp, g, u),
+            activation(Activation::SwiGlu, g, u),
             g / (1. + (-g).exp()) * u
         );
-        assert_eq!(activation(ModelArch::Glm5Next, g, u), -100.);
-        assert_eq!(activation(ModelArch::NemotronH, g, u), 0.);
-        assert_eq!(activation(ModelArch::NemotronH, -g, -u), u * u);
+        assert_eq!(activation(Activation::Glm, g, u), -100.);
+        assert_eq!(activation(Activation::Relu2, g, u), 0.);
+        assert_eq!(activation(Activation::Relu2, -g, -u), u * u);
+    }
+
+    #[test]
+    fn cpu_inkling_softcaps_use_text_config_then_top_level() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        synthetic_pack(dir, [4, 6, 4], "model.llm.layers.0")?;
+        fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"inkling2","mlp_gate_softcap":6,"mlp_up_softcap":8,"text_config":{"model_type":"inkling2","mlp_gate_softcap":2}}"#,
+        )?;
+        let cat = PackCatalog::open_exl3(&dir.join("input.m3tis"))?;
+        let source = Source::open(dir, &cat)?;
+        let expert = source.expert(&File::open(dir.join("input.m3tis"))?, &cat.entries[0])?;
+        let (g, u) = (3f32, -12f32);
+        let expected = 2. * (g / 2.).tanh() * (1. / (1. + (-g).exp())) * (8. * (u / 8.).tanh());
+        assert_eq!(activation(expert.activation, g, u), expected);
+        Ok(())
     }
 
     #[test]
@@ -1753,8 +1935,15 @@ mod tests {
         let situ = |g: f32, u: f32| {
             (4. * (g / 4.).tanh()) * (1. / (1. + (-g).exp())) * (25. * (u / 25.).tanh())
         };
-        assert_eq!(activation(ModelArch::Inkling2, -12., 50.), situ(-12., 50.));
-        assert_ne!(activation(ModelArch::Glm5Next, -12., 50.), situ(-12., 50.));
+        assert_eq!(
+            activation(
+                Source::open(dir, &PackCatalog::open_exl3(&dir.join("input.m3tis"))?)?.activation,
+                -12.,
+                50.
+            ),
+            situ(-12., 50.)
+        );
+        assert_ne!(activation(Activation::Glm, -12., 50.), situ(-12., 50.));
         let mut x = [0f32; 128];
         x[1] = 256.;
         let mlp = |t: &[Vec<u8>; 3], s: &[Vec<u16>; 6], inkling: bool| {
@@ -1959,6 +2148,53 @@ mod tests {
         ];
         args.extend(opts.iter().map(|s| s.to_string()));
         super::super::run(&args)
+    }
+
+    #[test]
+    fn cpu_cascade_export_updates_only_routed_metadata_and_keeps_license() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        cascade(&src)?;
+        let header = "---\nlicense: openmdw-1.1\nbase_model: test/cascade\n---\n";
+        let original = format!("{header}Original license notice\n---\n");
+        fs::write(src.join("README.md"), &original)?;
+        let name = "quantization_config.json";
+        let input = SafetensorsIndex::open_dir(&src)?;
+        let mut config = serde_json::json!({"bits":4.5, "tensor_storage":{"untouched":{"stored_tensors":{"other":{"shape":[91],"n_bytes":91}}}}});
+        for (key, loc) in &input.tensors {
+            if !key.contains(".mixer.experts.") {
+                continue;
+            }
+            let (proj, _) = key.rsplit_once('.').unwrap();
+            config["tensor_storage"][proj]["stored_tensors"][key] =
+                serde_json::json!({"dtype":loc.dtype,"shape":loc.shape,"n_bytes":loc.nbytes});
+        }
+        fs::write(src.join(name), serde_json::to_vec(&config)?)?;
+        standalone(&src, &dst, &[])?;
+        let card = fs::read_to_string(dst.join("README.md"))?;
+        assert!(card.starts_with(header) && card.contains("SOURCE_README.md"));
+        assert_eq!(fs::read_to_string(dst.join("SOURCE_README.md"))?, original);
+        let output = SafetensorsIndex::open_dir(&dst)?;
+        for (key, loc) in &output.tensors {
+            if !key.contains(".mixer.experts.") {
+                continue;
+            }
+            let (proj, _) = key.rsplit_once('.').unwrap();
+            let t = &mut config["tensor_storage"][proj]["stored_tensors"][key];
+            t["shape"] = serde_json::to_value(&loc.shape)?;
+            t["n_bytes"] = loc.nbytes.into();
+        }
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(dst.join(name))?)?,
+            config
+        );
+        let raw = "{  \"bits\" : 4.5 }\n";
+        fs::write(src.join(name), raw)?;
+        let dst = tmp.path().join("legacy");
+        standalone(&src, &dst, &[])?;
+        assert_eq!(fs::read_to_string(dst.join(name))?, raw);
+        Ok(())
     }
 
     #[test]
@@ -2223,6 +2459,29 @@ mod tests {
     }
 
     #[test]
+    fn cpu_rotate_down_zero_scales_preserve_other_channels() -> Result<()> {
+        let mut su = [2.; 128];
+        let mut sv = [0.5; 128];
+        su[17] = 0.;
+        sv[9] = 0.;
+        let mut w = vec![1.; 128 * 128];
+        let tiles = rotate_down(&w, &su, &sv)?;
+        for (i, row) in w.chunks_exact_mut(128).enumerate() {
+            if i == 17 {
+                row.fill(0.);
+            }
+            row[9] = 0.;
+        }
+        assert_eq!(tiles, rotate_down(&w, &[1.; 128], &[1.; 128])?);
+        w[9] = f32::NAN;
+        assert!(rotate_down(&w, &su, &sv).is_err());
+        w[9] = 0.;
+        su[17] = f64::INFINITY;
+        assert!(rotate_down(&w, &su, &sv).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn cpu_trace_energy_half_bits_and_inverse_rotation() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
@@ -2345,11 +2604,29 @@ mod tests {
         for cb in [Exl3Codebook::Mcg, Exl3Codebook::Mul1] {
             expert.cb = cb;
             assert_eq!(
-                expert.prune(&args, Some(&trace), &[], None, &mut None)?.0,
+                expert
+                    .prune(
+                        &args,
+                        Some(&trace),
+                        &[],
+                        None,
+                        &mut None,
+                        &mut Default::default()
+                    )?
+                    .0,
                 0b0101
             );
             assert_eq!(
-                expert.prune(&args, Some(&trace), &[0], None, &mut None)?.0,
+                expert
+                    .prune(
+                        &args,
+                        Some(&trace),
+                        &[0],
+                        None,
+                        &mut None,
+                        &mut Default::default()
+                    )?
+                    .0,
                 0b1010
             );
         }
@@ -2451,9 +2728,107 @@ mod tests {
     }
 
     #[test]
+    fn cpu_holdout_measures_decoded_rows_in_mask_order() -> Result<()> {
+        let mut z = vec![0.; 2 * 384];
+        let mut down = vec![0.; 384];
+        let mut decoded = vec![0.; 256];
+        for (i, factor) in [1., -2.].into_iter().enumerate() {
+            for b in 0..3 {
+                z[384 * i + b * 128] = factor * (b + 1) as f32;
+            }
+        }
+        down[0] = 1.;
+        down[128] = 3.;
+        down[256] = 2.;
+        decoded[0] = 2.;
+        decoded[128] = 3.;
+        // First row gives 13 full, 7 sliced, 11 decoded. The second contributes 4x.
+        assert_eq!(
+            holdout_errors(&z, &down, None, 384, 1, 5)?,
+            (180., 180., 845.)
+        );
+        assert_eq!(
+            holdout_errors(&z, &down, Some(&decoded), 384, 1, 5)?,
+            (180., 20., 845.)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_holdout_routes_never_rank_blocks_and_score_without_refit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        synthetic(dir, true)?;
+        let path = dir.join("input.m3tis");
+        let cat = PackCatalog::open_exl3(&path)?;
+        let expert = Source::open(dir, &cat)?.expert(&File::open(&path)?, &cat.entries[0])?;
+        let mut args = Args::parse(&[
+            "in".into(),
+            "--out".into(),
+            "out".into(),
+            "--keep-inter".into(),
+            "128".into(),
+            "--traces-dir".into(),
+            "traces".into(),
+            "--no-refit".into(),
+        ])?;
+        let mut trace = ReapTrace {
+            lat: 128,
+            topk: 1,
+            latent_in: vec![0; 128 * 11],
+            tags: vec![0; 11],
+            weights: vec![1.; 11],
+        };
+        // Training rows favor block 2. Only the fifth and tenth routes favor block 0.
+        for i in 0..11 {
+            let held = i % 5 == 4;
+            trace.latent_in[i * 128 + usize::from(held)] = 0x3f80;
+            trace.weights[i] = if held { 100. } else { 1. };
+        }
+        let routes: Vec<_> = (0..11).collect();
+        for trace_energy in [true, false] {
+            args.trace_energy = trace_energy;
+            let mut summary = neurons::HoldoutSummary::default();
+            let (mask, _, accepted) = expert.prune(
+                &args,
+                Some(&trace),
+                &routes,
+                None,
+                &mut None,
+                summary.slice_layer(0),
+            )?;
+            if trace_energy {
+                assert_eq!(mask, 4);
+            }
+            assert!(!accepted);
+            let report = summary.report("holdout 20%");
+            assert!(report.contains("experts_eval=1 tokens_eval=2"), "{report}");
+            assert!(!report.contains("n/a"), "{report}");
+            let mut single = neurons::HoldoutSummary::default();
+            expert.prune(
+                &args,
+                Some(&trace),
+                &routes[..5],
+                None,
+                &mut None,
+                single.slice_layer(0),
+            )?;
+            assert_eq!(
+                single
+                    .report("holdout 20%")
+                    .replace("tokens_eval=1", "tokens_eval=2"),
+                report
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cpu_short_trace_never_refits() -> Result<()> {
         for m in 1..5 {
-            assert!(validated_refit(&vec![1.; 256 * m], &[1.; 256], 256, 1, 1, 0.5)?.is_none());
+            assert!(
+                validated_refit(&vec![1.; 256 * m], &[], &[1.; 256], 256, 1, 1, 0.5)?.is_none()
+            );
         }
         Ok(())
     }
@@ -2472,15 +2847,23 @@ mod tests {
             }
             let all = refit_down(&z, &down, 256, 1, 1, 0.5)?;
             assert!(refit_beats_slice(&z, &down, &all, 256, 1, 1));
+            let (mut fit, mut val) = (vec![], vec![]);
+            for (i, row) in z.chunks_exact(256).enumerate() {
+                let subset = if i % 5 == 4 { &mut val } else { &mut fit };
+                subset.extend_from_slice(row);
+            }
             assert!(
-                validated_refit(&z, &down, 256, 1, 1, 0.5)?.is_none(),
+                validated_refit(&fit, &val, &down, 256, 1, 1, 0.5)?.is_none(),
                 "m={m}"
             );
-            for row in z.chunks_exact_mut(256) {
-                row[128] = 1.;
+            for row in val.chunks_exact_mut(256) {
+                row[128] = 2.;
             }
-            let all = refit_down(&z, &down, 256, 1, 1, 0.5)?;
-            assert_eq!(validated_refit(&z, &down, 256, 1, 1, 0.5)?, Some(all));
+            let train_only = refit_down(&fit, &down, 256, 1, 1, 0.5)?;
+            assert_eq!(
+                validated_refit(&fit, &val, &down, 256, 1, 1, 0.5)?,
+                Some(train_only)
+            );
         }
         Ok(())
     }

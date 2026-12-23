@@ -164,6 +164,29 @@ impl Exl3HostScales {
         )
     }
 
+    pub fn load_expert_masked(
+        &mut self,
+        st: &SafetensorsIndex,
+        prefix: &str,
+        model_layer: usize,
+        local_expert: usize,
+        global_key: usize,
+        map: &Exl3BlockMap,
+        scratch: &mut [u8],
+    ) -> std::io::Result<()> {
+        load_expert_scales(
+            self.ram.each_mut().map(PinnedHostBuf::as_mut_slice),
+            self.strides,
+            st,
+            prefix,
+            model_layer,
+            local_expert,
+            global_key,
+            Some(map),
+            scratch,
+        )
+    }
+
     pub fn ram_slice(&self, idx: usize) -> &[u8] {
         self.ram[idx].as_slice()
     }
@@ -407,6 +430,23 @@ fn exl3_block_scales_from_safetensors() -> std::io::Result<()> {
     let strides = [256, 256, 512, 512, 512, 256];
     let mut banks = strides.map(|n| vec![0xff; n * 2]);
     let mut scratch = vec![0; 1024];
+    for (width, len) in [(512, 1022), (256, 1024)] {
+        let mut invalid = strides;
+        invalid[2] = width;
+        let err = load_expert_scales(
+            banks.each_mut().map(Vec::as_mut_slice),
+            invalid,
+            &index,
+            "model.",
+            3,
+            1,
+            1,
+            Some(&map),
+            &mut scratch[..len],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
     for key in 0..2 {
         load_expert_scales(
             banks.each_mut().map(Vec::as_mut_slice),

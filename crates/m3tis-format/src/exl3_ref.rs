@@ -251,8 +251,8 @@ pub fn reference_exl3_matvec(
 }
 
 /// Two-matrix ReLU² expert. Mask padding before the down projection mixes each FWHT block.
-/// When compacting whole blocks, zero `svh_u[logical_inter..inter]` before slicing.
-/// This keeps a retained tail inert even when the new logical width includes the padding.
+/// Cascade-3 slices run with `logical_inter == padded`. Zero the source
+/// `svh_u[logical_inter..padded]` before slicing so retained padding stays inert.
 #[allow(clippy::too_many_arguments)]
 pub fn reference_exl3_relu2_expert_cb(
     x: &[f32],

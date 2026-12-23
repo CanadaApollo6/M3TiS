@@ -726,39 +726,6 @@ pub(crate) fn block_cache_tag(map: Option<&Exl3BlockMap>) -> String {
     format!(":blocks={}:{}:{:016x}", map.orig_inter, map.kept_inter, hash.finish())
 }
 
-/// The pinned host bank is populated before VRAM slots are allocated. Read only the
-/// intermediate scales through scratch, keeping the original safetensors intact.
-pub(crate) fn load_block_scale_slab(
-    st: &SafetensorsIndex,
-    map: &Exl3BlockMap,
-    sc: usize,
-    slab: &mut [u8],
-    scratch: &mut [u8],
-) -> std::io::Result<()> {
-    let suffix = [
-        "gate_proj.suh", "up_proj.suh", "gate_proj.svh",
-        "up_proj.svh", "down_proj.suh", "down_proj.svh",
-    ][sc];
-    let stride = slab.len() / map.masks.len();
-    for (key, dst) in slab.chunks_exact_mut(stride).enumerate() {
-        let mask = map.mask(key);
-        if mask == 0 {
-            dst.fill(0);
-            continue;
-        }
-        let layer = key / map.experts_per_layer;
-        let expert = key % map.experts_per_layer;
-        let name = format!("model.llm.layers.{layer}.mlp.experts.{expert}.{suffix}");
-        if (2..=4).contains(&sc) {
-            st.read_into(&name, scratch)?;
-            m3tis_format::exl3_ref::copy_exl3_scale_blocks(scratch, map.orig_inter, mask, dst);
-        } else {
-            st.read_into(&name, dst)?;
-        }
-    }
-    Ok(())
-}
-
 fn has_pack_identity_meta(meta: &JsonVal) -> bool {
     const KEYS: [&str; 7] = [
         "m3tis_pack_bytes",
@@ -1071,11 +1038,30 @@ mod tests {
     }
 
     #[test]
-    fn block_scales_and_cache_identity_follow_each_expert_mask() -> Result<(), Box<dyn Error>> {
+    fn block_cache_identity_follows_each_expert_mask() {
+        let mut map = Exl3BlockMap {
+            layers: 2, experts_per_layer: 2, orig_inter: 512, kept_inter: 256,
+            masks: vec![0b0011, 0, 0, 0b1010],
+        };
+        let fingerprint = |blocks: Option<&Exl3BlockMap>| {
+            let tag = block_cache_tag(blocks);
+            crate::weight_cache::compute_weight_fingerprint(&[format!("exl3-scales{tag}").as_bytes()])
+        };
+        let a = fingerprint(Some(&map));
+        assert_ne!(a, fingerprint(None));
+        let prefix = block_cache_tag(Some(&map));
+        map.masks[3] = 0b0101;
+        assert_ne!(a, fingerprint(Some(&map)));
+        assert_ne!(prefix, block_cache_tag(Some(&map)));
+    }
+
+    #[test]
+    #[ignore = "requires CUDA pinned memory"]
+    fn masked_host_scales_follow_each_expert_mask() -> Result<(), Box<dyn Error>> {
         use m3tis_format::safetensors_write::{SafetensorsShardWriter, TensorMeta};
         let (dir, _, _, _) = pack_fixture("block-scales");
         let path = dir.0.join("scales.safetensors");
-        let mut map = Exl3BlockMap {
+        let map = Exl3BlockMap {
             layers: 2, experts_per_layer: 2, orig_inter: 512, kept_inter: 256,
             masks: vec![0b0011, 0, 0, 0b1010],
         };
@@ -1104,10 +1090,13 @@ mod tests {
         let original = fs::read(&path)?;
         let st = SafetensorsIndex::open_file(&path)?;
         let mut scratch = vec![0; map.orig_inter * 2];
+        let mut scales = Exl3HostScales::alloc(&CudaContext::new(0)?, 4, 128, map.kept_inter)?;
+        for key in 0..4 {
+            scales.load_expert_masked(&st, "model.llm.", key / 2, key % 2, key, &map, &mut scratch)?;
+        }
         for sc in 0..NUM_SCALES {
             let stride = if (2..=4).contains(&sc) { 512 } else { 256 };
-            let mut slab = vec![0xff; 4 * stride];
-            load_block_scale_slab(&st, &map, sc, &mut slab, &mut scratch)?;
+            let slab = scales.ram_slice(sc);
             assert_eq!(slab[..stride], data[sc][..stride]);
             assert!(slab[stride..3 * stride].iter().all(|&v| v == 0));
             let src = &data[NUM_SCALES + sc];
@@ -1119,16 +1108,6 @@ mod tests {
             assert_eq!(&slab[3 * stride..], expected);
         }
         assert_eq!(fs::read(&path)?, original);
-        let fingerprint = |blocks: Option<&Exl3BlockMap>| {
-            let tag = block_cache_tag(blocks);
-            crate::weight_cache::compute_weight_fingerprint(&[format!("exl3-scales{tag}").as_bytes()])
-        };
-        let a = fingerprint(Some(&map));
-        assert_ne!(a, fingerprint(None));
-        let prefix = block_cache_tag(Some(&map));
-        map.masks[3] = 0b0101;
-        assert_ne!(a, fingerprint(Some(&map)));
-        assert_ne!(prefix, block_cache_tag(Some(&map)));
         Ok(())
     }
 

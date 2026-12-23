@@ -132,6 +132,46 @@ pub struct ExpertCurveResult {
     pub err_del: Vec<f64>,
 }
 
+#[derive(Debug, Default)]
+pub struct ExpertHoldoutResult {
+    pub err_sq: f64,
+    pub y_sq: f64,
+    pub refit: bool,
+    pub eval_rows: usize,
+}
+
+struct Samples {
+    x: Vec<u16>,
+    g: Vec<f32>,
+}
+
+// Rows are in expert route order, independent of token indices and top-k slots.
+fn split_alternating_samples(x_bf16: &[u16], g_f32: &[f32], lat: usize) -> [Samples; 2] {
+    let mut halves = [g_f32.len().div_ceil(2), g_f32.len() / 2].map(|n| Samples {
+        x: Vec::with_capacity(n * lat),
+        g: Vec::with_capacity(n),
+    });
+    for (i, (row, &g)) in x_bf16.chunks_exact(lat).zip(g_f32).enumerate() {
+        let half = &mut halves[i % 2];
+        half.x.extend_from_slice(row);
+        half.g.push(g);
+    }
+    halves
+}
+
+#[test]
+fn split_alternating_samples_keeps_rows_and_weights_paired() {
+    let x = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let g = [-1., 0., 2., 3., 0.5];
+    for m in 0..=5 {
+        let [a, b] = split_alternating_samples(&x[..m * 2], &g[..m], 2);
+        assert_eq!(a.x, [1, 2, 5, 6, 9, 10][..m.div_ceil(2) * 2]);
+        assert_eq!(a.g, [-1., 2., 0.5][..m.div_ceil(2)]);
+        assert_eq!(b.x, [3, 4, 7, 8][..(m / 2) * 2]);
+        assert_eq!(b.g, [0., 3.][..m / 2]);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RefitOptions {
     pub alpha: f64,
@@ -151,6 +191,18 @@ impl Default for RefitOptions {
             do_chol: true,
             do_gptq: true,
         }
+    }
+}
+
+impl RefitOptions {
+    fn validate(&self) -> Result<()> {
+        if [self.alpha, self.gptq_damp]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Err("invalid REAP++ ridge".into());
+        }
+        Ok(())
     }
 }
 
@@ -408,22 +460,28 @@ impl ReapPpSolver {
         );
         Ok(())
     }
-    fn rank(&self, input: ExpertInput<'_>) -> Result<Ranked> {
+    fn activations(&self, input: ExpertInput<'_>, w1: &DeviceBuf) -> Result<DeviceBuf> {
         let (lat, h, m) = (input.lat, input.hidden, input.g_f32.len());
-        let w1 = self.dequant(input.w1_nib, input.w1_sc)?;
-        let w2 = self.dequant(input.w2_nib, input.w2_sc)?;
         let z = if m > 0 {
             let x: Vec<f32> = input
                 .x_bf16
                 .iter()
                 .map(|&v| f32::from_bits((v as u32) << 16))
                 .collect();
-            let z = self.project(&self.upload(&x)?, &w1, m, h, lat)?;
+            let z = self.project(&self.upload(&x)?, w1, m, h, lat)?;
             self.activate(&z, input.g_f32, h, input.clamp_scale)?;
             z
         } else {
             self.floats(1)?
         };
+        Ok(z)
+    }
+
+    fn rank(&self, input: ExpertInput<'_>) -> Result<Ranked> {
+        let (lat, h, m) = (input.lat, input.hidden, input.g_f32.len());
+        let w1 = self.dequant(input.w1_nib, input.w1_sc)?;
+        let w2 = self.dequant(input.w2_nib, input.w2_sc)?;
+        let z = self.activations(input, &w1)?;
         let w1_sq = self.row_sq(&w1, None, h, lat)?;
         let w2_norm = self.col_norms(&w2, lat, h)?;
         let z_norm = self.col_norms(&z, m, h)?;
@@ -513,12 +571,7 @@ impl ReapPpSolver {
         opts: &RefitOptions,
     ) -> Result<(Vec<usize>, Vec<u8>, Vec<u8>, bool)> {
         input.validate(&[k])?;
-        if [opts.alpha, opts.gptq_damp]
-            .iter()
-            .any(|v| !v.is_finite() || *v < 0.)
-        {
-            return Err("invalid REAP++ ridge".into());
-        }
+        opts.validate()?;
         let (lat, h, m) = (input.lat, input.hidden, input.g_f32.len());
         if k == h {
             return Ok((
@@ -574,11 +627,13 @@ impl ReapPpSolver {
         Ok((perm, nib, sc, apply))
     }
 
-    fn rank_ernie(&self, input: ErnieExpertInput<'_>) -> Result<Ranked> {
+    fn activations_ernie(
+        &self,
+        input: ErnieExpertInput<'_>,
+        gate: &DeviceBuf,
+        up: &DeviceBuf,
+    ) -> Result<DeviceBuf> {
         let (lat, h, m) = (input.lat, input.inter, input.g_f32.len());
-        let gate = self.dequant(input.w_gate_nib, input.w_gate_sc)?;
-        let up = self.dequant(input.w_up_nib, input.w_up_sc)?;
-        let w2 = self.dequant(input.w_down_nib, input.w_down_sc)?;
         let z = self.floats(m * h)?;
         if m > 0 {
             let x: Vec<_> = input
@@ -587,8 +642,8 @@ impl ReapPpSolver {
                 .map(|&v| f32::from_bits((v as u32) << 16))
                 .collect();
             let x = self.upload(&x)?;
-            let g = self.project(&x, &gate, m, h, lat)?;
-            let u = self.project(&x, &up, m, h, lat)?;
+            let g = self.project(&x, gate, m, h, lat)?;
+            let u = self.project(&x, up, m, h, lat)?;
             let weights = self.upload(input.g_f32)?;
             launch!(
                 self,
@@ -604,6 +659,15 @@ impl ReapPpSolver {
                 input.linear_beta
             );
         }
+        Ok(z)
+    }
+
+    fn rank_ernie(&self, input: ErnieExpertInput<'_>) -> Result<Ranked> {
+        let (lat, h, m) = (input.lat, input.inter, input.g_f32.len());
+        let gate = self.dequant(input.w_gate_nib, input.w_gate_sc)?;
+        let up = self.dequant(input.w_up_nib, input.w_up_sc)?;
+        let w2 = self.dequant(input.w_down_nib, input.w_down_sc)?;
+        let z = self.activations_ernie(input, &gate, &up)?;
         let gate_sq = self.row_sq(&gate, None, h, lat)?;
         let up_sq = self.row_sq(&up, None, h, lat)?;
         let down_norm = self.col_norms(&w2, lat, h)?;
@@ -672,12 +736,7 @@ impl ReapPpSolver {
         opts: &RefitOptions,
     ) -> Result<(Vec<usize>, Vec<u8>, Vec<u8>, bool)> {
         input.validate(&[k])?;
-        if [opts.alpha, opts.gptq_damp]
-            .iter()
-            .any(|v| !v.is_finite() || *v < 0.)
-        {
-            return Err("invalid REAP++ ridge".into());
-        }
+        opts.validate()?;
         let (lat, h, m) = (input.lat, input.inter, input.g_f32.len());
         if k == h {
             return Ok((
@@ -733,11 +792,13 @@ impl ReapPpSolver {
         Ok((perm, nib, sc, apply))
     }
 
-    fn rank_deepseek(&self, input: DeepseekExpertInput<'_>) -> Result<Ranked> {
+    fn activations_deepseek(
+        &self,
+        input: DeepseekExpertInput<'_>,
+        gate: &DeviceBuf,
+        up: &DeviceBuf,
+    ) -> Result<DeviceBuf> {
         let (lat, h, m) = (input.h, input.inter, input.g_f32.len());
-        let gate = self.dequant_mx(input.w_gate_data, input.w_gate_sc, input.in_mxfp8)?;
-        let up = self.dequant_mx(input.w_up_data, input.w_up_sc, input.in_mxfp8)?;
-        let w2 = self.dequant_mx(input.w_down_data, input.w_down_sc, input.in_mxfp8)?;
         let z = self.floats(m * h)?;
         if m > 0 {
             let x: Vec<_> = input
@@ -746,8 +807,8 @@ impl ReapPpSolver {
                 .map(|&v| f32::from_bits((v as u32) << 16))
                 .collect();
             let x = self.upload(&x)?;
-            let g = self.project(&x, &gate, m, h, lat)?;
-            let u = self.project(&x, &up, m, h, lat)?;
+            let g = self.project(&x, gate, m, h, lat)?;
+            let u = self.project(&x, up, m, h, lat)?;
             let weights = self.upload(input.g_f32)?;
             launch!(
                 self,
@@ -762,6 +823,15 @@ impl ReapPpSolver {
                 input.limit
             );
         }
+        Ok(z)
+    }
+
+    fn rank_deepseek(&self, input: DeepseekExpertInput<'_>) -> Result<Ranked> {
+        let (lat, h, m) = (input.h, input.inter, input.g_f32.len());
+        let gate = self.dequant_mx(input.w_gate_data, input.w_gate_sc, input.in_mxfp8)?;
+        let up = self.dequant_mx(input.w_up_data, input.w_up_sc, input.in_mxfp8)?;
+        let w2 = self.dequant_mx(input.w_down_data, input.w_down_sc, input.in_mxfp8)?;
+        let z = self.activations_deepseek(input, &gate, &up)?;
         let gate_sq = self.row_sq(&gate, None, h, lat)?;
         let up_sq = self.row_sq(&up, None, h, lat)?;
         let down_norm = self.col_norms(&w2, lat, h)?;
@@ -831,12 +901,7 @@ impl ReapPpSolver {
         opts: &RefitOptions,
     ) -> Result<(Vec<usize>, Vec<u8>, Vec<u8>, bool)> {
         input.validate(&[k])?;
-        if [opts.alpha, opts.gptq_damp]
-            .iter()
-            .any(|v| !v.is_finite() || *v < 0.)
-        {
-            return Err("invalid REAP++ ridge".into());
-        }
+        opts.validate()?;
         let (lat, h, m) = (input.h, input.inter, input.g_f32.len());
         if out_mxfp8 && !input.in_mxfp8 {
             return Err("cannot upcast MXFP4 experts to MXFP8".into());
@@ -896,6 +961,199 @@ impl ReapPpSolver {
             self.quant_mx(&ws, lat, k, None, out_mxfp8)?
         };
         Ok((perm, data, sc, apply))
+    }
+
+    /// The production solver sees only even routes. Odd routes are projected after packing.
+    pub fn eval_holdout_expert(
+        &self,
+        input: ExpertInput<'_>,
+        k: usize,
+        opts: &RefitOptions,
+    ) -> Result<ExpertHoldoutResult> {
+        input.validate(&[k])?;
+        opts.validate()?;
+        if input.g_f32.len() < 2 {
+            return Ok(ExpertHoldoutResult::default());
+        }
+        let [a, b] = split_alternating_samples(input.x_bf16, input.g_f32, input.lat);
+        let packed = self.prune_and_refit_expert(
+            ExpertInput {
+                x_bf16: &a.x,
+                g_f32: &a.g,
+                ..input
+            },
+            k,
+            opts,
+        )?;
+        let eval = ExpertInput {
+            x_bf16: &b.x,
+            g_f32: &b.g,
+            ..input
+        };
+        let z = self.activations(eval, &self.dequant(input.w1_nib, input.w1_sc)?)?;
+        let w2 = self.dequant(input.w2_nib, input.w2_sc)?;
+        self.holdout_error(
+            b.g.len(),
+            input.lat,
+            input.hidden,
+            z,
+            w2,
+            packed,
+            false,
+            None,
+        )
+    }
+
+    pub fn eval_holdout_ernie_expert(
+        &self,
+        input: ErnieExpertInput<'_>,
+        k: usize,
+        opts: &RefitOptions,
+    ) -> Result<ExpertHoldoutResult> {
+        input.validate(&[k])?;
+        opts.validate()?;
+        if input.g_f32.len() < 2 {
+            return Ok(ExpertHoldoutResult::default());
+        }
+        let [a, b] = split_alternating_samples(input.x_bf16, input.g_f32, input.lat);
+        let packed = self.prune_and_refit_ernie_expert(
+            ErnieExpertInput {
+                x_bf16: &a.x,
+                g_f32: &a.g,
+                ..input
+            },
+            k,
+            opts,
+        )?;
+        let eval = ErnieExpertInput {
+            x_bf16: &b.x,
+            g_f32: &b.g,
+            ..input
+        };
+        let z = self.activations_ernie(
+            eval,
+            &self.dequant(input.w_gate_nib, input.w_gate_sc)?,
+            &self.dequant(input.w_up_nib, input.w_up_sc)?,
+        )?;
+        let w2 = self.dequant(input.w_down_nib, input.w_down_sc)?;
+        self.holdout_error(
+            b.g.len(),
+            input.lat,
+            input.inter,
+            z,
+            w2,
+            packed,
+            false,
+            None,
+        )
+    }
+
+    pub fn eval_holdout_deepseek_expert(
+        &self,
+        input: DeepseekExpertInput<'_>,
+        k: usize,
+        out_mxfp8: bool,
+        opts: &RefitOptions,
+    ) -> Result<ExpertHoldoutResult> {
+        input.validate(&[k])?;
+        opts.validate()?;
+        if out_mxfp8 && !input.in_mxfp8 {
+            return Err("cannot upcast MXFP4 experts to MXFP8".into());
+        }
+        if input.g_f32.len() < 2 {
+            return Ok(ExpertHoldoutResult::default());
+        }
+        let [a, b] = split_alternating_samples(input.x_bf16, input.g_f32, input.h);
+        let packed = self.prune_and_refit_deepseek_expert(
+            DeepseekExpertInput {
+                x_bf16: &a.x,
+                g_f32: &a.g,
+                ..input
+            },
+            k,
+            out_mxfp8,
+            opts,
+        )?;
+        let eval = DeepseekExpertInput {
+            x_bf16: &b.x,
+            g_f32: &b.g,
+            ..input
+        };
+        let full = |data, sc| self.dequant_mx(data, sc, input.in_mxfp8);
+        let z = self.activations_deepseek(
+            eval,
+            &full(input.w_gate_data, input.w_gate_sc)?,
+            &full(input.w_up_data, input.w_up_sc)?,
+        )?;
+        // Conversion changes the activation as well as down, even at full width.
+        let converted = if input.in_mxfp8 && !out_mxfp8 {
+            let requant = |data, sc| {
+                let blob = self.requant_mxfp8_rows_to_mxfp4(data, sc, &packed.0, input.h)?;
+                let (nib, scales) = blob.split_at(k * input.h / 2);
+                self.dequant(nib, scales)
+            };
+            Some(self.activations_deepseek(
+                DeepseekExpertInput { inter: k, ..eval },
+                &requant(input.w_gate_data, input.w_gate_sc)?,
+                &requant(input.w_up_data, input.w_up_sc)?,
+            )?)
+        } else {
+            None
+        };
+        let w2 = full(input.w_down_data, input.w_down_sc)?;
+        self.holdout_error(
+            b.g.len(),
+            input.h,
+            input.inter,
+            z,
+            w2,
+            packed,
+            out_mxfp8,
+            converted,
+        )
+    }
+
+    fn holdout_error(
+        &self,
+        m: usize,
+        lat: usize,
+        h: usize,
+        z: DeviceBuf,
+        w2: DeviceBuf,
+        (keep, data, sc, refit): (Vec<usize>, Vec<u8>, Vec<u8>, bool),
+        out_mxfp8: bool,
+        converted: Option<DeviceBuf>,
+    ) -> Result<ExpertHoldoutResult> {
+        let k = keep.len();
+        let y = self.project(&z, &w2, m, lat, h)?;
+        drop(w2);
+        let energy = |other| -> Result<f64> {
+            Ok(self
+                .row_sq(&y, other, m, lat)?
+                .into_iter()
+                .map(f64::from)
+                .sum())
+        };
+        let y_sq = energy(None)?;
+        let err_sq = if k == h && converted.is_none() {
+            0.
+        } else {
+            let kept = if let Some(kept) = converted {
+                kept
+            } else {
+                let ids = self.upload(&keep.iter().map(|&i| i as i32).collect::<Vec<_>>())?;
+                self.gather(&z, &ids, m, h, k)?
+            };
+            let down = self.dequant_mx(&data, &sc, out_mxfp8)?;
+            let pred = self.project(&kept, &down, m, lat, k)?;
+            energy(Some(&pred))?
+        };
+        Ok(ExpertHoldoutResult {
+            err_sq,
+            y_sq,
+            refit,
+            eval_rows: m,
+        })
     }
 
     /// Gather complete MXFP8 rows in ActOrder, returning MXFP4 [nibbles || scales].

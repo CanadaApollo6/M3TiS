@@ -23,7 +23,7 @@ use crate::engine::{
 };
 use crate::glm53::{ForwardOpts, GenerateResult, LoadSummary, SpecDecodeStats};
 use crate::inkling2_dspark::{DraftKvSnapshot, Inkling2DSparkConfig, Inkling2DSparkDrafter};
-use crate::inkling2_exl3::{Inkling2Exl3Moe, block_cache_tag, load_block_scale_slab};
+use crate::inkling2_exl3::{Inkling2Exl3Moe, block_cache_tag};
 use crate::prefix_disk::{
     fnv1a_u64, max_bytes_from_gib, read_blob, read_f32_vec as read_disk_f32_vec,
     read_tiered_kv_snapshot, read_u16_vec, read_u32_le, read_u64_le, read_u8, write_blob,
@@ -1676,16 +1676,17 @@ impl Inkling2LoopEngine {
             // shard identities are included separately in the weight and prefix fingerprints.
             if let Some(scales) = &mut exl3_scales {
                 let digest = idx.raw_read_digest();
-                if let Some(map) = &block_map {
-                    let mut scratch = vec![0; map.orig_inter * 2];
-                    for sc in 0..NUM_SCALES {
-                        load_block_scale_slab(&idx, map, sc, scales.ram_slice_mut(sc), &mut scratch)?;
-                    }
-                } else {
-                    for layer in 0..cfg.num_layers {
-                        for expert in 0..cfg.num_experts {
+                let mut scratch = vec![0; block_map.as_ref().map_or(0, |m| m.orig_inter * 2)];
+                for layer in 0..cfg.num_layers {
+                    for expert in 0..cfg.num_experts {
+                        let key = layer * cfg.num_experts + expert;
+                        if let Some(map) = &block_map {
+                            scales.load_expert_masked(
+                                &idx, "model.llm.", layer, expert, key, map, &mut scratch,
+                            )?;
+                        } else {
                             scales.load_expert_from_safetensors(
-                                &idx, "model.llm.", layer, expert, layer * cfg.num_experts + expert,
+                                &idx, "model.llm.", layer, expert, key,
                             )?;
                         }
                     }

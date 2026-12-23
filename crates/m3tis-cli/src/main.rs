@@ -159,7 +159,12 @@ fn print_usage() {
     eprintln!("  m3tis pack-v2 <hot_3b.m3tis> <out_v2.m3tis> (--cold-pack <2b.m3tis> | --requant-cold-2b) [--zipf <hits.bin>] [--hot-frac 0.30] [--dense-prefix 0] [--protect-address-layers | --no-protect-address-layers] [--force]");
     eprintln!("  m3tis reap <calibrate|prune|prune-neurons|info> ...  (REAP++ for Mistral 5, ERNIE-5.5, DeepSeek-V4/V4.1 and INTELLECT-4)");
     eprintln!("  m3tis reap calibrate <model> --corpus <file> --out <profile> [--traces-dir <dir>]");
-    eprintln!("  m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0..1.0> [--out-format auto|mxfp4|mxfp8]");
+    eprintln!(
+        "  m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0..1.0> [--out-format auto|mxfp4|mxfp8] [--eval-holdout]"
+    );
+    eprintln!(
+        "  m3tis reap prune-neurons <in.m3tis> <traces_dir> --ratio <0.0..1.0> --eval-holdout-only"
+    );
 }
 
 fn resolve_ckpt_and_pack(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
