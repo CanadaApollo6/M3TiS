@@ -1,4 +1,4 @@
-//! Offline Mistral 5 sub-expert pruning. Only ReapPpSolver::new loads the
+//! Offline Mistral 5, ERNIE-5.5 and DeepSeek-V4 sub-expert pruning. Only ReapPpSolver::new loads the
 //! numerical libraries. The inference kernels have no cuBLAS/cuSOLVER dependency.
 mod linalg;
 use crate::{CudaContext, CudaModule, DeviceBuf, Stream};
@@ -18,6 +18,111 @@ pub struct ExpertInput<'a> {
     pub x_bf16: &'a [u16],
     pub g_f32: &'a [f32],
     pub clamp_scale: f32,
+}
+
+/// Native ERNIE-5.5 gate/up [inter, lat], down [lat, inter] and token-major routes.
+#[derive(Clone, Copy)]
+pub struct ErnieExpertInput<'a> {
+    pub lat: usize,
+    pub inter: usize,
+    pub w_gate_nib: &'a [u8],
+    pub w_gate_sc: &'a [u8],
+    pub w_up_nib: &'a [u8],
+    pub w_up_sc: &'a [u8],
+    pub w_down_nib: &'a [u8],
+    pub w_down_sc: &'a [u8],
+    pub x_bf16: &'a [u16],
+    pub g_f32: &'a [f32],
+    pub beta: f32,
+    pub linear_beta: f32,
+}
+
+impl ErnieExpertInput<'_> {
+    fn validate(self, widths: &[usize]) -> Result<()> {
+        let (lat, h, m) = (self.lat, self.inter, self.g_f32.len());
+        let n = check_size(h, lat)?;
+        check_size(m, h)?;
+        if lat == 0
+            || lat % 32 != 0
+            || h == 0
+            || h % 32 != 0
+            || self.x_bf16.len() != check_size(m, lat)?
+            || widths.is_empty()
+            || widths.iter().any(|&k| k == 0 || k % 32 != 0 || k > h)
+        {
+            return Err("invalid ERNIE REAP++ dimensions or widths".into());
+        }
+        for (nib, sc) in [
+            (self.w_gate_nib, self.w_gate_sc),
+            (self.w_up_nib, self.w_up_sc),
+            (self.w_down_nib, self.w_down_sc),
+        ] {
+            if nib.len() != n / 2 || sc.len() != n / 32 || sc.contains(&255) {
+                return Err("invalid ERNIE REAP++ MXFP4 component".into());
+            }
+        }
+        if [self.beta, self.linear_beta]
+            .iter()
+            .any(|v| !v.is_finite() || *v <= 0.)
+            || self.g_f32.iter().any(|v| !v.is_finite())
+            || self.x_bf16.iter().any(|v| v & 0x7f80 == 0x7f80)
+        {
+            return Err("non-finite or invalid ERNIE REAP++ input".into());
+        }
+        Ok(())
+    }
+}
+
+/// Native DeepSeek gate/up [inter, h], down [h, inter] and token-major routes.
+#[derive(Clone, Copy)]
+pub struct DeepseekExpertInput<'a> {
+    pub h: usize,
+    pub inter: usize,
+    pub in_mxfp8: bool,
+    pub w_gate_data: &'a [u8],
+    pub w_gate_sc: &'a [u8],
+    pub w_up_data: &'a [u8],
+    pub w_up_sc: &'a [u8],
+    pub w_down_data: &'a [u8],
+    pub w_down_sc: &'a [u8],
+    pub x_bf16: &'a [u16],
+    pub g_f32: &'a [f32],
+    pub limit: f32,
+}
+
+impl DeepseekExpertInput<'_> {
+    fn validate(self, widths: &[usize]) -> Result<()> {
+        let (lat, h, m) = (self.h, self.inter, self.g_f32.len());
+        let n = check_size(h, lat)?;
+        check_size(m, h)?;
+        if lat == 0
+            || lat % 32 != 0
+            || h == 0
+            || h % 32 != 0
+            || self.x_bf16.len() != check_size(m, lat)?
+            || widths.is_empty()
+            || widths.iter().any(|&k| k == 0 || k % 32 != 0 || k > h)
+        {
+            return Err("invalid DeepSeek REAP++ dimensions or widths".into());
+        }
+        let bytes = if self.in_mxfp8 { n } else { n / 2 };
+        for (data, sc) in [
+            (self.w_gate_data, self.w_gate_sc),
+            (self.w_up_data, self.w_up_sc),
+            (self.w_down_data, self.w_down_sc),
+        ] {
+            if data.len() != bytes || sc.len() != n / 32 || sc.contains(&255) {
+                return Err("invalid DeepSeek REAP++ MX component".into());
+            }
+        }
+        if !self.limit.is_finite()
+            || self.g_f32.iter().any(|v| !v.is_finite())
+            || self.x_bf16.iter().any(|v| v & 0x7f80 == 0x7f80)
+        {
+            return Err("non-finite or invalid DeepSeek REAP++ input".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -64,7 +169,10 @@ struct Ranked {
 
 macro_rules! launch {
     ($s:expr,$kernel:literal,$n:expr,$($arg:expr),+ $(,)?) => {{
-        let f=$s.module.function(concat!("reap_",$kernel))?;
+        launch!(@named $s, concat!("reap_",$kernel), $n, $($arg),+);
+    }};
+    (@named $s:expr,$kernel:expr,$n:expr,$($arg:expr),+ $(,)?) => {{
+        let f=$s.module.function($kernel)?;
         let grid=($n).div_ceil(256) as u32;
         unsafe {
             f.launch((grid,1,1),(256,1,1),0,&$s.stream,
@@ -151,13 +259,16 @@ impl ReapPpSolver {
         Ok(v)
     }
     fn dequant(&self, nib: &[u8], scale: &[u8]) -> Result<DeviceBuf> {
-        let n = nib.len() * 2;
+        self.dequant_mx(nib, scale, false)
+    }
+    fn dequant_mx(&self, data: &[u8], scale: &[u8], mxfp8: bool) -> Result<DeviceBuf> {
+        let n = if mxfp8 { data.len() } else { data.len() * 2 };
         let x = self.floats(n)?;
-        let codes = self.upload(nib)?;
+        let codes = self.upload(data)?;
         let sc = self.upload(scale)?;
         launch!(
-            self,
-            "mxfp4_dequant_f32",
+            @named self,
+            if mxfp8 { "reap_mxfp8_dequant_f32" } else { "reap_mxfp4_dequant_f32" },
             n,
             codes.ptr(),
             sc.ptr(),
@@ -173,7 +284,18 @@ impl ReapPpSolver {
         k: usize,
         u: Option<&DeviceBuf>,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let nib = self.ctx.alloc_device(lat * k / 2)?;
+        self.quant_mx(w, lat, k, u, false)
+    }
+    fn quant_mx(
+        &self,
+        w: &DeviceBuf,
+        lat: usize,
+        k: usize,
+        u: Option<&DeviceBuf>,
+        mxfp8: bool,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let bytes = if mxfp8 { lat * k } else { lat * k / 2 };
+        let data = self.ctx.alloc_device(bytes)?;
         let sc = self.ctx.alloc_device(lat * k / 32)?;
         let bad = self.upload(&[0i32])?;
         let step = if u.is_some() { 128 } else { k };
@@ -183,11 +305,11 @@ impl ReapPpSolver {
             let more = i + width < k;
             let err_ptr = if more { err.ptr() } else { 0 };
             launch!(
-                self,
-                "mxfp4_quant_f32",
+                @named self,
+                if mxfp8 { "reap_mxfp8_quant_f32" } else { "reap_mxfp4_quant_f32" },
                 lat * width,
                 w.ptr(),
-                nib.ptr(),
+                data.ptr(),
                 sc.ptr(),
                 err_ptr,
                 bad.ptr(),
@@ -201,10 +323,10 @@ impl ReapPpSolver {
             }
         }
         if self.download::<i32>(&bad, 1)?[0] != 0 {
-            return Err("non-finite REAP++ W2, aborting repack".into());
+            return Err("non-finite REAP++ weight, aborting repack".into());
         }
         Ok((
-            self.download(&nib, lat * k / 2)?,
+            self.download(&data, bytes)?,
             self.download(&sc, lat * k / 32)?,
         ))
     }
@@ -452,6 +574,361 @@ impl ReapPpSolver {
         Ok((perm, nib, sc, apply))
     }
 
+    fn rank_ernie(&self, input: ErnieExpertInput<'_>) -> Result<Ranked> {
+        let (lat, h, m) = (input.lat, input.inter, input.g_f32.len());
+        let gate = self.dequant(input.w_gate_nib, input.w_gate_sc)?;
+        let up = self.dequant(input.w_up_nib, input.w_up_sc)?;
+        let w2 = self.dequant(input.w_down_nib, input.w_down_sc)?;
+        let z = self.floats(m * h)?;
+        if m > 0 {
+            let x: Vec<_> = input
+                .x_bf16
+                .iter()
+                .map(|&v| f32::from_bits((v as u32) << 16))
+                .collect();
+            let x = self.upload(&x)?;
+            let g = self.project(&x, &gate, m, h, lat)?;
+            let u = self.project(&x, &up, m, h, lat)?;
+            let weights = self.upload(input.g_f32)?;
+            launch!(
+                self,
+                "situ_weighted_f32",
+                m * h,
+                g.ptr(),
+                u.ptr(),
+                weights.ptr(),
+                z.ptr(),
+                (m * h) as i32,
+                h as i32,
+                input.beta,
+                input.linear_beta
+            );
+        }
+        let gate_sq = self.row_sq(&gate, None, h, lat)?;
+        let up_sq = self.row_sq(&up, None, h, lat)?;
+        let down_norm = self.col_norms(&w2, lat, h)?;
+        let z_norm = self.col_norms(&z, m, h)?;
+        let scores: Vec<_> = (0..h)
+            .map(|j| {
+                let prior = (gate_sq[j] + up_sq[j]).sqrt() * down_norm[j];
+                if m == 0 {
+                    prior
+                } else {
+                    z_norm[j] * down_norm[j] + 1e-9 * prior
+                }
+            })
+            .collect();
+        if scores.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite ERNIE neuron score".into());
+        }
+        let mut perm: Vec<_> = (0..h).collect();
+        perm.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+        Ok(Ranked { perm, w2, z })
+    }
+
+    pub fn score_ernie_expert_curves(
+        &self,
+        input: ErnieExpertInput<'_>,
+        widths: &[usize],
+    ) -> Result<ExpertCurveResult> {
+        input.validate(widths)?;
+        let (lat, h, m) = (input.lat, input.inter, input.g_f32.len());
+        let mut result = ExpertCurveResult {
+            y_sq: 0.,
+            reap_score: 0.,
+            err_del: vec![0.; widths.len()],
+        };
+        if m == 0 {
+            return Ok(result);
+        }
+        let Ranked { perm, w2, z } = self.rank_ernie(input)?;
+        let y = self.project(&z, &w2, m, lat, h)?;
+        let sq = self.row_sq(&y, None, m, lat)?;
+        result.y_sq = sq.iter().map(|&v| v as f64).sum();
+        result.reap_score = sq.iter().map(|v| v.sqrt() as f64).sum();
+        let indices = self.upload(&perm.iter().map(|&j| j as i32).collect::<Vec<_>>())?;
+        for (&k, err) in widths.iter().zip(&mut result.err_del) {
+            if k == h {
+                continue;
+            }
+            let zs = self.gather(&z, &indices, m, h, k)?;
+            let ws = self.gather(&w2, &indices, lat, h, k)?;
+            let kept = self.project(&zs, &ws, m, lat, k)?;
+            *err = self
+                .row_sq(&y, Some(&kept), m, lat)?
+                .into_iter()
+                .map(f64::from)
+                .sum();
+        }
+        Ok(result)
+    }
+
+    /// Returns shared gate/up row indices, packed down nibbles, down scales and refit status.
+    #[allow(clippy::type_complexity)]
+    pub fn prune_and_refit_ernie_expert(
+        &self,
+        input: ErnieExpertInput<'_>,
+        k: usize,
+        opts: &RefitOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>, Vec<u8>, bool)> {
+        input.validate(&[k])?;
+        if [opts.alpha, opts.gptq_damp]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Err("invalid REAP++ ridge".into());
+        }
+        let (lat, h, m) = (input.lat, input.inter, input.g_f32.len());
+        if k == h {
+            return Ok((
+                (0..h).collect(),
+                input.w_down_nib.to_vec(),
+                input.w_down_sc.to_vec(),
+                false,
+            ));
+        }
+        let apply = opts.do_chol
+            && m > 0
+            && m >= opts.min_cal_toks
+            && (opts.max_refit_width == 0 || k <= opts.max_refit_width);
+        let Ranked { mut perm, w2, z } = self.rank_ernie(input)?;
+        perm.truncate(k);
+        if !(apply && opts.do_gptq) {
+            perm.sort_unstable();
+        }
+        let ids = self.upload(&perm.iter().map(|&j| j as i32).collect::<Vec<_>>())?;
+        let ws = self.gather(&w2, &ids, lat, h, k)?;
+        let (nib, sc) = if apply {
+            check_size(k, k)?;
+            let zs = self.gather(&z, &ids, m, h, k)?;
+            let residual = self.project(&z, &w2, m, lat, h)?;
+            let pred = self.project(&zs, &ws, m, lat, k)?;
+            launch!(
+                self,
+                "axpy_f32",
+                m * lat,
+                residual.ptr(),
+                pred.ptr(),
+                (m * lat) as i32,
+                -1f32
+            );
+            let problem = Problem {
+                z: &zs,
+                r: &residual,
+                w: &ws,
+                m,
+                k,
+                lat,
+                opts,
+            };
+            match self.refit(&problem, &self.linalg.single) {
+                Ok(packed) => packed,
+                Err(first) => self.refit(&problem, &self.linalg.double).map_err(|e| {
+                    format!("REAP++ FP32 failed ({first}), FP64 retry failed ({e})")
+                })?,
+            }
+        } else {
+            self.quant(&ws, lat, k, None)?
+        };
+        Ok((perm, nib, sc, apply))
+    }
+
+    fn rank_deepseek(&self, input: DeepseekExpertInput<'_>) -> Result<Ranked> {
+        let (lat, h, m) = (input.h, input.inter, input.g_f32.len());
+        let gate = self.dequant_mx(input.w_gate_data, input.w_gate_sc, input.in_mxfp8)?;
+        let up = self.dequant_mx(input.w_up_data, input.w_up_sc, input.in_mxfp8)?;
+        let w2 = self.dequant_mx(input.w_down_data, input.w_down_sc, input.in_mxfp8)?;
+        let z = self.floats(m * h)?;
+        if m > 0 {
+            let x: Vec<_> = input
+                .x_bf16
+                .iter()
+                .map(|&v| f32::from_bits((v as u32) << 16))
+                .collect();
+            let x = self.upload(&x)?;
+            let g = self.project(&x, &gate, m, h, lat)?;
+            let u = self.project(&x, &up, m, h, lat)?;
+            let weights = self.upload(input.g_f32)?;
+            launch!(
+                self,
+                "swiglu_weighted_f32",
+                m * h,
+                g.ptr(),
+                u.ptr(),
+                weights.ptr(),
+                z.ptr(),
+                (m * h) as i32,
+                h as i32,
+                input.limit
+            );
+        }
+        let gate_sq = self.row_sq(&gate, None, h, lat)?;
+        let up_sq = self.row_sq(&up, None, h, lat)?;
+        let down_norm = self.col_norms(&w2, lat, h)?;
+        let z_norm = self.col_norms(&z, m, h)?;
+        let scores: Vec<_> = (0..h)
+            .map(|j| {
+                let prior = (gate_sq[j] + up_sq[j]).sqrt() * down_norm[j];
+                if m == 0 {
+                    prior
+                } else {
+                    z_norm[j] * down_norm[j] + 1e-9 * prior
+                }
+            })
+            .collect();
+        if scores.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite DeepSeek neuron score".into());
+        }
+        let mut perm: Vec<_> = (0..h).collect();
+        perm.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+        Ok(Ranked { perm, w2, z })
+    }
+
+    pub fn score_deepseek_expert_curves(
+        &self,
+        input: DeepseekExpertInput<'_>,
+        widths: &[usize],
+    ) -> Result<ExpertCurveResult> {
+        input.validate(widths)?;
+        let (lat, h, m) = (input.h, input.inter, input.g_f32.len());
+        let mut result = ExpertCurveResult {
+            y_sq: 0.,
+            reap_score: 0.,
+            err_del: vec![0.; widths.len()],
+        };
+        if m == 0 {
+            return Ok(result);
+        }
+        let Ranked { perm, w2, z } = self.rank_deepseek(input)?;
+        let y = self.project(&z, &w2, m, lat, h)?;
+        let sq = self.row_sq(&y, None, m, lat)?;
+        result.y_sq = sq.iter().map(|&v| v as f64).sum();
+        result.reap_score = sq.iter().map(|v| v.sqrt() as f64).sum();
+        let indices = self.upload(&perm.iter().map(|&j| j as i32).collect::<Vec<_>>())?;
+        for (&k, err) in widths.iter().zip(&mut result.err_del) {
+            if k == h {
+                continue;
+            }
+            let zs = self.gather(&z, &indices, m, h, k)?;
+            let ws = self.gather(&w2, &indices, lat, h, k)?;
+            let kept = self.project(&zs, &ws, m, lat, k)?;
+            *err = self
+                .row_sq(&y, Some(&kept), m, lat)?
+                .into_iter()
+                .map(f64::from)
+                .sum();
+        }
+        Ok(result)
+    }
+
+    /// Returns shared gate/up row indices, packed down codes, down scales and refit status.
+    #[allow(clippy::type_complexity)]
+    pub fn prune_and_refit_deepseek_expert(
+        &self,
+        input: DeepseekExpertInput<'_>,
+        k: usize,
+        out_mxfp8: bool,
+        opts: &RefitOptions,
+    ) -> Result<(Vec<usize>, Vec<u8>, Vec<u8>, bool)> {
+        input.validate(&[k])?;
+        if [opts.alpha, opts.gptq_damp]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Err("invalid REAP++ ridge".into());
+        }
+        let (lat, h, m) = (input.h, input.inter, input.g_f32.len());
+        if out_mxfp8 && !input.in_mxfp8 {
+            return Err("cannot upcast MXFP4 experts to MXFP8".into());
+        }
+        if k == h {
+            let (data, sc) = if input.in_mxfp8 == out_mxfp8 {
+                (input.w_down_data.to_vec(), input.w_down_sc.to_vec())
+            } else {
+                let down = self.dequant_mx(input.w_down_data, input.w_down_sc, true)?;
+                self.quant(&down, lat, h, None)?
+            };
+            return Ok(((0..h).collect(), data, sc, false));
+        }
+        let apply = opts.do_chol
+            && m > 0
+            && m >= opts.min_cal_toks
+            && (opts.max_refit_width == 0 || k <= opts.max_refit_width);
+        let Ranked { mut perm, w2, z } = self.rank_deepseek(input)?;
+        perm.truncate(k);
+        if !(apply && opts.do_gptq) {
+            perm.sort_unstable();
+        }
+        let ids = self.upload(&perm.iter().map(|&j| j as i32).collect::<Vec<_>>())?;
+        let ws = self.gather(&w2, &ids, lat, h, k)?;
+        let (data, sc) = if apply {
+            check_size(k, k)?;
+            let zs = self.gather(&z, &ids, m, h, k)?;
+            let residual = self.project(&z, &w2, m, lat, h)?;
+            let pred = self.project(&zs, &ws, m, lat, k)?;
+            launch!(
+                self,
+                "axpy_f32",
+                m * lat,
+                residual.ptr(),
+                pred.ptr(),
+                (m * lat) as i32,
+                -1f32
+            );
+            let problem = Problem {
+                z: &zs,
+                r: &residual,
+                w: &ws,
+                m,
+                k,
+                lat,
+                opts,
+            };
+            match self.refit_mx(&problem, &self.linalg.single, out_mxfp8) {
+                Ok(packed) => packed,
+                Err(first) => self
+                    .refit_mx(&problem, &self.linalg.double, out_mxfp8)
+                    .map_err(|e| {
+                        format!("REAP++ FP32 failed ({first}), FP64 retry failed ({e})")
+                    })?,
+            }
+        } else {
+            self.quant_mx(&ws, lat, k, None, out_mxfp8)?
+        };
+        Ok((perm, data, sc, apply))
+    }
+
+    /// Gather complete MXFP8 rows in ActOrder, returning MXFP4 [nibbles || scales].
+    pub fn requant_mxfp8_rows_to_mxfp4(
+        &self,
+        data: &[u8],
+        sc: &[u8],
+        rows: &[usize],
+        cols: usize,
+    ) -> Result<Vec<u8>> {
+        let n = check_size(rows.len(), cols)?;
+        if n == 0
+            || cols % 32 != 0
+            || data.len() % cols != 0
+            || sc.len() != data.len() / 32
+            || sc.contains(&255)
+            || rows.iter().any(|&r| r >= data.len() / cols)
+        {
+            return Err("invalid REAP++ MXFP8 row selection".into());
+        }
+        let gather_rows = |src: &[u8], stride: usize| {
+            let mut out = Vec::with_capacity(stride * rows.len());
+            for &r in rows {
+                out.extend_from_slice(&src[r * stride..(r + 1) * stride]);
+            }
+            out
+        };
+        let w = self.dequant_mx(&gather_rows(data, cols), &gather_rows(sc, cols / 32), true)?;
+        let (mut codes, scales) = self.quant(&w, rows.len(), cols, None)?;
+        codes.extend(scales);
+        Ok(codes)
+    }
+
     fn widen(&self, x: &DeviceBuf, n: usize) -> Result<DeviceBuf> {
         let out = self.ctx.alloc_device(8 * n)?;
         launch!(self, "widen", n, x.ptr(), out.ptr(), n as i32);
@@ -468,6 +945,15 @@ impl ReapPpSolver {
 
     // Rebuild the Gram and RHS from Z and R on a double-precision retry.
     fn refit<T: From<f32>>(&self, p: &Problem<'_>, ops: &Ops<T>) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.refit_mx(p, ops, false)
+    }
+
+    fn refit_mx<T: From<f32>>(
+        &self,
+        p: &Problem<'_>,
+        ops: &Ops<T>,
+        mxfp8: bool,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
         let double = size_of::<T>() == size_of::<f64>();
         let (k, m, lat) = (p.k, p.m, p.lat);
         let z64 = double.then(|| self.widen(p.z, m * k)).transpose()?;
@@ -570,7 +1056,7 @@ impl ReapPpSolver {
         } else {
             None
         };
-        self.quant(&work, lat, k, u.as_ref())
+        self.quant_mx(&work, lat, k, u.as_ref(), mxfp8)
     }
 }
 

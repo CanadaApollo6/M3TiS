@@ -220,9 +220,7 @@ impl DeepseekV4Config {
         let q = root.get("quantization_config").unwrap_or(&root);
         let kind = match q.get_str("quant_method") {
             Some("exl3") if q.get_str("codebook") == Some("mul1") => ExpertKind::Exl3,
-            Some("modelopt") if q.get_str("quant_algo") == Some("MXFP8") && !v41 => {
-                ExpertKind::Mxfp8
-            }
+            Some("modelopt") if q.get_str("quant_algo") == Some("MXFP8") => ExpertKind::Mxfp8,
             Some("fp8") | None => ExpertKind::Mxfp4,
             _ => return Err("unsupported DeepSeek quantization".into()),
         };
@@ -345,54 +343,143 @@ impl DeepseekV4Config {
         }
         Ok(ChatTemplateKind::DeepseekV4Unsupported)
     }
-    pub fn check_pack(&self, cat: &PackCatalog) -> Result<()> {
-        self.check_geometry(cat, self.layers, self.experts, self.topk)
+    // REAP++ can narrow routed weights independently of the dense weights,
+    // activation block size, and separate DSpark pack.
+    pub(super) fn pack_kind(&self, cat: &PackCatalog) -> ExpertKind {
+        match (self.kind, cat.version) {
+            (ExpertKind::Mxfp8, PackVersion::V4Mxfp4) => ExpertKind::Mxfp4,
+            _ => self.kind,
+        }
     }
+
+    pub fn check_pack(&self, cat: &PackCatalog) -> Result<()> {
+        self.pack_inters(cat).map(|_| ())
+    }
+
     pub fn check_dspark_pack(&self, cat: &PackCatalog) -> Result<()> {
+        self.draft_config()?.check_pack(cat)
+    }
+
+    pub(super) fn draft_config(&self) -> Result<Self> {
         let ds = self
             .dspark
             .as_ref()
             .ok_or("checkpoint does not declare DSpark")?;
-        self.check_geometry(cat, ds.layers, ds.experts, ds.topk)
+        // The MTP namespace shares the backbone geometry without compression or Engram.
+        let mut draft = self.clone();
+        draft.layers = ds.layers;
+        draft.experts = ds.experts;
+        draft.topk = ds.topk;
+        draft.ratios = vec![0; ds.layers];
+        draft.kv_owner = (0..ds.layers).collect();
+        draft.index_source = vec![false; ds.layers];
+        draft.engram = None;
+        draft.candidate = None;
+        Ok(draft)
     }
-    fn check_geometry(
-        &self,
-        cat: &PackCatalog,
-        layers: usize,
-        experts: usize,
-        topk: usize,
-    ) -> Result<()> {
-        let kind = match cat.version {
-            PackVersion::V4Mxfp4 => ExpertKind::Mxfp4,
-            PackVersion::V5Mxfp8 => ExpertKind::Mxfp8,
-            _ => ExpertKind::Exl3,
-        };
+
+    pub(super) fn pack_inters(&self, cat: &PackCatalog) -> Result<Vec<i32>> {
+        if self.kind != ExpertKind::Exl3 {
+            return validate_mx_pack_geometry(self, cat);
+        }
         let elems = self.h * self.inter;
-        if kind != self.kind
-            || cat.layers != layers
-            || cat.experts_per_layer != experts
-            || cat.entries.len() != layers * experts
-            || (0..layers).any(|l| cat.layer_live_count(l) < topk)
+        if matches!(cat.version, PackVersion::V4Mxfp4 | PackVersion::V5Mxfp8)
+            || cat.layers != self.layers
+            || cat.experts_per_layer != self.experts
+            || cat.entries.len() != self.layers * self.experts
+            || (0..self.layers).any(|l| cat.layer_live_count(l) < self.topk)
             || cat
                 .entries
                 .iter()
                 .filter(|e| !e.is_pruned())
                 .flat_map(|e| e.components)
-                .any(|p| {
-                    p.len
-                        != match kind {
-                            ExpertKind::Mxfp4 => elems / 32 * 17,
-                            ExpertKind::Mxfp8 => elems / 32 * 33,
-                            ExpertKind::Exl3 => elems / 16 * p.k2 as usize,
-                        }
-                })
+                .any(|p| p.len != elems / 16 * p.k2 as usize)
         {
             return Err(format!(
                 "DeepSeek pack does not match {:?} {}x{} experts, {}x{}, top_k={}",
-                self.kind, layers, experts, self.h, self.inter, topk
+                self.kind, self.layers, self.experts, self.h, self.inter, self.topk
             )
             .into());
         }
-        Ok(())
+        Ok(Vec::new())
     }
+}
+
+/// Logical MX intermediate widths in pack order. Tombstones retain their expert IDs.
+pub fn validate_mx_pack_geometry(c: &DeepseekV4Config, catalog: &PackCatalog) -> Result<Vec<i32>> {
+    let divisor = match (c.pack_kind(catalog), catalog.version) {
+        (ExpertKind::Mxfp4, PackVersion::V4Mxfp4) => 2,
+        (ExpertKind::Mxfp8, PackVersion::V5Mxfp8) => 1,
+        _ => {
+            return Err(format!(
+                "DeepSeek {:?} cannot use {:?} MX pack",
+                c.kind, catalog.version
+            )
+            .into());
+        }
+    };
+    let align = c.block[1].max(32);
+    if c.h == 0
+        || c.h > i32::MAX as usize
+        || c.h % 32 != 0
+        || c.inter == 0
+        || c.inter % 32 != 0
+        || c.inter > i32::MAX as usize
+        || c.layers == 0
+        || c.topk == 0
+        || c.topk > c.experts
+        || catalog.layers != c.layers
+        || catalog.experts_per_layer != c.experts
+        || c.layers.checked_mul(c.experts) != Some(catalog.entries.len())
+    {
+        return Err("invalid DeepSeek MX pack dimensions".into());
+    }
+    let row_bytes = c.h / divisor + c.h / 32;
+    let full = row_bytes
+        .checked_mul(c.inter)
+        .and_then(|n| n.checked_next_multiple_of(m3tis_format::SECTOR_BYTES))
+        .ok_or("DeepSeek MX expert size overflow")?;
+    if catalog.max_strides.iter().any(|&s| s == 0 || s > full) {
+        return Err(format!(
+            "DeepSeek MX strides {:?} outside 1..={full}",
+            catalog.max_strides
+        )
+        .into());
+    }
+    crate::engine::validate_pack_live_experts(catalog, c.topk, "DeepSeek")?;
+    let mut inters = Vec::with_capacity(catalog.entries.len());
+    for (key, entry) in catalog.entries.iter().enumerate() {
+        if entry.is_pruned() {
+            if entry
+                .components
+                .iter()
+                .any(|p| p.len != 0 || p.aligned_len != 0)
+            {
+                return Err(format!("partial DeepSeek MX tombstone {key}").into());
+            }
+            inters.push(0);
+            continue;
+        }
+        let [gate, up, down] = entry.components.map(|p| p.len);
+        let width = gate / row_bytes;
+        if gate != up
+            || gate % row_bytes != 0
+            || !(align..=c.inter).contains(&width)
+            || width % align != 0
+            || width % 32 != 0
+            || down != c.h * (width / divisor + width / 32)
+            || entry
+                .components
+                .iter()
+                .zip(catalog.max_strides)
+                .any(|(p, stride)| p.len > p.aligned_len || p.aligned_len > stride)
+        {
+            return Err(format!(
+                "invalid DeepSeek MX expert {key} lengths [{gate}, {up}, {down}] for width {width}, expected a multiple of {align} up to {}",
+                c.inter
+            ).into());
+        }
+        inters.push(width as i32);
+    }
+    Ok(inters)
 }

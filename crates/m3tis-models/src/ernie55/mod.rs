@@ -52,6 +52,65 @@ const EXPERT_COMPONENT_BYTES: usize = LATENT * LATENT / 2 + LATENT * LATENT / 32
 const GIB: f64 = (1u64 << 30) as f64;
 const MIB: f64 = (1u64 << 20) as f64;
 
+/// Return one logical intermediate width per pack key, including any DSpark layers.
+/// Tombstones have width zero. Only the packed weights shrink, never the activation pitch.
+pub fn validate_ernie55_mxfp4_geometry(catalog: &PackCatalog) -> Result<Vec<i32>> {
+    let full_stride = EXPERT_COMPONENT_BYTES.next_multiple_of(4096);
+    if catalog.version != PackVersion::V4Mxfp4
+        || catalog.layers < LAYERS - 1
+        || catalog.experts_per_layer != EXPERTS
+        || catalog.layers.checked_mul(EXPERTS) != Some(catalog.entries.len())
+        || catalog
+            .max_strides
+            .iter()
+            .any(|&s| s == 0 || s > full_stride)
+    {
+        return Err("ERNIE-5.5 requires a native MXFP4 pack with at least 42 layers of 512 experts and strides bounded by the full latent width".into());
+    }
+    let row_bytes = LATENT / 2 + LATENT / 32;
+    let mut inters = Vec::with_capacity(catalog.entries.len());
+    for (key, entry) in catalog.entries.iter().enumerate() {
+        if entry.is_pruned() {
+            if entry
+                .components
+                .iter()
+                .any(|c| c.len != 0 || c.aligned_len != 0)
+            {
+                return Err(format!("ERNIE-5.5 partial tombstone at expert {key}").into());
+            }
+            inters.push(0);
+            continue;
+        }
+        let [gate, up, down] = entry.components;
+        let inter = gate.len / row_bytes;
+        if gate.len != up.len
+            || gate.aligned_len != up.aligned_len
+            || gate.len % row_bytes != 0
+            || !(32..=LATENT).contains(&inter)
+            || inter % 32 != 0
+            || down.len != LATENT * (inter / 2 + inter / 32)
+            || entry
+                .components
+                .iter()
+                .zip(catalog.max_strides)
+                .any(|(c, stride)| c.len > c.aligned_len || c.aligned_len > stride)
+        {
+            return Err(format!(
+                "ERNIE-5.5 expert {key} invalid MXFP4 gate/up/down lengths {}/{}/{} for width {inter}",
+                gate.len, up.len, down.len
+            ).into());
+        }
+        inters.push(inter as i32);
+    }
+    crate::engine::validate_pack_live_experts(catalog, TOP_K, "ERNIE-5.5")?;
+    Ok(inters)
+}
+
+struct TraceFiles {
+    dir: std::path::PathBuf,
+    files: std::collections::HashMap<usize, std::fs::File>,
+}
+
 pub struct Ernie55Engine {
     decode_graphs: decode_graph::DecodeGraphs,
     ctx: Arc<CudaContext>,
@@ -65,6 +124,8 @@ pub struct Ernie55Engine {
     pub(crate) weights: Ernie55Weights,
     pub(crate) state: Ernie55State,
     pub(crate) pool: TieredExpertPool,
+    expert_inters: Vec<i32>,
+    layer_inters: DeviceBuf,
     scratch: Scratch,
     dspark: Option<Dspark>,
     route_io: RouteIo,
@@ -75,6 +136,7 @@ pub struct Ernie55Engine {
     ngram_index: crate::ngram_index::FlatNgramIndex,
     use_ngram_lookup: bool,
     summary: LoadSummary,
+    reap_traces: Option<TraceFiles>,
     reap_profile: Option<ReapProfile>,
     reap_bufs: Option<(DeviceBuf, DeviceBuf)>,
 }
@@ -84,20 +146,7 @@ impl Ernie55Engine {
         let raw_config = std::fs::read(dir.join("config.json"))?;
         let _cfg = Ernie55Config::parse(&raw_config)?;
         let catalog = PackCatalog::open(pack)?;
-        if catalog.version != PackVersion::V4Mxfp4
-            || catalog.layers < LAYERS - 1
-            || catalog.experts_per_layer != EXPERTS
-            || catalog.max_strides != [EXPERT_COMPONENT_BYTES.next_multiple_of(4096); 3]
-            || catalog
-                .entries
-                .iter()
-                .filter(|entry| !entry.is_pruned())
-                .flat_map(|entry| entry.components)
-                .any(|part| part.len != EXPERT_COMPONENT_BYTES)
-            || (0..catalog.layers).any(|l| catalog.layer_live_count(l) < TOP_K)
-        {
-            return Err("ERNIE-5.5 requires a native MXFP4 pack with at least 42 layers of 512 2048×2048 experts (at least top_k live per layer)".into());
-        }
+        validate_ernie55_mxfp4_geometry(&catalog)?;
         Ok(())
     }
 
@@ -115,19 +164,23 @@ impl Ernie55Engine {
             .then(|| std::fs::metadata(pack))
             .transpose()?;
         let catalog = PackCatalog::open(pack)?;
-        if catalog.version != PackVersion::V4Mxfp4
-            || catalog.layers < LAYERS - 1
-            || catalog.experts_per_layer != EXPERTS
-            || catalog.max_strides != [EXPERT_COMPONENT_BYTES.next_multiple_of(4096); 3]
-            || catalog
-                .entries
-                .iter()
-                .filter(|entry| !entry.is_pruned())
-                .flat_map(|entry| entry.components)
-                .any(|part| part.len != EXPERT_COMPONENT_BYTES)
-            || (0..catalog.layers).any(|l| catalog.layer_live_count(l) < TOP_K)
-        {
-            return Err("ERNIE-5.5 requires a native MXFP4 pack with at least 42 layers of 512 2048×2048 experts (at least top_k live per layer)".into());
+        let expert_inters = validate_ernie55_mxfp4_geometry(&catalog)?;
+        let pruned = expert_inters.iter().filter(|&&n| n == 0).count();
+        let compacted = expert_inters
+            .iter()
+            .filter(|&&n| n > 0 && n < LATENT as i32)
+            .count();
+        if pruned + compacted > 0 {
+            let live = expert_inters.len() - pruned;
+            let total_width = expert_inters.iter().map(|&n| n as f64).sum::<f64>();
+            let mean = 100.0 * total_width / (live * LATENT) as f64;
+            let full = 3.0 * EXPERT_COMPONENT_BYTES as f64 * expert_inters.len() as f64 / GIB;
+            let kept = 3.0 * (LATENT / 2 + LATENT / 32) as f64 * total_width / GIB;
+            eprintln!(
+                "[ernie55] pruned MXFP4 pack: {live}/{} live ({pruned} REAP-pruned, {compacted} dead-neuron compacted, mean live width {mean:.1}%, {kept:.2}/{full:.2} GiB, -{:.2} GiB)",
+                expert_inters.len(),
+                full - kept,
+            );
         }
         let chunk_rows = opts.max_chunk_rows.clamp(1, PREFILL_ROWS).min(opts.max_ctx);
         let stream = ctx.stream()?;
@@ -218,6 +271,8 @@ impl Ernie55Engine {
                 "[ernie55] prefill batch reduced from {requested} to {prefill_batch} for available VRAM"
             );
         }
+        let layer_inters = ctx.alloc_device(expert_inters.len() * 4)?;
+        upload(&stream, &layer_inters, &expert_inters)?;
         let route_io = RouteIo::new(ctx, prefill_batch.max(micro), catalog.layers)?;
         let (free, _) = ctx.mem_info()?;
         let draft_weights = weights.dspark.as_ref().map_or(0, |w| w.vram_bytes);
@@ -227,13 +282,31 @@ impl Ernie55Engine {
         });
         let mut pool =
             TieredExpertPool::open(ctx, pack, vram, opts.ram_gib, opts.ram_policy, opts.sqpoll)?;
-        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if opts.prewarm_vram {
-            pool.prewarm_vram_raw(&stream, opts.prewarm_cold, opts.prewarm_ram)?
+        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
+        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
+        let (live_hot, live_cold) = pool.live_hot_cold_counts();
+        let live_experts = live_hot + live_cold;
+        let fits_all_vram = vram_hot_slots >= live_hot && vram_cold_slots >= live_cold;
+        let fits_vram_plus_ram = !fits_all_vram && pool.fits_exclusive_vram_plus_ram();
+        let do_prewarm_vram = opts.prewarm_vram || fits_vram_plus_ram;
+        let do_prewarm_cold = opts.prewarm_cold || fits_vram_plus_ram;
+        let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && !fits_all_vram;
+        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if do_prewarm_vram {
+            pool.prewarm_vram_raw(&stream, do_prewarm_cold, do_prewarm_ram)?
         } else {
             (0, 0, 0.0)
         };
-        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
-        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
+        if fits_vram_plus_ram
+            && do_prewarm_cold
+            && do_prewarm_ram
+            && pool.all_experts_resident()
+        {
+            eprintln!(
+                "[ernie55] exclusive VRAM+RAM residency armed for {live_experts} live experts in {prewarm_secs:.2}s (VRAM={prewarm_loaded}, RAM={prewarm_ram_loaded}, ram_buckets={}, ram_slab_bytes={})",
+                pool.ram_bucket_count(),
+                pool.ram_slab_bytes()
+            );
+        }
         let prefix_cache =
             PrefixCache::new(opts, &raw_config, &weights, pack, pack_meta.as_ref(), &pool);
         let summary = LoadSummary {
@@ -273,6 +346,8 @@ impl Ernie55Engine {
             weights,
             state,
             pool,
+            expert_inters,
+            layer_inters,
             scratch,
             dspark,
             route_io,
@@ -284,6 +359,7 @@ impl Ernie55Engine {
             use_ngram_lookup: !crate::ngram_index::ngram_disabled_from_env(),
             summary,
             reap_profile: None,
+            reap_traces: None,
             reap_bufs: None,
         })
     }
@@ -349,6 +425,18 @@ impl InferenceEngine for Ernie55Engine {
     }
     fn expert_hits(&self) -> &[u64] {
         &self.pool.expert_hits
+    }
+    fn set_reap_trace_dir(&mut self, dir: Option<&Path>) -> Result<()> {
+        self.reap_traces = if let Some(dir) = dir {
+            std::fs::create_dir_all(dir)?;
+            Some(TraceFiles {
+                dir: dir.to_owned(),
+                files: Default::default(),
+            })
+        } else {
+            None
+        };
+        Ok(())
     }
     fn set_reap_calibration(&mut self, enable: bool) -> Result<()> {
         if enable {
@@ -419,7 +507,7 @@ impl InferenceEngine for Ernie55Engine {
             ..Default::default()
         };
         let limit = req.max_tokens.min(self.max_ctx() - prompt.len());
-        let reap_active = self.reap_profile.is_some();
+        let reap_active = self.reap_active();
         if limit == 0 && !reap_active {
             return Ok(result);
         }
@@ -465,6 +553,10 @@ impl InferenceEngine for Ernie55Engine {
 }
 
 impl Ernie55Engine {
+    fn reap_active(&self) -> bool {
+        self.reap_profile.is_some() || self.reap_traces.is_some()
+    }
+
     fn generate_from_prefix(
         &mut self,
         prompt: &[i32],
@@ -480,7 +572,7 @@ impl Ernie55Engine {
         result.prefix_cached_tokens = hit.tokens;
         result.prefix_from_disk = hit.disk;
         result.prefill_secs = start.elapsed().as_secs_f64();
-        if self.reap_profile.is_none() {
+        if !self.reap_active() {
             self.save_prefix(hit)?;
         }
         if std::env::var_os("M3TIS_ERNIE55_TRACE_LOGITS").is_some() {
@@ -661,6 +753,107 @@ fn download_at<T: Copy + Default>(
 mod tests {
     use super::*;
 
+    fn mx_entry(key: usize, width: usize) -> m3tis_format::ExpertEntry {
+        let len = width * (LATENT / 2 + LATENT / 32);
+        m3tis_format::ExpertEntry {
+            key,
+            layer: (key / EXPERTS) as u16,
+            expert: (key % EXPERTS) as u16,
+            zipf_rank: 0,
+            components: [m3tis_format::ComponentSpan {
+                offset: 0,
+                len,
+                aligned_len: len.next_multiple_of(4096),
+                k2: if width == 0 { 0 } else { 8 },
+            }; 3],
+        }
+    }
+
+    fn mx_catalog(layers: usize, width: usize) -> PackCatalog {
+        PackCatalog {
+            version: PackVersion::V4Mxfp4,
+            layers,
+            experts_per_layer: EXPERTS,
+            max_strides: [mx_entry(0, width).components[0].aligned_len; 3],
+            file_bytes: 0,
+            entries: (0..layers * EXPERTS)
+                .map(|key| mx_entry(key, width))
+                .collect(),
+            pruned_provenance: None,
+        }
+    }
+
+    #[test]
+    fn validate_ernie55_mxfp4_geometry_uniform_and_ragged() {
+        let full = mx_catalog(LAYERS - 1, LATENT);
+        assert_eq!(
+            validate_ernie55_mxfp4_geometry(&full).unwrap(),
+            vec![2048; full.entries.len()]
+        );
+        let mut pack = mx_catalog(FIRST_DRAFT_PACK_LAYER + DRAFT_LAYERS, 160);
+        let last = pack.entries.len() - 1;
+        for (key, width) in [(0, 32), (1, 96), (2, 0), (last, 96)] {
+            pack.entries[key] = mx_entry(key, width);
+        }
+        let widths = validate_ernie55_mxfp4_geometry(&pack).unwrap();
+        assert_eq!(&widths[..4], &[32, 96, 0, 160]);
+        assert_eq!(widths[last], 96);
+    }
+
+    #[test]
+    fn validate_ernie55_mxfp4_geometry_rejects_invalid_sizes() {
+        let mut pack = mx_catalog(LAYERS - 1, LATENT);
+        let rejects = |pack: &PackCatalog| assert!(validate_ernie55_mxfp4_geometry(pack).is_err());
+        for width in [16, 48, 161, LATENT + 32] {
+            pack.entries[0] = mx_entry(0, width);
+            rejects(&pack);
+        }
+        for c in 0..3 {
+            pack.entries[0] = mx_entry(0, 96);
+            pack.entries[0].components[c].len -= 1;
+            rejects(&pack);
+        }
+        pack.entries[0] = mx_entry(0, 96);
+        pack.entries[0].components[0].len -= 1;
+        pack.entries[0].components[1].len -= 1;
+        rejects(&pack);
+        pack.entries[0] = mx_entry(0, 96);
+        pack.entries[0].components[1].aligned_len += 4096;
+        rejects(&pack);
+        pack.entries[0] = mx_entry(0, 0);
+        pack.entries[0].components[1] = mx_entry(0, 32).components[1];
+        rejects(&pack);
+        pack.entries[0] = mx_entry(0, LATENT);
+        for stride in [0, 4096, EXPERT_COMPONENT_BYTES + 4096] {
+            pack.max_strides[2] = stride;
+            rejects(&pack);
+        }
+        pack.max_strides[2] = EXPERT_COMPONENT_BYTES;
+        pack.version = PackVersion::V5Mxfp8;
+        rejects(&pack);
+        pack.version = PackVersion::V4Mxfp4;
+        pack.experts_per_layer -= 1;
+        rejects(&pack);
+        rejects(&mx_catalog(LAYERS - 2, LATENT));
+    }
+
+    #[test]
+    fn validate_ernie55_mxfp4_geometry_requires_top_k_live_including_draft() {
+        let mut pack = mx_catalog(FIRST_DRAFT_PACK_LAYER + DRAFT_LAYERS, 160);
+        let last = pack.entries.len() - EXPERTS;
+        for key in last + TOP_K..pack.entries.len() {
+            pack.entries[key] = mx_entry(key, 0);
+        }
+        assert!(validate_ernie55_mxfp4_geometry(&pack).is_ok());
+        pack.entries[last] = mx_entry(last, 0);
+        assert!(
+            validate_ernie55_mxfp4_geometry(&pack)
+                .unwrap_err()
+                .to_string()
+                .contains("layer 44")
+        );
+    }
+
     fn default_test_checkpoint_dir() -> std::path::PathBuf {
         std::env::var_os("M3TIS_ERNIE55_TEST_CHECKPOINT")
             .map(std::path::PathBuf::from)
@@ -673,6 +866,85 @@ mod tests {
                     home.join(".cache/m3tis/models/ERNIE-5.5-Flash-Preview")
                 }
             })
+    }
+
+    #[test]
+    #[ignore = "requires ERNIE-5.5 checkpoint and GPU"]
+    fn ernie55_checkpoint_reap_trace_dir() {
+        use m3tis_format::reap::ReapTrace;
+
+        let mut engine = checkpoint_engine(128);
+        let prompt = [83093, 7, 19, 20, 83093];
+        let request = GenerateRequest {
+            prompt_tokens: &prompt,
+            vision_spans: &[],
+            max_tokens: 0,
+            max_drafts: 0,
+            conf_threshold: 0.,
+            temperature: 0.,
+            top_p: 1.,
+            min_p: 0.,
+            seed: 1,
+            fwd_opts: ForwardOpts::default(),
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "ernie55-trace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        engine.set_reap_trace_dir(Some(&dir)).unwrap();
+        // A short prompt normally takes the decode path. Trace-only and trace+profile
+        // must both record every row, even on a repeated prompt and at limit zero.
+        for profile in [false, true] {
+            engine.set_reap_calibration(profile).unwrap();
+            let result = engine
+                .generate_stream(&request, &mut |_| panic!("unexpected token"))
+                .unwrap();
+            assert_eq!(result.prefix_cached_tokens, 0);
+            assert_eq!(engine.state.pos, prompt.len());
+        }
+        engine.set_reap_trace_dir(None).unwrap();
+        let profile = engine.take_reap_profile().unwrap();
+        assert_eq!(profile.total_tokens, prompt.len() as u64);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), LAYERS - 1);
+        for layer in 0..LAYERS - 1 {
+            let bytes = std::fs::read(dir.join(format!("layer_{layer:02}.bin"))).unwrap();
+            let trace = ReapTrace::read(&bytes, layer).unwrap();
+            assert_eq!((trace.lat, trace.topk), (LATENT, TOP_K));
+            let n = prompt.len() * TOP_K;
+            assert_eq!(trace.latent_in.len(), 2 * prompt.len() * LATENT);
+            assert_eq!(trace.tags.len(), 2 * n);
+            assert_eq!(trace.weights.len(), 2 * n);
+            assert_eq!(&trace.tags[..n], &trace.tags[n..]);
+            assert_eq!(&trace.weights[..n], &trace.weights[n..]);
+            assert_eq!(
+                &trace.latent_in[..prompt.len() * LATENT],
+                &trace.latent_in[prompt.len() * LATENT..]
+            );
+            assert!(trace.latent_in.iter().any(|&v| v != 0));
+            let mut counts = [0u64; EXPERTS];
+            let mut mass = [0f64; EXPERTS];
+            for (tags, weights) in trace.tags[..n]
+                .chunks_exact(TOP_K)
+                .zip(trace.weights.chunks_exact(TOP_K))
+            {
+                for (i, (&tag, &weight)) in tags.iter().zip(weights).enumerate() {
+                    assert!(!tags[..i].contains(&tag));
+                    assert!((0..EXPERTS as i32).contains(&tag) && weight.is_finite());
+                    counts[tag as usize] += 1;
+                    mass[tag as usize] += weight as f64;
+                }
+            }
+            for id in 0..EXPERTS {
+                let stats = profile.stats[layer * EXPERTS + id];
+                assert_eq!(stats.count, counts[id]);
+                assert_eq!(stats.weighted_freq_sum, mass[id]);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn checkpoint_engine(max_ctx: usize) -> Ernie55Engine {
@@ -735,13 +1007,19 @@ mod tests {
             .restore(&engine.stream, &mut engine.state, engine.dspark.as_mut())
             .unwrap();
         engine.decode_graphs = decode_graph::DecodeGraphs::with_enabled(true);
-        let experts: Vec<_> = (0..EXPERTS).collect();
+        let experts: Vec<_> = (0..EXPERTS)
+            .filter(|&key| engine.expert_inters[key] != 0)
+            .collect();
         engine
             .pool
             .demand(&engine.stream, 0, EXPERTS, &experts)
             .unwrap();
         engine.stream.synchronize().unwrap();
-        assert!(engine.pool.vram_cache.peek(EXPERTS - 1).is_some());
+        assert!(
+            experts
+                .iter()
+                .all(|&key| engine.pool.vram_cache.peek(key).is_some())
+        );
         assert_eq!(dense, pass(&mut engine, &rows));
         assert!(
             engine

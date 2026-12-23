@@ -243,16 +243,27 @@ static __device__ __forceinline__ float mx_dot(const bf *x, const byte *w, int n
     return warp_sum(sum);
 }
 
+// Resident slabs pack the smaller slots after the hot slots. Staging uses only hot slots.
+static __device__ __forceinline__ size_t slot_offset(int slot, int hot_slots,
+                                                     size_t stride, size_t cold_stride) {
+    return slot < hot_slots ? size_t(slot) * stride
+                            : size_t(hot_slots) * stride + size_t(slot - hot_slots) * cold_stride;
+}
+
 static __device__ void gate_up(const bf *x, const byte *gate, const byte *up, const int *slots,
-                               bf *mid, int n, int k, int topk, int capacity, size_t stride) {
+                               const int *inters, bf *mid, int n, int k, int topk, int capacity,
+                               int hot_slots, size_t stride, size_t cold_stride, size_t up_stride) {
     int row = blockIdx.x * 4 + threadIdx.x / 32, route = blockIdx.y, slot = slots[route];
     if (row >= n)
         return;
+    int e_n = inters[route];
     float y = 0;
-    if (unsigned(slot) < unsigned(capacity)) {
+    if (unsigned(slot) < unsigned(capacity) && row < e_n && e_n <= n &&
+        size_t(e_n) * (k / 32) * 17 <= (slot < hot_slots ? min(stride, up_stride) : cold_stride)) {
+        size_t offset = slot_offset(slot, hot_slots, stride, cold_stride);
         x += size_t(route / topk) * k;
-        float g = mx_dot(x, gate + size_t(slot) * stride, n, k, row);
-        float u = mx_dot(x, up + size_t(slot) * stride, n, k, row);
+        float g = mx_dot(x, gate + offset, e_n, k, row);
+        float u = mx_dot(x, up + slot_offset(slot, hot_slots, up_stride, cold_stride), e_n, k, row);
         y = situ(g, u, 4, 25);
     }
     if (threadIdx.x % 32 == 0)
@@ -260,31 +271,38 @@ static __device__ void gate_up(const bf *x, const byte *gate, const byte *up, co
 }
 
 static __device__ void down_reduce(const bf *mid, const byte *down, const int *slots,
-                                   const float *weights, bf *out, int n, int k, int topk,
-                                   int capacity, size_t stride) {
+                                   const int *inters, const float *weights, bf *out, int n, int k,
+                                   int topk, int capacity, int hot_slots, size_t stride,
+                                   size_t cold_stride) {
     int row = blockIdx.x * 4 + threadIdx.x / 32, token = blockIdx.y;
     if (row >= n)
         return;
     float sum = 0;
     for (int j = 0; j < topk; ++j) {
-        int route = token * topk + j, slot = slots[route];
-        if (unsigned(slot) < unsigned(capacity))
-            sum += weights[route] *
-                   mx_dot(mid + size_t(route) * k, down + size_t(slot) * stride, n, k, row);
+        int route = token * topk + j, slot = slots[route], e_k = inters[route];
+        if (unsigned(slot) >= unsigned(capacity) || e_k <= 0 || e_k > k || e_k % 32 ||
+            size_t(n) * (e_k / 32) * 17 > (slot < hot_slots ? stride : cold_stride))
+            continue;
+        size_t offset = slot_offset(slot, hot_slots, stride, cold_stride);
+        sum += weights[route] * mx_dot(mid + size_t(route) * k, down + offset, n, e_k, row);
     }
     if (threadIdx.x % 32 == 0)
         out[size_t(token) * n + row] = sum;
 }
 
-#define GATE_KERNEL(name)                                                                            \
-    KERNEL name(const bf *x, const byte *gate, const byte *up, const int *slots, bf *mid, int n,     \
-                int k, int topk, int capacity, size_t stride) {                                      \
-        gate_up(x, gate, up, slots, mid, n, k, topk, capacity, stride);                              \
+#define GATE_KERNEL(name)                                                                          \
+    KERNEL name(const bf *x, const byte *gate, const byte *up, const int *slots, const int *inters, \
+                bf *mid, int n, int k, int topk, int capacity, int hot_slots, size_t stride,       \
+                size_t cold_stride, size_t up_stride) {                                            \
+        gate_up(x, gate, up, slots, inters, mid, n, k, topk, capacity, hot_slots, stride,           \
+                cold_stride, up_stride);                                                           \
     }
-#define DOWN_KERNEL(name)                                                                            \
-    KERNEL name(const bf *mid, const byte *down, const int *slots, const float *weights, bf *out,    \
-                int n, int k, int topk, int capacity, size_t stride) {                               \
-        down_reduce(mid, down, slots, weights, out, n, k, topk, capacity, stride);                   \
+#define DOWN_KERNEL(name)                                                                          \
+    KERNEL name(const bf *mid, const byte *down, const int *slots, const int *inters,               \
+                const float *weights, bf *out, int n, int k, int topk, int capacity, int hot_slots, \
+                size_t stride, size_t cold_stride) {                                               \
+        down_reduce(mid, down, slots, inters, weights, out, n, k, topk, capacity, hot_slots,        \
+                    stride, cold_stride);                                                          \
     }
 
 GATE_KERNEL(m3tis_mxfp4_moe_gate_up_situ)
@@ -292,12 +310,14 @@ GATE_KERNEL(m3tis_mxfp4_moe_gate_up_situ_batched)
 DOWN_KERNEL(m3tis_mxfp4_moe_down_reduce)
 DOWN_KERNEL(m3tis_mxfp4_moe_down_reduce_batched)
 
-KERNEL m3tis_ernie55_map_expert_slots(const int *ids, const int *map, int *slots,
-                                     int routes, int experts) {
+KERNEL m3tis_ernie55_map_expert_slots(const int *ids, const int *map, const int *layer_inters,
+                                     int *slots, int *inters, int routes, int experts) {
     int route = blockIdx.x * blockDim.x + threadIdx.x;
     if (route < routes) {
         int id = ids[route];
-        slots[route] = unsigned(id) < unsigned(experts) ? map[id] : -1;
+        bool valid = unsigned(id) < unsigned(experts);
+        slots[route] = valid ? map[id] : -1;
+        inters[route] = valid ? layer_inters[id] : 0;
     }
 }
 
@@ -305,9 +325,10 @@ KERNEL m3tis_ernie55_map_expert_slots(const int *ids, const int *map, int *slots
 // Route weights multiply the down projection before the engine's sorted-slot reduction.
 template <bool Gate, bool Reap = false>
 static __device__ void grouped(const bf *x, const byte *w, const byte *up, const int *slots,
-                               const int *offsets, const int *active, const int *tokens,
+                               const int *inters, const int *offsets, const int *active, const int *tokens,
                                const float *weights, bf *out, int t, int routes, int n, int k,
-                               int capacity, size_t stride, float *reap_sq = nullptr,
+                               int capacity, int hot_slots, size_t stride, size_t cold_stride,
+                               size_t up_stride = 0, float *reap_sq = nullptr,
                                uint32_t *reap_max_ord = nullptr) {
     int group = blockIdx.y;
     if (group >= *active)
@@ -315,11 +336,19 @@ static __device__ void grouped(const bf *x, const byte *w, const byte *up, const
     int slot = slots[group], beg = offsets[group], end = offsets[group + 1];
     if (beg < 0 || end > routes || beg >= end)
         return;
-    bool hit = unsigned(slot) < unsigned(capacity);
+    const int e_n = Gate ? inters[group] : n;
+    const int e_k = Gate ? k : inters[group];
+    // The entire warp must take the same branch before the 16-row WMMA tile.
+    if (Gate && (e_n <= 0 || e_n > n || int(blockIdx.x) * 16 + 16 > e_n))
+        return;
+    const size_t hot_limit = Gate ? min(stride, up_stride) : stride;
+    bool hit = unsigned(slot) < unsigned(capacity) && e_k > 0 && e_k <= k && e_k % 32 == 0 &&
+               size_t(e_n) * (e_k / 32) * 17 <= (slot < hot_slots ? hot_limit : cold_stride);
     if (hit) {
-        w += size_t(slot) * stride;
+        size_t offset = slot_offset(slot, hot_slots, stride, cold_stride);
+        w += offset;
         if (Gate)
-            up += size_t(slot) * stride;
+            up += slot_offset(slot, hot_slots, up_stride, cold_stride);
     }
     __shared__ __align__(32) bf a[256], b[256], b_up[256];
     __shared__ __align__(32) float y[256], y_up[256];
@@ -330,10 +359,10 @@ static __device__ void grouped(const bf *x, const byte *w, const byte *up, const
     const int row = lane >> 1;
     const int col_half = (lane & 1) << 3;
     const int wr = blockIdx.x * 16 + row;
-    const byte *w_row = hit ? (w + (size_t(wr) * k >> 1)) : nullptr;
-    const byte *s_row = hit ? (w + size_t(n) * (k >> 1) + size_t(wr) * (k >> 5)) : nullptr;
-    const byte *up_row = (hit && Gate) ? (up + (size_t(wr) * k >> 1)) : nullptr;
-    const byte *sup_row = (hit && Gate) ? (up + size_t(n) * (k >> 1) + size_t(wr) * (k >> 5)) : nullptr;
+    const byte *w_row = hit ? (w + (size_t(wr) * e_k >> 1)) : nullptr;
+    const byte *s_row = hit ? (w + size_t(e_n) * (e_k >> 1) + size_t(wr) * (e_k >> 5)) : nullptr;
+    const byte *up_row = (hit && Gate) ? (up + (size_t(wr) * e_k >> 1)) : nullptr;
+    const byte *sup_row = (hit && Gate) ? (up + size_t(e_n) * (e_k >> 1) + size_t(wr) * (e_k >> 5)) : nullptr;
     for (int m = beg + 16 * blockIdx.z; m < end; m += 16 * gridDim.z) {
         Acc g, u;
         wmma::fill_fragment(g, 0.f);
@@ -341,7 +370,7 @@ static __device__ void grouped(const bf *x, const byte *w, const byte *up, const
         const int token = m + row < end ? (Gate ? tokens[m + row] : m + row) : -1;
         const bool tok_ok = unsigned(token) < unsigned(Gate ? t : routes);
         const bf *x_row = tok_ok ? (x + size_t(token) * k) : nullptr;
-        for (int kk = 0; hit && kk < k; kk += 16) {
+        for (int kk = 0; hit && kk < e_k; kk += 16) {
             *reinterpret_cast<uint4 *>(a + row * 16 + col_half) =
                 tok_ok ? *reinterpret_cast<const uint4 *>(x_row + kk + col_half)
                        : make_uint4(0u, 0u, 0u, 0u);
@@ -398,24 +427,28 @@ static __device__ void grouped(const bf *x, const byte *w, const byte *up, const
 }
 
 KERNEL m3tis_mxfp4_moe_pf_gate_up_situ(const bf *x, const byte *gate, const byte *up,
-                                       const int *slots, const int *offsets, const int *active,
-                                       const int *tokens, bf *mid, int t, int routes, int n, int k,
-                                       int capacity, size_t stride) {
-    grouped<true, false>(x, gate, up, slots, offsets, active, tokens, nullptr, mid, t, routes, n, k,
-                         capacity, stride);
+                                       const int *slots, const int *inters, const int *offsets,
+                                       const int *active, const int *tokens, bf *mid, int t,
+                                       int routes, int n, int k, int capacity, int hot_slots,
+                                       size_t stride, size_t cold_stride, size_t up_stride) {
+    grouped<true>(x, gate, up, slots, inters, offsets, active, tokens, nullptr, mid, t, routes,
+                  n, k, capacity, hot_slots, stride, cold_stride, up_stride);
 }
-KERNEL m3tis_mxfp4_moe_pf_down(const bf *mid, const byte *down, const int *slots, const int *offsets,
-                               const int *active, const float *weights, bf *out, int routes, int n,
-                               int k, int capacity, size_t stride) {
-    grouped<false, false>(mid, down, nullptr, slots, offsets, active, nullptr, weights, out, 0,
-                          routes, n, k, capacity, stride);
+KERNEL m3tis_mxfp4_moe_pf_down(const bf *mid, const byte *down, const int *slots, const int *inters,
+                               const int *offsets, const int *active, const float *weights, bf *out,
+                               int routes, int n, int k, int capacity, int hot_slots, size_t stride,
+                               size_t cold_stride) {
+    grouped<false>(mid, down, nullptr, slots, inters, offsets, active, nullptr, weights, out, 0,
+                   routes, n, k, capacity, hot_slots, stride, cold_stride);
 }
 KERNEL m3tis_mxfp4_moe_pf_down_reap(const bf *mid, const byte *down, const int *slots,
-                                    const int *offsets, const int *active, const float *weights,
-                                    bf *out, float *reap_sq, uint32_t *reap_max_ord, int routes,
-                                    int n, int k, int capacity, size_t stride) {
-    grouped<false, true>(mid, down, nullptr, slots, offsets, active, nullptr, weights, out, 0,
-                         routes, n, k, capacity, stride, reap_sq, reap_max_ord);
+                                    const int *inters, const int *offsets, const int *active,
+                                    const float *weights, bf *out, float *reap_sq,
+                                    uint32_t *reap_max_ord, int routes, int n, int k, int capacity,
+                                    int hot_slots, size_t stride, size_t cold_stride) {
+    grouped<false, true>(mid, down, nullptr, slots, inters, offsets, active, nullptr, weights, out,
+                         0, routes, n, k, capacity, hot_slots, stride, cold_stride, 0, reap_sq,
+                         reap_max_ord);
 }
 
 static __device__ void sinkhorn(float *c, float eps, int iterations) {

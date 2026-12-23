@@ -943,11 +943,15 @@ KERNEL ds4_aligner_unfold_bf16(const bf *x, bf *out, unsigned nh, unsigned nw, u
     }
 }
 
-KERNEL ds4_map_expert_slots(const int *ids, const int *map, int *slots, int routes, int experts) {
+KERNEL ds4_map_expert_slots(const int *ids, const int *map, int *slots, const int *layer_inters,
+                            int *inters, int routes, int experts) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i < routes) {
         int id = ids[i];
-        slots[i] = unsigned(id) < unsigned(experts) ? map[id] : -1;
+        bool valid = unsigned(id) < unsigned(experts);
+        slots[i] = valid ? map[id] : -1;
+        if (inters)
+            inters[i] = valid ? layer_inters[id] : 0;
     }
 }
 
@@ -968,27 +972,47 @@ static __device__ float mx_dot(const bf *x, const byte *w, int n, int k, int j) 
     }
     return warp_sum(acc);
 }
+// Resident slabs contain hot slots followed by potentially smaller cold slots.
+// Staged slabs use just the first region. Check device-supplied widths before reading.
+template <bool FP4>
+static __device__ __forceinline__ const byte *mx_slot(const byte *w, int slot, int hot,
+                                                      size_t stride, size_t cold, int n, int k) {
+    size_t bytes = size_t(n) * (k / 32) * (FP4 ? 17 : 33);
+    if (bytes > (slot < hot ? stride : cold))
+        return nullptr;
+    return w + size_t(min(slot, hot)) * stride + size_t(max(slot - hot, 0)) * cold;
+}
+
 template <bool FP4, bool Gate>
 static __device__ void decode(const bf *x, const byte *w, const byte *up, const int *slots,
-                              const float *weights, bf *out, int n, int k, int topk, int capacity,
-                              size_t stride, float limit) {
+                              const int *inters, const float *weights, bf *out, int n, int k,
+                              int topk, int capacity, int hot, size_t stride, size_t cold,
+                              size_t up_stride, size_t up_cold, float limit) {
     int j = blockIdx.x * 4 + threadIdx.x / 32, r = blockIdx.y;
     if (j >= n)
         return;
     float y = 0;
     for (int i = 0; i < (Gate ? 1 : topk); i++) {
         int route = Gate ? r : r * topk + i, slot = slots[route];
-        if (unsigned(slot) >= unsigned(capacity))
+        int en = Gate && inters ? inters[route] : n;
+        int ek = !Gate && inters ? inters[route] : k;
+        if (unsigned(slot) >= unsigned(capacity) || j >= en || en > n || ek <= 0 || ek > k ||
+            (inters && (Gate ? en : ek) % 32))
+            continue;
+        const byte *mat = mx_slot<FP4>(w, slot, hot, stride, cold, en, ek);
+        if (!mat)
             continue;
         const bf *a = x + size_t(Gate ? r / topk : route) * k;
-        float v = mx_dot<FP4>(a, w + size_t(slot) * stride, n, k, j);
+        float v = mx_dot<FP4>(a, mat, en, ek, j);
         float weight = weights ? weights[route] : 1.f;
         if constexpr (Gate) {
-            float u = mx_dot<FP4>(a, up + size_t(slot) * stride, n, k, j);
-            y = swiglu(float(bf(v)), float(bf(u)), limit, weight);
+            const byte *u = mx_slot<FP4>(up, slot, hot, up_stride, up_cold, en, ek);
+            if (u)
+                y = swiglu(float(bf(v)), float(bf(mx_dot<FP4>(a, u, en, ek, j))), limit, weight);
         } else
             y += v * weight;
     }
+    // The following QAT pass reads every column, including a skipped gate tail.
     if (threadIdx.x % 32 == 0)
         out[size_t(r) * n + j] = y;
 }
@@ -1005,9 +1029,11 @@ static __device__ __forceinline__ void mx_tile(const byte *w, uint4 x, int n, in
 }
 template <bool FP4, bool Gate>
 static __device__ void grouped(const bf *x, const byte *w, const byte *up, const int *slots,
-                               const int *offsets, const int *active, const int *tokens,
+                               const int *inters, const int *offsets, const int *active,
+                               const int *tokens,
                                const float *weights, bf *out, float *sq, unsigned *max_ord,
-                               int rows, int routes, int n, int k, int capacity, size_t stride,
+                               int rows, int routes, int n, int k, int capacity, int hot,
+                               size_t stride, size_t cold, size_t up_stride, size_t up_cold,
                                float limit) {
     int group = blockIdx.y;
     if (group >= *active)
@@ -1015,24 +1041,29 @@ static __device__ void grouped(const bf *x, const byte *w, const byte *up, const
     int slot = slots[group], beg = offsets[group], end = offsets[group + 1];
     if (beg < 0 || end > routes || beg >= end)
         return;
-    bool hit = unsigned(slot) < unsigned(capacity);
+    int en = Gate && inters ? inters[group] : n;
+    int ek = !Gate && inters ? inters[group] : k;
+    // A 32-aligned width always covers the entire 16-row MMA tile or none of it.
+    bool hit = unsigned(slot) < unsigned(capacity) && int(blockIdx.x) * 16 < en && en <= n &&
+               ek > 0 && ek <= k && (!inters || (Gate ? en : ek) % 32 == 0);
     if (hit) {
-        w += size_t(slot) * stride;
+        w = mx_slot<FP4>(w, slot, hot, stride, cold, en, ek);
         if (Gate)
-            up += size_t(slot) * stride;
+            up = mx_slot<FP4>(up, slot, hot, up_stride, up_cold, en, ek);
+        hit = w && (!Gate || up);
     }
     int g = threadIdx.x / 4, t = threadIdx.x % 4, j = blockIdx.x * 16 + g;
     for (int m = beg + 8 * blockIdx.z; m < end; m += 8 * gridDim.z) {
         int token = m + g < end ? (Gate ? tokens[m + g] : m + g) : -1;
         bool valid = unsigned(token) < unsigned(Gate ? rows : routes);
         float a[4] = {}, b[4] = {};
-        for (int col = t * 8; hit && col < k; col += 32) {
+        for (int col = t * 8; hit && col < ek; col += 32) {
             uint4 v = {};
             if (valid)
                 v = load8(x + size_t(token) * k + col);
-            mx_tile<FP4>(w, v, n, k, j, col, a);
+            mx_tile<FP4>(w, v, en, ek, j, col, a);
             if (Gate)
-                mx_tile<FP4>(up, v, n, k, j, col, b);
+                mx_tile<FP4>(up, v, en, ek, j, col, b);
         }
 #pragma unroll
         for (int r = 0; r < 2; r++) {
@@ -1062,28 +1093,34 @@ static __device__ void grouped(const bf *x, const byte *w, const byte *up, const
 }
 
 #define EXPERTS(prefix, fp4)                                                                       \
-    KERNEL prefix##_gate_up_swiglu(const bf *x, const byte *w, const byte *up, const int *slots,   \
-                                   const float *weights, bf *out, int n, int k, int topk, int cap, \
-                                   size_t stride, float limit) {                                   \
-        decode<fp4, true>(x, w, up, slots, weights, out, n, k, topk, cap, stride, limit);          \
+    KERNEL prefix##_gate_up_swiglu(                                                                \
+        const bf *x, const byte *w, const byte *up, const int *slots, const int *inters,           \
+        const float *weights, bf *out, int n, int k, int topk, int cap, int hot, size_t stride,    \
+        size_t cold, size_t up_stride, size_t up_cold, float limit) {                              \
+        decode<fp4, true>(x, w, up, slots, inters, weights, out, n, k, topk, cap, hot, stride,     \
+                          cold, up_stride, up_cold, limit);                                        \
     }                                                                                              \
-    KERNEL prefix##_down_reduce(const bf *x, const byte *w, const int *slots,                      \
-                                const float *weights, bf *out, int n, int k, int topk, int cap,    \
-                                size_t stride) {                                                   \
-        decode<fp4, false>(x, w, nullptr, slots, weights, out, n, k, topk, cap, stride, 0);        \
+    KERNEL prefix##_down_reduce(                                                                   \
+        const bf *x, const byte *w, const int *slots, const int *inters, const float *weights,     \
+        bf *out, int n, int k, int topk, int cap, int hot, size_t stride, size_t cold) {           \
+        decode<fp4, false>(x, w, nullptr, slots, inters, weights, out, n, k, topk, cap, hot,       \
+                           stride, cold, 0, 0, 0);                                                 \
     }                                                                                              \
     KERNEL prefix##_pf_gate_up_swiglu(                                                             \
-        const bf *x, const byte *w, const byte *up, const int *slots, const int *offsets,          \
-        const int *active, const int *tokens, const float *weights, bf *out, int rows, int routes, \
-        int n, int k, int cap, size_t stride, float limit) {                                       \
-        grouped<fp4, true>(x, w, up, slots, offsets, active, tokens, weights, out, nullptr,        \
-                           nullptr, rows, routes, n, k, cap, stride, limit);                       \
+        const bf *x, const byte *w, const byte *up, const int *slots, const int *inters,           \
+        const int *offsets, const int *active, const int *tokens, const float *weights, bf *out,   \
+        int rows, int routes, int n, int k, int cap, int hot, size_t stride, size_t cold,          \
+        size_t up_stride, size_t up_cold, float limit) {                                           \
+        grouped<fp4, true>(x, w, up, slots, inters, offsets, active, tokens, weights, out, nullptr,\
+                           nullptr, rows, routes, n, k, cap, hot, stride, cold, up_stride,         \
+                           up_cold, limit);                                                        \
     }                                                                                              \
-    KERNEL prefix##_pf_down(const bf *x, const byte *w, const int *slots, const int *offsets,      \
-                            const int *active, const float *weights, bf *out, float *sq,           \
-                            unsigned *mx, int routes, int n, int k, int cap, size_t stride) {      \
-        grouped<fp4, false>(x, w, nullptr, slots, offsets, active, nullptr, weights, out, sq, mx,  \
-                            0, routes, n, k, cap, stride, 0);                                      \
+    KERNEL prefix##_pf_down(                                                                       \
+        const bf *x, const byte *w, const int *slots, const int *inters, const int *offsets,       \
+        const int *active, const float *weights, bf *out, float *sq, unsigned *mx, int routes,     \
+        int n, int k, int cap, int hot, size_t stride, size_t cold) {                              \
+        grouped<fp4, false>(x, w, nullptr, slots, inters, offsets, active, nullptr, weights, out,  \
+                            sq, mx, 0, routes, n, k, cap, hot, stride, cold, 0, 0, 0);             \
     }
 EXPERTS(ds4_mxfp4_moe, true)
 EXPERTS(ds4_mxfp8_moe, false)

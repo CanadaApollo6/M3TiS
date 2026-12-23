@@ -51,6 +51,11 @@ impl Kernels {
         })
     }
 }
+struct ResidentMap {
+    slots: DeviceBuf,
+    inters: DeviceBuf,
+}
+
 pub(super) struct Scratch {
     pos: DeviceBuf,
     tokens: DeviceBuf,
@@ -90,6 +95,7 @@ pub(super) struct Scratch {
     ids: DeviceBuf,
     weights: DeviceBuf,
     slots: DeviceBuf,
+    inters: DeviceBuf,
     gate: DeviceBuf,
     up: DeviceBuf,
     mid: DeviceBuf,
@@ -101,7 +107,7 @@ pub(super) struct Scratch {
     route: DeviceBuf,
     stage: [DeviceBuf; 3],
     pub exl: Option<Exl3Weight>,
-    maps: Vec<Option<DeviceBuf>>,
+    maps: Vec<Option<ResidentMap>>,
 }
 impl Scratch {
     pub fn new(
@@ -111,6 +117,7 @@ impl Scratch {
         rows: usize,
         max: usize,
         pool: &TieredExpertPool,
+        expert_inters: &[i32],
     ) -> Result<Self> {
         let alloc = |n: usize| ctx.alloc_device(n.max(4));
         let b = |n: usize| alloc(rows * n * 2);
@@ -123,6 +130,21 @@ impl Scratch {
             .as_ref()
             .map_or(0, |e| e.head_dim * e.n_hash_cols());
         let strides = pool.catalog.max_strides;
+        if expert_inters.iter().any(|&i| i != c.inter as i32) {
+            let pruned = expert_inters.iter().filter(|&&i| i == 0).count();
+            let compact = expert_inters
+                .iter()
+                .filter(|&&i| i > 0 && i < c.inter as i32)
+                .count();
+            let live = expert_inters.len() - pruned;
+            let mean_pct = 100. * expert_inters.iter().map(|&i| f64::from(i)).sum::<f64>()
+                / (live as f64 * c.inter as f64);
+            eprintln!(
+                "[deepseek_v4] {:?} pack, {live}/{} live, {pruned} pruned, {compact} compacted, mean live width {mean_pct:.1}%",
+                c.pack_kind(&pool.catalog),
+                expert_inters.len()
+            );
+        }
         let mut maps = vec![];
         for l in 0..c.layers {
             let ids: Vec<i32> = (l * c.experts..(l + 1) * c.experts)
@@ -132,7 +154,14 @@ impl Scratch {
                 if c.kind != ExpertKind::Exl3
                     && ids.iter().filter(|&&id| id >= 0).count() == pool.catalog.layer_live_count(l)
                 {
-                    Some(upload_slice(ctx, s, &ids)?)
+                    Some(ResidentMap {
+                        slots: upload_slice(ctx, s, &ids)?,
+                        inters: upload_slice(
+                            ctx,
+                            s,
+                            &expert_inters[l * c.experts..(l + 1) * c.experts],
+                        )?,
+                    })
                 } else {
                     None
                 },
@@ -190,6 +219,7 @@ impl Scratch {
             ids: f(c.topk)?,
             weights: f(c.topk)?,
             slots: f(c.topk)?,
+            inters: f(c.topk)?,
             gate: b(i)?,
             up: b(i)?,
             mid: b(i * c.topk)?,
@@ -254,6 +284,7 @@ struct Block<'a> {
     c: &'a DeepseekV4Config,
     k: &'a Kernels,
     b: &'a Scratch,
+    expert_inters: &'a [i32],
     rows: usize,
 }
 fn view<T: Copy>(b: &DeviceBuf) -> Result<Tensor<'_, T>> {
@@ -262,7 +293,7 @@ fn view<T: Copy>(b: &DeviceBuf) -> Result<Tensor<'_, T>> {
 impl Block<'_> {
     fn qat(&self, x: &DeviceBuf, n: usize, d: usize) -> Result<()> {
         let block = self.c.block[1];
-        if d % block == 0 {
+        if block != 0 && d % block == 0 {
             self.k.ops.act_quant_fp8_inplace(
                 self.s,
                 view(x)?,
@@ -775,45 +806,62 @@ impl Block<'_> {
     }
 }
 
+enum MxBatch {
+    Resident,
+    Staged(usize),
+    Calibrate { row: usize, pick: usize },
+}
+
 impl Block<'_> {
-    fn mx(
-        &self,
-        slabs: [&DeviceBuf; 3],
-        strides: [usize; 3],
-        row: usize,
-        rows: usize,
-        k: usize,
-        route: usize,
-        weighted: bool,
-        calibrate: bool,
-    ) -> Result<()> {
+    fn mx(&self, pool: &TieredExpertPool, batch: MxBatch) -> Result<()> {
         let c = self.c;
         let b = self.b;
         let s = self.s;
+        let (row, rows, k, start) = match batch {
+            MxBatch::Resident => (0, self.rows, c.topk, 0),
+            MxBatch::Staged(row) => (row, 1, c.topk, 0),
+            MxBatch::Calibrate { row, pick } => (row, 1, 1, pick),
+        };
+        let slots = I32::new(&b.slots)?.slice(start, rows * k)?;
+        let inters = I32::new(&b.inters)?.slice(start, rows * k)?;
         let ops = &self.k.ops;
-        let kind = if c.kind == ExpertKind::Mxfp4 {
+        let kind = if c.pack_kind(&pool.catalog) == ExpertKind::Mxfp4 {
             Mx::Mxfp4
         } else {
             Mx::Mxfp8
         };
         let (i, h) = (c.inter, c.h);
         let matrix = |p: usize, n: usize, k: usize| {
-            ExpertMatrix::new(Bytes::new(slabs[p])?, kind, n as u32, k as u32, strides[p])
+            let (slab, split) = if matches!(batch, MxBatch::Resident) {
+                let (hot, cold) = pool.vram_hot_cold_slots();
+                (
+                    pool.vram_slab(p),
+                    (cold != 0).then(|| (hot, pool.cold_stride(p))),
+                )
+            } else {
+                (&b.stage[p], None)
+            };
+            ExpertMatrix::ragged(
+                Bytes::new(slab)?,
+                kind,
+                n as u32,
+                k as u32,
+                pool.hot_stride(p),
+                inters,
+                split,
+            )
         };
         let gate = matrix(0, i, h)?;
         let up = matrix(1, i, h)?;
         let down = matrix(2, h, i)?;
         let x = Bf16::new(&b.x)?.slice(row * h, rows * h)?;
-        let slots =
-            I32::new(&b.slots)?.slice(if calibrate { route % c.topk } else { 0 }, rows * k)?;
-        let weights = weighted
-            .then(|| F32::new(&b.weights)?.slice(route, rows * k))
-            .transpose()?;
         let mid = view(&b.mid)?;
-        let out = if calibrate {
-            view(&b.route)?
+        let (weights, out) = if matches!(batch, MxBatch::Calibrate { .. }) {
+            (None, view(&b.route)?)
         } else {
-            Bf16::new(&b.combined)?.slice(row * k * h, rows * k * h)?
+            let weights = F32::new(&b.weights)?.slice(row * k, rows * k)?;
+            let out = Bf16::new(&b.combined)?.slice(row * k * h, rows * k * h)?;
+            (Some(weights), out)
         };
         let gate_op = if kind == Mx::Mxfp4 {
             DeepseekV4Ops::mxfp4_moe_gate_up_swiglu
@@ -838,6 +886,7 @@ impl Block<'_> {
             k as u32,
             c.limit,
         )?;
+        // Gate writes zero through the full row stride. Widths end on QAT boundaries.
         self.qat(&b.mid, rows * k, i)?;
         down_op(ops, s, mid, down, slots, None, out, (rows * k) as u32, 1)?;
         Ok(())
@@ -845,24 +894,17 @@ impl Block<'_> {
     fn resident(&self, l: usize, pool: &TieredExpertPool) -> Result<()> {
         let b = self.b;
         let c = self.c;
-        self.k.ops.map_expert_slots(
+        let map = b.maps[l].as_ref().unwrap();
+        self.k.ops.map_expert_slots_with_inters(
             self.s,
             view(&b.ids)?,
-            view(b.maps[l].as_ref().unwrap())?,
+            view(&map.slots)?,
             view(&b.slots)?,
+            Some((view(&map.inters)?, view(&b.inters)?)),
             (self.rows * c.topk) as u32,
             c.experts as u32,
         )?;
-        self.mx(
-            std::array::from_fn(|p| pool.vram_slab(p)),
-            pool.catalog.max_strides,
-            0,
-            self.rows,
-            c.topk,
-            0,
-            true,
-            false,
-        )?;
+        self.mx(pool, MxBatch::Resident)?;
         self.finish()
     }
     fn streamed(
@@ -872,6 +914,7 @@ impl Block<'_> {
         pool: &mut TieredExpertPool,
         mut exl: Option<&mut Exl3Weight>,
         mut reap: Option<&mut ReapProfile>,
+        traces: Option<&mut TraceFiles>,
     ) -> Result<()> {
         let b = self.b;
         let s = self.s;
@@ -879,18 +922,31 @@ impl Block<'_> {
         let k = c.topk;
         let h = c.h;
         let ids = download::<i32>(s, &b.ids, self.rows * k)?;
-        let weights = if reap.is_some() {
+        if ids.iter().any(|&id| id as usize >= c.experts) {
+            return Err("invalid expert route".into());
+        }
+        let weights = if reap.is_some() || traces.is_some() {
             download::<f32>(s, &b.weights, self.rows * k)?
         } else {
             vec![]
         };
+        if let Some(traces) = traces {
+            // feed_forward has already applied MX activation QAT. EXL3 uses the original BF16.
+            let x = download::<u16>(s, &b.x, self.rows * h)?;
+            let file = match traces.files.entry(l) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let path = traces.dir.join(format!("layer_{l:02}.bin"));
+                    e.insert(std::fs::File::create_new(path)?)
+                }
+            };
+            m3tis_format::reap::write_trace_frame(file, l, h, k, &x, &ids, &weights)?;
+        }
         let base = l * c.experts;
         for (row, picks) in ids.chunks_exact(k).enumerate() {
             let mut slots = vec![];
+            let mut inters = vec![];
             for (j, &id) in picks.iter().enumerate() {
-                if id as usize >= c.experts {
-                    return Err("invalid expert route".into());
-                }
                 let key = base + id as usize;
                 pool.expert_hits[key] += 1;
                 if pool.vram_cache.peek(key).is_none() && pool.ram_cache.peek(key).is_none() {
@@ -965,6 +1021,7 @@ impl Block<'_> {
                         copy(p, b.stage[p].at(j * pool.catalog.max_strides[p]))?
                     }
                     slots.push(j as i32);
+                    inters.push(self.expert_inters[key]);
                 }
                 // An eviction must never race a staging copy, including reads from pinned RAM.
                 s.synchronize()?;
@@ -972,32 +1029,14 @@ impl Block<'_> {
             }
             if exl.is_none() {
                 upload(s, &b.slots, &slots)?;
-                let slabs = std::array::from_fn(|p| &b.stage[p]);
+                upload(s, &b.inters, &inters)?;
                 if let Some(profile) = reap.as_deref_mut() {
                     for (j, &id) in picks.iter().enumerate() {
-                        self.mx(
-                            slabs,
-                            pool.catalog.max_strides,
-                            row,
-                            1,
-                            1,
-                            row * k + j,
-                            false,
-                            true,
-                        )?;
+                        self.mx(pool, MxBatch::Calibrate { row, pick: j })?;
                         self.observe(profile, base + id as usize, weights[row * k + j])?;
                     }
                 }
-                self.mx(
-                    slabs,
-                    pool.catalog.max_strides,
-                    row,
-                    1,
-                    k,
-                    row * k,
-                    true,
-                    false,
-                )?;
+                self.mx(pool, MxBatch::Staged(row))?;
             }
         }
         self.finish()
@@ -1146,7 +1185,9 @@ impl DeepseekV4Engine {
         } else {
             vec![]
         };
+        let reap_active = self.reap_active();
         let block = Block {
+            expert_inters: &self.expert_inters,
             s,
             c,
             k: &self.kernels,
@@ -1158,12 +1199,9 @@ impl DeepseekV4Engine {
                 upload(s, &b.ew, &engram[e.layer].weights)?;
                 upload(s, &b.es, &engram[e.layer].scales)?
             }
-            let resident = b.maps[l].is_some() && self.reap_profile.is_none() && self.all_resident;
-            let graph = (self.graphs_enabled
-                && n == 1
-                && image_mask.is_none()
-                && self.reap_profile.is_none())
-            .then(|| &mut self.graphs[l]);
+            let resident = b.maps[l].is_some() && !reap_active && self.all_resident;
+            let graph = (self.graphs_enabled && n == 1 && image_mask.is_none() && !reap_active)
+                .then(|| &mut self.graphs[l]);
             decode_graph::launch(graph, s, || {
                 block.before_experts(
                     l,
@@ -1184,9 +1222,13 @@ impl DeepseekV4Engine {
                     &mut self.pool,
                     tmp.as_deref_mut(),
                     self.reap_profile.as_mut(),
+                    self.reap_traces.as_mut(),
                 )?
             } else {
                 for id in download::<i32>(s, &b.ids, n * c.topk)? {
+                    if id as usize >= c.experts {
+                        return Err("invalid expert route".into());
+                    }
                     self.pool.expert_hits[l * c.experts + id as usize] += 1
                 }
                 self.pool.stats.vram_hits += (n * c.topk) as u64;
@@ -1253,7 +1295,14 @@ impl DeepseekV4Engine {
         }
         let rows = n.min(c.window);
         let width = d.config().target_layers.len() * c.h;
-        let block = Block { s, c, k, b, rows };
+        let block = Block {
+            s,
+            c,
+            k,
+            b,
+            rows,
+            expert_inters: &self.expert_inters,
+        };
         let taps = if rows == n {
             &d.taps
         } else {
@@ -1335,7 +1384,14 @@ impl dspark::Dspark {
             )?;
             let pos = view(&b.pos)?;
             let cs = view(&state.rope)?;
-            let block = Block { s, c, k, b, rows };
+            let block = Block {
+                s,
+                c,
+                k,
+                b,
+                rows,
+                expert_inters: &self.expert_inters,
+            };
             let n = rows as u32;
             for (l, w) in self.weights.layers.iter().enumerate() {
                 block.pre(&w.attn, &w.attn_norm, false)?;
@@ -1361,7 +1417,7 @@ impl dspark::Dspark {
                 if self.resident && b.maps[l].is_some() {
                     block.resident(l, &self.pool)?;
                 } else {
-                    block.streamed(l, w, &mut self.pool, tmp.as_mut(), None)?;
+                    block.streamed(l, w, &mut self.pool, tmp.as_mut(), None, None)?;
                 }
             }
             k.ops.mhc_pre_norm(

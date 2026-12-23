@@ -23,7 +23,7 @@ use crate::engine::{
 };
 use crate::glm53::{GenerateResult, LoadSummary};
 use crate::ngram_index::FlatNgramIndex;
-pub use config::{DeepseekV4Config, Variant};
+pub use config::{DeepseekV4Config, Variant, validate_mx_pack_geometry};
 use m3tis_cache::{PoolStats, TieredExpertPool};
 use m3tis_cuda::{CudaContext, CudaGraphExec, DeviceBuf, Stream, deepseek_v4_ops::Tensor};
 use m3tis_format::{PackCatalog, reap::ReapProfile, safetensors::SafetensorsIndex};
@@ -31,6 +31,11 @@ use std::{error::Error, path::Path, sync::Arc, time::Instant};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const GIB: f64 = 1073741824.;
 const MIB: f64 = 1048576.;
+struct TraceFiles {
+    dir: std::path::PathBuf,
+    files: std::collections::HashMap<usize, std::fs::File>,
+}
+
 pub struct DeepseekV4Engine {
     graphs: Vec<Option<CudaGraphExec>>,
     ctx: Arc<CudaContext>,
@@ -46,15 +51,17 @@ pub struct DeepseekV4Engine {
     weights: Weights,
     state: State,
     pool: TieredExpertPool,
+    expert_inters: Vec<i32>,
     scratch: Scratch,
     chunk_rows: usize,
     prefix_cache: PrefixCache,
     summary: LoadSummary,
     reap_profile: Option<ReapProfile>,
+    reap_traces: Option<TraceFiles>,
     ngram: FlatNgramIndex,
 }
 impl DeepseekV4Engine {
-    fn validate(c: &DeepseekV4Config, cat: &PackCatalog, opts: &LoadOptions) -> Result<()> {
+    fn validate(c: &DeepseekV4Config, cat: &PackCatalog, opts: &LoadOptions) -> Result<Vec<i32>> {
         opts.reject_weight_patch()?;
         if opts.max_ctx == 0 || opts.max_ctx > c.max_positions {
             return Err("invalid DeepSeek context length".into());
@@ -68,7 +75,7 @@ impl DeepseekV4Engine {
         if c.engram.as_ref().is_some_and(|e| e.head_dim != 256) {
             return Err("Engram requires head_dim=256".into());
         }
-        c.check_pack(cat)
+        c.pack_inters(cat)
     }
     pub(crate) fn preflight_cpu(
         dir: &Path,
@@ -112,7 +119,7 @@ impl DeepseekV4Engine {
         let template = cfg.chat_template(dir)?;
         let meta = std::fs::metadata(pack)?;
         let cat = PackCatalog::open(pack)?;
-        Self::validate(&cfg, &cat, opts)?;
+        let expert_inters = Self::validate(&cfg, &cat, opts)?;
         let mut st = SafetensorsIndex::open_dir(dir)?;
         let vision_spec = vision::detect_vision_spec_from_loaded(dir, &raw, &st)?;
         let draft_cfg = weights::draft_geometry(&cfg, opts, dir, &st)?;
@@ -154,7 +161,7 @@ impl DeepseekV4Engine {
         let before_draft = ctx.mem_info()?.0;
         let draft = if let Some(dc) = draft_cfg {
             let cat = PackCatalog::open(&dir.join(weights::DSPARK_PACK_NAME))?;
-            cfg.check_dspark_pack(&cat)?;
+            dc.check_pack(&cat)?;
             let w = weights::DraftWeights::load(ctx, &stream, &st, &dc, &cat, opts, &kernels)?;
             state.draft = Some(dspark::DraftState::new(ctx, &stream, &dc)?);
             Some((dc, w, cat))
@@ -189,7 +196,7 @@ impl DeepseekV4Engine {
                 1,
             ) {
                 Ok(mut pool) => {
-                    dc.check_pack(&pool.catalog)?;
+                    let draft_inters = dc.pack_inters(&pool.catalog)?;
                     let resident = if opts.prewarm_vram || dv * GIB >= full as f64 {
                         pool.prewarm_vram_raw(&stream, true, opts.prewarm_ram)?.0
                             == cat.live_experts()
@@ -199,10 +206,20 @@ impl DeepseekV4Engine {
                     ram -= dr;
                     vram -= dv;
                     Some(dspark::Dspark::new(
-                        ctx, &stream, dc, w, pool, resident, chunk_rows,
+                        ctx,
+                        &stream,
+                        dc,
+                        w,
+                        pool,
+                        draft_inters,
+                        resident,
+                        chunk_rows,
                     )?)
                 }
-                Err(e) if e.to_string().contains("bounded expert cache minimum required") => {
+                Err(e)
+                    if e.to_string().contains("bounded expert cache minimum required")
+                        || e.to_string().contains("packed RAM budget") =>
+                {
                     eprintln!(
                         "[deepseek_v4] DSpark disabled: expert cache budget too small ({e})"
                     );
@@ -227,15 +244,41 @@ impl DeepseekV4Engine {
             0
         };
         let mut pool = TieredExpertPool::open(ctx, pack, vram, ram, opts.ram_policy, opts.sqpoll)?;
-        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if opts.prewarm_vram {
-            pool.prewarm_vram_raw(&stream, opts.prewarm_cold, opts.prewarm_ram)?
+        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
+        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
+        let (live_hot, live_cold) = pool.live_hot_cold_counts();
+        let live_experts = live_hot + live_cold;
+        let fits_all_vram = vram_hot_slots >= live_hot && vram_cold_slots >= live_cold;
+        let fits_vram_plus_ram = !fits_all_vram && pool.fits_exclusive_vram_plus_ram();
+        let do_prewarm_vram = opts.prewarm_vram || fits_vram_plus_ram;
+        let do_prewarm_cold = opts.prewarm_cold || fits_vram_plus_ram;
+        let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && !fits_all_vram;
+        let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if do_prewarm_vram {
+            pool.prewarm_vram_raw(&stream, do_prewarm_cold, do_prewarm_ram)?
         } else {
             (0, 0, 0.)
         };
+        if fits_vram_plus_ram
+            && do_prewarm_cold
+            && do_prewarm_ram
+            && pool.all_experts_resident()
+        {
+            eprintln!(
+                "[deepseek_v4] exclusive VRAM+RAM residency armed for {live_experts} live experts in {prewarm_secs:.2}s (VRAM={prewarm_loaded}, RAM={prewarm_ram_loaded}, ram_buckets={}, ram_slab_bytes={})",
+                pool.ram_bucket_count(),
+                pool.ram_slab_bytes()
+            );
+        }
         let all_resident = prewarm_loaded == cat.live_experts();
-        let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
-        let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
-        let scratch = Scratch::new(ctx, &stream, &cfg, chunk_rows, opts.max_ctx, &pool)?;
+        let scratch = Scratch::new(
+            ctx,
+            &stream,
+            &cfg,
+            chunk_rows,
+            opts.max_ctx,
+            &pool,
+            &expert_inters,
+        )?;
         let prefix_cache = PrefixCache::new(
             opts,
             &raw,
@@ -284,13 +327,18 @@ impl DeepseekV4Engine {
             weights,
             state,
             pool,
+            expert_inters,
             scratch,
             chunk_rows,
             prefix_cache,
             summary,
             reap_profile: None,
+            reap_traces: None,
             ngram: FlatNgramIndex::new(),
         })
+    }
+    fn reap_active(&self) -> bool {
+        self.reap_profile.is_some() || self.reap_traces.is_some()
     }
     fn reset_after_error(&mut self) {
         let _ = self.stream.synchronize();
@@ -338,7 +386,8 @@ impl DeepseekV4Engine {
             .iter()
             .map(VisionSpanKey::from_span)
             .collect::<Vec<_>>();
-        let hit = if self.reap_profile.is_some() {
+        let reap_active = self.reap_active();
+        let hit = if reap_active {
             self.state.reset(&self.stream)?;
             Default::default()
         } else {
@@ -347,7 +396,7 @@ impl DeepseekV4Engine {
         };
         self.ingest_with_vision(&tokens[hit.tokens..], spans)?;
         self.state.vision_spans = keys;
-        if self.reap_profile.is_none()
+        if !reap_active
             && self.prefix_cache.enabled()
             && let Err(e) = self
                 .prefix_cache
@@ -375,11 +424,12 @@ impl DeepseekV4Engine {
         let start = Instant::now();
         let limit = req.max_tokens.min(self.max_ctx() - self.state.pos);
         let greedy = crate::dice::is_effective_greedy(req.temperature, req.top_p);
+        let reap_active = self.reap_active();
         let lookup = greedy
             && !crate::ngram_index::ngram_disabled_from_env()
             && req.max_drafts > 0
             && self.chunk_rows > 1
-            && self.reap_profile.is_none();
+            && !reap_active;
         self.ngram.clear();
         if lookup {
             self.ngram.extend_tokens(req.prompt_tokens)
@@ -418,7 +468,7 @@ impl DeepseekV4Engine {
             let copied = proposal.is_some();
             let drafts = if let Some(p) = proposal {
                 p.tokens
-            } else if want > 0 && self.reap_profile.is_none() && self.dspark.is_some() {
+            } else if want > 0 && !reap_active && self.dspark.is_some() {
                 let t = Instant::now();
                 let d = self.propose_block(token, want, req.conf_threshold)?;
                 result.spec_stats.draft_secs += t.elapsed().as_secs_f64();
@@ -509,6 +559,18 @@ impl InferenceEngine for DeepseekV4Engine {
     fn expert_hits(&self) -> &[u64] {
         &self.pool.expert_hits
     }
+    fn set_reap_trace_dir(&mut self, dir: Option<&Path>) -> Result<()> {
+        self.reap_traces = if let Some(dir) = dir {
+            std::fs::create_dir_all(dir)?;
+            Some(TraceFiles {
+                dir: dir.to_owned(),
+                files: Default::default(),
+            })
+        } else {
+            None
+        };
+        Ok(())
+    }
     fn set_reap_calibration(&mut self, enable: bool) -> Result<()> {
         if enable {
             self.reap_profile = Some(
@@ -546,7 +608,7 @@ impl InferenceEngine for DeepseekV4Engine {
         Some(format!(
             "{:?} {:?}, Engram {}, chunk {}",
             self.cfg.variant,
-            self.cfg.kind,
+            self.cfg.pack_kind(&self.pool.catalog),
             self.weights
                 .store
                 .as_ref()

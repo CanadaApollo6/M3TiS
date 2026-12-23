@@ -135,12 +135,17 @@ fn diff_sq(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum()
 }
 
-fn refit(
+fn refit(z: &[f64], y: &[f64], w: Vec<f64>, k: usize, opts: &RefitOptions) -> (Vec<f64>, Vec<f64>) {
+    refit_reference(z, y, w, k, opts, false)
+}
+
+fn refit_reference(
     z: &[f64],
     y: &[f64],
     mut w: Vec<f64>,
     k: usize,
     opts: &RefitOptions,
+    mx8: bool,
 ) -> (Vec<f64>, Vec<f64>) {
     let lat = w.len() / k;
     let mut gram = vec![0.; k * k];
@@ -187,8 +192,7 @@ fn refit(
             }
         }
         for row in w.chunks_exact_mut(k) {
-            let (n, s) = pack(&row[i..end]);
-            let q = unpack(&n, &s);
+            let q = round_mx(&row[i..end], mx8);
             for j in end..k {
                 for t in i..end {
                     row[j] += (q[t - i] - row[t]) * gain[t * k + j];
@@ -380,4 +384,518 @@ fn curves_refit_and_block128_vs_fp64() -> Result<()> {
     assert_eq!(idx, (0..k).collect::<Vec<_>>());
     assert_eq!((n, sc), pack(&gather(&w2, h, &idx)));
     Ok(())
+}
+
+#[test]
+fn ernie55_solver_input_validation_cpu() {
+    let nib = [0u8; 32 * 96 / 2];
+    let sc = [127; 96];
+    let input = ErnieExpertInput {
+        lat: 32,
+        inter: 96,
+        w_gate_nib: &nib,
+        w_gate_sc: &sc,
+        w_up_nib: &nib,
+        w_up_sc: &sc,
+        w_down_nib: &nib,
+        w_down_sc: &sc,
+        x_bf16: &[0; 32],
+        g_f32: &[1.],
+        beta: 4.,
+        linear_beta: 25.,
+    };
+    input.validate(&[32, 96]).unwrap();
+    for widths in [&[][..], &[0], &[48], &[128]] {
+        assert!(input.validate(widths).is_err());
+    }
+    for malformed in [
+        ErnieExpertInput {
+            w_gate_sc: &[255; 96],
+            ..input
+        },
+        ErnieExpertInput {
+            w_up_nib: &nib[1..],
+            ..input
+        },
+        ErnieExpertInput {
+            w_down_sc: &sc[1..],
+            ..input
+        },
+        ErnieExpertInput { beta: 0., ..input },
+        ErnieExpertInput {
+            linear_beta: f32::INFINITY,
+            ..input
+        },
+        ErnieExpertInput {
+            g_f32: &[f32::NAN],
+            ..input
+        },
+        ErnieExpertInput {
+            x_bf16: &[0; 31],
+            ..input
+        },
+        ErnieExpertInput {
+            x_bf16: &[0x7fc0; 32],
+            ..input
+        },
+    ] {
+        assert!(malformed.validate(&[32]).is_err());
+    }
+}
+
+// Route-weighted SiTU and the static prior, independently evaluated in FP64.
+// Round once at the same BF16 boundary as the inference intermediate.
+fn ernie_reference(input: ErnieExpertInput<'_>) -> (Vec<f64>, Vec<f64>, Vec<usize>) {
+    let (lat, h) = (input.lat, input.inter);
+    let x: Vec<_> = input.x_bf16.iter().map(|&x| f(x) as f64).collect();
+    let gate = unpack(input.w_gate_nib, input.w_gate_sc);
+    let up = unpack(input.w_up_nib, input.w_up_sc);
+    let down = unpack(input.w_down_nib, input.w_down_sc);
+    let (b, l) = (input.beta as f64, input.linear_beta as f64);
+    let z: Vec<_> = project(&x, &gate, lat)
+        .into_iter()
+        .zip(project(&x, &up, lat))
+        .enumerate()
+        .map(|(i, (g, u))| {
+            let s = b * (g / b).tanh() / (1. + (-g).exp()) * (l * (u / l).tanh());
+            f(bf(s as f32)) as f64 * input.g_f32[i / h] as f64
+        })
+        .collect();
+    let perm = gated_order(lat, h, &gate, &up, &down, &z);
+    (z, down, perm)
+}
+
+fn gated_order(
+    lat: usize,
+    h: usize,
+    gate: &[f64],
+    up: &[f64],
+    down: &[f64],
+    z: &[f64],
+) -> Vec<usize> {
+    let norm = |a: &[f64], j| {
+        a.iter()
+            .skip(j)
+            .step_by(h)
+            .map(|v| v * v)
+            .sum::<f64>()
+            .sqrt()
+    };
+    let scores: Vec<_> = (0..h)
+        .map(|j| {
+            let row = j * lat..(j + 1) * lat;
+            let prior = (sq(&gate[row.clone()]) + sq(&up[row])).sqrt() * norm(down, j);
+            if z.is_empty() {
+                prior
+            } else {
+                norm(z, j) * norm(down, j) + 1e-9 * prior
+            }
+        })
+        .collect();
+    let mut perm: Vec<_> = (0..h).collect();
+    perm.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    perm
+}
+
+fn ernie_fixture<T>(test: impl FnOnce(ErnieExpertInput<'_>) -> T) -> T {
+    let (lat, h, m) = (32, 224, 91);
+    let mut seed = 123u64;
+    let mut random = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 56) as u8
+    };
+    let [gate, up, down] =
+        std::array::from_fn(|_| (0..h * lat / 2).map(|_| random()).collect::<Vec<_>>());
+    let x: Vec<_> = (0..m * lat)
+        .map(|_| bf((i32::from(random()) % 15 - 7) as f32 / 4.))
+        .collect();
+    let g: Vec<_> = (0..m).map(|i| (i % 8) as f32 / 8.).collect();
+    let input = ErnieExpertInput {
+        lat,
+        inter: h,
+        w_gate_nib: &gate,
+        w_gate_sc: &[123; 224],
+        w_up_nib: &up,
+        w_up_sc: &[125; 224],
+        w_down_nib: &down,
+        w_down_sc: &[122; 224],
+        x_bf16: &x,
+        g_f32: &g,
+        beta: 4.,
+        linear_beta: 25.,
+    };
+    test(input)
+}
+
+#[test]
+fn ernie55_situ_curves_refit_and_block128_vs_fp64() -> Result<()> {
+    let gpu = ReapPpSolver::new(&CudaContext::new(0)?)?;
+    ernie_fixture(|input| {
+        let (lat, h, k) = (input.lat, input.inter, 160);
+        let opts = RefitOptions {
+            gptq_damp: 0.25,
+            ..Default::default()
+        };
+        let (z, w, perm) = ernie_reference(input);
+        assert!(z[..h].iter().all(|&a| a == 0.));
+        assert!(!perm[..k].is_sorted());
+        let y = project(&z, &w, h);
+        let widths = [32, 96, k, h];
+        let curves = gpu.score_ernie_expert_curves(input, &widths)?;
+        let near = |a: f64, b: f64| assert!((a - b).abs() <= (b * 1e-4).max(1e-9), "{a} vs {b}");
+        near(curves.y_sq, sq(&y));
+        near(
+            curves.reap_score,
+            y.chunks_exact(lat).map(|r| sq(r).sqrt()).sum(),
+        );
+        for (&width, err) in widths.iter().zip(curves.err_del) {
+            let keep = &perm[..width];
+            let pred = project(&gather(&z, h, keep), &gather(&w, h, keep), width);
+            near(err, diff_sq(&pred, &y));
+        }
+        for do_gptq in [true, false] {
+            let opts = RefitOptions { do_gptq, ..opts };
+            let (idx, n, s, applied) = gpu.prune_and_refit_ernie_expert(input, k, &opts)?;
+            assert!(applied);
+            let mut expected = perm[..k].to_vec();
+            if !do_gptq {
+                expected.sort_unstable();
+            }
+            assert_eq!(idx, expected);
+            let zs = gather(&z, h, &idx);
+            let (gptq, rtn) = refit(&zs, &y, gather(&w, h, &idx), k, &opts);
+            let (rn, rs) = pack(&rtn);
+            let (en, es) = if do_gptq {
+                pack(&gptq)
+            } else {
+                (rn.clone(), rs.clone())
+            };
+            let reference = unpack(&en, &es);
+            let actual = unpack(&n, &s);
+            let relative = diff_sq(&actual, &reference) / sq(&reference);
+            assert!(
+                relative < 1e-4,
+                "GPTQ={do_gptq}, relative squared error {relative}"
+            );
+            if do_gptq {
+                // Compare in the same ActOrder to isolate the trailing block update.
+                let error = |v: &[f64]| diff_sq(&project(&zs, v, k), &y);
+                assert!(error(&actual) < error(&unpack(&rn, &rs)));
+            }
+        }
+        let (idx, n, s, applied) = gpu.prune_and_refit_ernie_expert(input, h, &opts)?;
+        assert!(!applied);
+        assert_eq!(idx, (0..h).collect::<Vec<_>>());
+        assert_eq!(n, input.w_down_nib);
+        assert_eq!(s, input.w_down_sc);
+
+        let zero = vec![0; input.w_down_nib.len()];
+        for cold in [
+            ErnieExpertInput {
+                x_bf16: &[],
+                g_f32: &[],
+                ..input
+            },
+            ErnieExpertInput {
+                x_bf16: &[],
+                g_f32: &[],
+                w_down_nib: &zero,
+                ..input
+            },
+        ] {
+            let (_, w, mut expected) = ernie_reference(cold);
+            expected.truncate(96);
+            expected.sort_unstable();
+            let (idx, n, s, applied) = gpu.prune_and_refit_ernie_expert(cold, 96, &opts)?;
+            assert!(!applied);
+            assert_eq!(idx, expected);
+            assert_eq!((n, s), pack(&gather(&w, h, &idx)));
+            assert_eq!(
+                gpu.score_ernie_expert_curves(cold, &widths)?.err_del,
+                [0.; 4]
+            );
+        }
+        Ok(())
+    })
+}
+
+// Independent E4M3 reference. Search the finite codebook, preferring even ties.
+fn e4m3(q: u8) -> f64 {
+    let mag = q & 127;
+    let x = match mag {
+        127 => 0.,
+        0..8 => f64::from(mag) / 512.,
+        _ => f64::from(8 + (mag & 7)) * 2f64.powi(i32::from(mag >> 3) - 10),
+    };
+    if q >= 128 { -x } else { x }
+}
+
+fn unpack8(codes: &[u8], sc: &[u8]) -> Vec<f64> {
+    codes
+        .iter()
+        .enumerate()
+        .map(|(i, &q)| e4m3(q) * 2f64.powi(i32::from(sc[i / 32]) - 127))
+        .collect()
+}
+
+fn pack8(x: &[f64]) -> (Vec<u8>, Vec<u8>) {
+    let levels: Vec<_> = (0..127).map(e4m3).collect();
+    let mut data = vec![];
+    let mut scales = vec![];
+    for row in x.chunks_exact(32) {
+        let max = row.iter().map(|v| (*v as f32).abs()).fold(0f32, f32::max);
+        let exp = if max == 0. {
+            -127
+        } else {
+            (f64::from(max).log2().floor() as i32 - 8).max(-127)
+        };
+        scales.push((exp + 127) as u8);
+        for &v in row {
+            let a = f64::from((v as f32).abs()) / 2f64.powi(exp);
+            let hi = levels.partition_point(|&x| x < a).clamp(1, 126);
+            let mid = (levels[hi - 1] + levels[hi]) / 2.;
+            let mag = if a > mid || (a == mid && hi % 2 == 0) {
+                hi
+            } else {
+                hi - 1
+            };
+            data.push(mag as u8 | if v.is_sign_negative() { 128 } else { 0 });
+        }
+    }
+    (data, scales)
+}
+
+fn round_mx(x: &[f64], mx8: bool) -> Vec<f64> {
+    if mx8 {
+        let (n, s) = pack8(x);
+        unpack8(&n, &s)
+    } else {
+        let (n, s) = pack(x);
+        unpack(&n, &s)
+    }
+}
+
+fn deepseek_fixture<T>(test: impl FnOnce(DeepseekExpertInput<'_>) -> T) -> T {
+    ernie_fixture(|src| {
+        let convert = |n, s| pack8(&unpack(n, s));
+        let (gate, gs) = convert(src.w_gate_nib, src.w_gate_sc);
+        let (up, us) = convert(src.w_up_nib, src.w_up_sc);
+        let (down, ds) = convert(src.w_down_nib, src.w_down_sc);
+        test(DeepseekExpertInput {
+            h: src.lat,
+            inter: src.inter,
+            in_mxfp8: true,
+            w_gate_data: &gate,
+            w_gate_sc: &gs,
+            w_up_data: &up,
+            w_up_sc: &us,
+            w_down_data: &down,
+            w_down_sc: &ds,
+            x_bf16: src.x_bf16,
+            g_f32: src.g_f32,
+            limit: 1.25,
+        })
+    })
+}
+
+fn deepseek_reference(input: DeepseekExpertInput<'_>) -> (Vec<f64>, Vec<f64>, Vec<usize>) {
+    let (d, h) = (input.h, input.inter);
+    let x: Vec<_> = input.x_bf16.iter().map(|&v| f(v) as f64).collect();
+    let gate = unpack8(input.w_gate_data, input.w_gate_sc);
+    let up = unpack8(input.w_up_data, input.w_up_sc);
+    let down = unpack8(input.w_down_data, input.w_down_sc);
+    let lim = input.limit as f64;
+    let z: Vec<_> = project(&x, &gate, d)
+        .into_iter()
+        .zip(project(&x, &up, d))
+        .enumerate()
+        .map(|(i, (g, u))| {
+            let mut g = f(bf(g as f32)) as f64;
+            let mut u = f(bf(u as f32)) as f64;
+            if lim > 0. {
+                g = g.min(lim);
+                u = u.clamp(-lim, lim);
+            }
+            f(bf(
+                (g / (1. + (-g).exp()) * u * input.g_f32[i / h] as f64) as f32
+            )) as f64
+        })
+        .collect();
+    let order = gated_order(d, h, &gate, &up, &down, &z);
+    (z, down, order)
+}
+
+fn mx8_boundaries() -> Vec<f64> {
+    let mut v = vec![0.; 96];
+    v[..10].copy_from_slice(&[
+        448.,
+        -511.,
+        1.0625,
+        -1.1875,
+        0.5 / 512.,
+        1.5 / 512.,
+        7.5 / 512.,
+        -0.,
+        0.015625,
+        256.,
+    ]);
+    v[32] = 2f64.powi(-127);
+    v
+}
+
+#[test]
+fn deepseek_mxfp8_rounding_validation_and_reference_cpu() {
+    assert_eq!(
+        unpack8(&[0x7f, 0xff, 0x7e, 0xfe], &[127]),
+        [0., 0., 448., -448.]
+    );
+    let (data, sc) = pack8(&mx8_boundaries());
+    assert_eq!(sc, [127, 0, 0]);
+    assert_eq!(data[..10], [126, 254, 56, 186, 0, 2, 8, 128, 8, 120]);
+    assert_eq!(data[32], 56);
+    deepseek_fixture(|x| {
+        x.validate(&[32, 160, 224]).unwrap();
+        for bad in [
+            DeepseekExpertInput {
+                in_mxfp8: false,
+                ..x
+            },
+            DeepseekExpertInput {
+                w_down_sc: &[255; 224],
+                ..x
+            },
+            DeepseekExpertInput {
+                w_gate_data: &[],
+                ..x
+            },
+            DeepseekExpertInput {
+                limit: f32::NAN,
+                ..x
+            },
+            DeepseekExpertInput { h: usize::MAX, ..x },
+            DeepseekExpertInput { x_bf16: &[], ..x },
+        ] {
+            assert!(bad.validate(&[32]).is_err());
+        }
+        for k in [0, 33, 256] {
+            assert!(x.validate(&[k]).is_err());
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn deepseek_swiglu_mxfp8_to_mxfp4_and_mxfp8_vs_fp64() -> Result<()> {
+    let gpu = ReapPpSolver::new(&CudaContext::new(0)?)?;
+    let bytes: Vec<_> = (0..=255).collect();
+    let dec = gpu.dequant_mx(&bytes, &[127; 8], true)?;
+    assert_eq!(
+        gpu.download::<f32>(&dec, 256)?
+            .into_iter()
+            .map(f64::from)
+            .collect::<Vec<_>>(),
+        unpack8(&bytes, &[127; 8])
+    );
+    let x = mx8_boundaries();
+    let buf = gpu.upload(&x.iter().map(|v| *v as f32).collect::<Vec<_>>())?;
+    assert_eq!(gpu.quant_mx(&buf, 3, 32, None, true)?, pack8(&x));
+    assert!(
+        gpu.quant_mx(&gpu.upload(&[f32::INFINITY; 32])?, 1, 32, None, true)
+            .is_err()
+    );
+    deepseek_fixture(|input| {
+        let (d, h, k) = (input.h, input.inter, 160);
+        let (z, w, order) = deepseek_reference(input);
+        let y = project(&z, &w, h);
+        let widths = [32, 96, k, h];
+        let curves = gpu.score_deepseek_expert_curves(input, &widths)?;
+        // The fixture starts with exactly representable FP4 values. Exercise
+        // the native FP4 path against the same projections and routes.
+        let (gate4, gs4) = pack(&unpack8(input.w_gate_data, input.w_gate_sc));
+        let (up4, us4) = pack(&unpack8(input.w_up_data, input.w_up_sc));
+        let (down4, ds4) = pack(&w);
+        let native = DeepseekExpertInput {
+            in_mxfp8: false,
+            w_gate_data: &gate4,
+            w_gate_sc: &gs4,
+            w_up_data: &up4,
+            w_up_sc: &us4,
+            w_down_data: &down4,
+            w_down_sc: &ds4,
+            ..input
+        };
+        let fp4_curves = gpu.score_deepseek_expert_curves(native, &widths)?;
+        assert_eq!(fp4_curves.y_sq, curves.y_sq);
+        assert_eq!(fp4_curves.reap_score, curves.reap_score);
+        assert_eq!(fp4_curves.err_del, curves.err_del);
+        let near = |a: f64, b: f64| assert!((a - b).abs() <= (b * 1e-4).max(1e-9), "{a} vs {b}");
+        near(curves.y_sq, sq(&y));
+        near(
+            curves.reap_score,
+            y.chunks_exact(d).map(|r| sq(r).sqrt()).sum(),
+        );
+        for (&width, err) in widths.iter().zip(curves.err_del) {
+            let ids = &order[..width];
+            near(
+                err,
+                diff_sq(
+                    &y,
+                    &project(&gather(&z, h, ids), &gather(&w, h, ids), width),
+                ),
+            );
+        }
+        let opts = RefitOptions::default();
+        for mx8 in [true, false] {
+            let (keep, n, s, applied) =
+                gpu.prune_and_refit_deepseek_expert(input, k, mx8, &opts)?;
+            assert!(applied);
+            assert_eq!(keep, order[..k]);
+            if !mx8 {
+                let native_out = gpu.prune_and_refit_deepseek_expert(native, k, false, &opts)?;
+                assert_eq!(native_out, (keep.clone(), n.clone(), s.clone(), applied));
+            }
+            let zs = gather(&z, h, &keep);
+            let (gptq, rtn) = refit_reference(&zs, &y, gather(&w, h, &keep), k, &opts, mx8);
+            let reference = round_mx(&gptq, mx8);
+            let actual = if mx8 { unpack8(&n, &s) } else { unpack(&n, &s) };
+            assert!(diff_sq(&actual, &reference) < 1e-4 * sq(&reference));
+            assert!(
+                diff_sq(&project(&zs, &actual, k), &y)
+                    < diff_sq(&project(&zs, &round_mx(&rtn, mx8), k), &y)
+            );
+            let (_, n, s, applied) = gpu.prune_and_refit_deepseek_expert(input, h, mx8, &opts)?;
+            assert!(!applied);
+            if mx8 {
+                assert_eq!(n, input.w_down_data);
+                assert_eq!(s, input.w_down_sc);
+            } else {
+                assert_eq!((n, s), pack(&w));
+            }
+        }
+        let gate = unpack8(input.w_gate_data, input.w_gate_sc);
+        let rows = &order[..k];
+        let gathered: Vec<_> = rows
+            .iter()
+            .flat_map(|&i| gate[i * d..(i + 1) * d].iter().copied())
+            .collect();
+        let (mut n, s) = pack(&gathered);
+        n.extend(s);
+        assert_eq!(
+            gpu.requant_mxfp8_rows_to_mxfp4(input.w_gate_data, input.w_gate_sc, rows, d)?,
+            n
+        );
+        let cold = DeepseekExpertInput {
+            x_bf16: &[],
+            g_f32: &[],
+            ..input
+        };
+        let (_, _, mut prior) = deepseek_reference(cold);
+        prior.truncate(k);
+        prior.sort_unstable();
+        let (keep, n, s, applied) = gpu.prune_and_refit_deepseek_expert(cold, k, false, &opts)?;
+        assert!(!applied);
+        assert_eq!(keep, prior);
+        assert_eq!((n, s), pack(&gather(&w, h, &keep)));
+        Ok(())
+    })
 }

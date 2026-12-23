@@ -2,13 +2,21 @@
 use super::{OwnedTempPath, next_val, parse_layer_spec, paths_refer_to_same_file};
 use m3tis_cuda::{
     CudaContext,
-    reap_pp::{ExpertInput, ReapPpSolver, RefitOptions},
+    reap_pp::{
+        DeepseekExpertInput, ErnieExpertInput, ExpertCurveResult, ExpertInput, ReapPpSolver,
+        RefitOptions,
+    },
 };
 use m3tis_format::{
-    ExpertEntry, MAGIC_V4, PackCatalog, PackVersion, SECTOR_BYTES, align_4k,
+    ExpertEntry, MAGIC_V4, MAGIC_V5, PackCatalog, PackVersion, SECTOR_BYTES, align_4k,
     reap::{ReapTrace, allocate_ragged_widths_per_expert},
 };
-use m3tis_models::mistral5::{config::Mistral5Config, validate_mxfp4_geometry};
+use m3tis_models::{
+    deepseek_v4::{DeepseekV4Config, validate_mx_pack_geometry},
+    engine::{ModelArch, detect_model_arch},
+    ernie55::validate_ernie55_mxfp4_geometry,
+    mistral5::{config::Mistral5Config, validate_mxfp4_geometry},
+};
 use std::{
     error::Error,
     fs::{self, File},
@@ -21,17 +29,22 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub(super) const USAGE: &str = "\
 usage: m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0..1.0>
+       [--arch mistral5|ernie55|deepseek_v4] [--out-format auto|mxfp4|mxfp8]
        [--widths 256,512,...,<H>] [--min-width <first width>]
        [--max-refit-width 2048] [--alpha 0.5] [--gptq-damp 0.5] [--min-cal-toks 32]
        [--no-gptq] [--delete-only] [--no-rel-norm] [--skip-layers <a,b..c>] [--force]
        Target mean width across traced layers is H*(1-ratio), where H is the uncompacted
        expert width (so already-compacted neurons count toward ratio). --widths must end
        at H. Set --max-refit-width 0 to refit all reduced widths. Untraced and skipped
-       layers are copied unchanged.";
+       layers keep their widths. Auto keeps the input format. DeepSeek-V4/V4.1/INTELLECT-4
+       can requantize all layers from MXFP8 to MXFP4 (lossy). DeepSeek requires a sibling
+       config.json. Mistral 5 and ERNIE-5.5 use MXFP4.";
 
 #[derive(Default)]
 struct Args {
     paths: Vec<PathBuf>,
+    arch: Option<ModelArch>,
+    out_format: Option<PackVersion>,
     ratio: f64,
     widths: Option<Vec<usize>>,
     min: Option<usize>,
@@ -50,6 +63,22 @@ impl Args {
             let flag = args[i].as_str();
             let mut value = || next_val(args, &mut i, flag, USAGE);
             match flag {
+                "--arch" => {
+                    a.arch = Some(match value()? {
+                        "mistral5" => ModelArch::Mistral5,
+                        "ernie55" => ModelArch::Ernie55,
+                        "deepseek_v4" => ModelArch::DeepseekV4,
+                        _ => return Err("--arch must be mistral5, ernie55 or deepseek_v4".into()),
+                    })
+                }
+                "--out-format" => {
+                    a.out_format = match value()? {
+                        "auto" => None,
+                        "mxfp4" => Some(PackVersion::V4Mxfp4),
+                        "mxfp8" => Some(PackVersion::V5Mxfp8),
+                        _ => return Err("--out-format must be auto, mxfp4 or mxfp8".into()),
+                    }
+                }
                 "--ratio" => ratio = Some(value()?.parse::<f64>()?),
                 "--widths" => {
                     a.widths = Some(
@@ -89,24 +118,53 @@ impl Args {
         }
         Ok(a)
     }
-    fn widths(&self, h: usize) -> Result<(Vec<usize>, usize)> {
+    fn architecture(&self, ckpt: &Path) -> Result<ModelArch> {
+        if let Some(arch) = self.arch {
+            return Ok(arch);
+        }
+        if !ckpt.join("config.json").try_exists()? {
+            return Ok(ModelArch::Mistral5);
+        }
+        match detect_model_arch(ckpt)? {
+            arch @ (ModelArch::Mistral5 | ModelArch::Ernie55 | ModelArch::DeepseekV4) => Ok(arch),
+            _ => Err(
+                "prune-neurons supports only Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4"
+                    .into(),
+            ),
+        }
+    }
+
+    fn output_version(&self, arch: ModelArch, input: PackVersion) -> Result<PackVersion> {
+        match input {
+            PackVersion::V4Mxfp4 => {
+                if self.out_format == Some(PackVersion::V5Mxfp8) {
+                    return Err("cannot upcast an M3TISPK4 MXFP4 pack to MXFP8".into());
+                }
+            }
+            PackVersion::V5Mxfp8 if arch == ModelArch::DeepseekV4 => {}
+            _ => return Err("prune-neurons requires M3TISPK4 or, for DeepSeek, M3TISPK5".into()),
+        }
+        Ok(self.out_format.unwrap_or(input))
+    }
+
+    fn widths(&self, h: usize, align: usize) -> Result<(Vec<usize>, usize)> {
         let widths = self.widths.clone().unwrap_or_else(|| {
             let mut w: Vec<_> = [256, 512, 1024, 1536, 2048, 3072, 4096, 5120, 6144]
                 .into_iter()
-                .filter(|&v| v < h)
+                .filter(|&v| v < h && v % align == 0)
                 .collect();
-            if w.is_empty() && h >= 64 {
-                w.push((h / 2) / 32 * 32);
+            if w.is_empty() && h >= 2 * align {
+                w.push((h / 2) / align * align);
             }
             w.push(h);
             w
         });
         if widths.last() != Some(&h)
-            || widths.iter().any(|&w| w < 32 || w % 32 != 0)
+            || widths.iter().any(|&w| w < align || w % align != 0)
             || widths.windows(2).any(|w| w[0] >= w[1])
         {
             return Err(
-                format!("--widths must be increasing multiples of 32 ending at {h}").into(),
+                format!("--widths must be increasing multiples of {align} ending at {h}").into(),
             );
         }
         let min = self.min.unwrap_or(widths[0]);
@@ -215,14 +273,215 @@ impl Expert {
             clamp_scale,
         }
     }
-    fn gather_w1(&self, lat: usize, rows: &[usize]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(rows.len() * (lat / 2 + lat / 32));
-        for (src, stride) in [(&self.n, lat / 2), (&self.s, lat / 32)] {
-            for &i in rows {
-                out.extend_from_slice(&src[i * stride..(i + 1) * stride]);
-            }
+}
+
+fn gather_rows(
+    data: &[u8],
+    scales: &[u8],
+    code_stride: usize,
+    lat: usize,
+    rows: &[usize],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len() * (code_stride + lat / 32));
+    for (src, stride) in [(data, code_stride), (scales, lat / 32)] {
+        for &i in rows {
+            out.extend_from_slice(&src[i * stride..(i + 1) * stride]);
         }
-        out
+    }
+    out
+}
+
+enum Family {
+    Mistral { h: usize, clamp: f32 },
+    Ernie,
+    Deepseek(Box<DeepseekV4Config>),
+}
+
+impl Family {
+    fn load(
+        arch: ModelArch,
+        ckpt: &Path,
+        src: &Path,
+        cat: &PackCatalog,
+        lat: usize,
+        topk: usize,
+    ) -> Result<Self> {
+        let experts = cat.experts_per_layer;
+        match arch {
+            ModelArch::Ernie55 => {
+                if (lat, topk) != (2048, 10) {
+                    return Err("ERNIE-5.5 traces require latent=2048 and top_k=10".into());
+                }
+                Ok(Self::Ernie)
+            }
+            ModelArch::DeepseekV4 => {
+                let raw = fs::read(ckpt.join("config.json"))
+                    .map_err(|e| format!("DeepSeek requires config.json next to the pack: {e}"))?;
+                let cfg = DeepseekV4Config::parse(&raw)?;
+                if (lat, topk) != (cfg.h, cfg.topk) {
+                    return Err("traces disagree with DeepSeek config.json".into());
+                }
+                Ok(Self::Deepseek(Box::new(cfg)))
+            }
+            ModelArch::Mistral5 => {
+                let row_bytes = lat / 2 + lat / 32;
+                let mut clamp = 16.;
+                let h = if ckpt.join("params.json").try_exists()? {
+                    let cfg = Mistral5Config::from_ckpt_dir(ckpt)?;
+                    if (
+                        cfg.expert_latent_dim,
+                        cfg.num_experts_per_tok,
+                        cfg.num_experts,
+                    ) != (lat, topk, experts)
+                        || cat.layers < cfg.num_moe_layers
+                    {
+                        return Err("pack and traces disagree with Mistral 5 params.json".into());
+                    }
+                    clamp = cfg.clamp_scale;
+                    cfg.expert_hidden_dim
+                } else {
+                    eprintln!(
+                        "[m3tis reap prune-neurons] note: no params.json next to {}, using default clamp_scale={clamp}",
+                        src.display()
+                    );
+                    cat.entries
+                        .iter()
+                        .map(|e| 2 * (e.components[0].len / row_bytes))
+                        .max()
+                        .unwrap_or(0)
+                };
+                Ok(Self::Mistral { h, clamp })
+            }
+            _ => Err("unsupported REAP++ architecture".into()),
+        }
+    }
+    fn width_and_alignment(&self) -> (usize, usize) {
+        match self {
+            Self::Mistral { h, .. } => (*h, 32),
+            Self::Ernie => (2048, 32),
+            Self::Deepseek(cfg) => (cfg.inter, cfg.block[1].max(32)),
+        }
+    }
+
+    // Keep native gate/up projections in their original buffers. Only Mistral
+    // needs two halves joined into a single input matrix.
+    fn with_input<T>(
+        &self,
+        blobs: [Vec<u8>; 3],
+        samples: (Vec<u16>, Vec<f32>),
+        lat: usize,
+        h: usize,
+        mx8: bool,
+        run: impl FnOnce(Input<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if let Self::Mistral { clamp, .. } = self {
+            let expert = Expert::new(blobs, samples);
+            return run(Input::Mistral(expert.input(lat, h, *clamp)));
+        }
+        let bytes = if mx8 { lat * h } else { lat * h / 2 };
+        let [(gate, gs), (up, us), (down, ds)] = blobs.each_ref().map(|b| b.split_at(bytes));
+        let (x, g) = samples;
+        if let Self::Deepseek(cfg) = self {
+            run(Input::Deepseek(DeepseekExpertInput {
+                h: lat,
+                inter: h,
+                in_mxfp8: mx8,
+                w_gate_data: gate,
+                w_gate_sc: gs,
+                w_up_data: up,
+                w_up_sc: us,
+                w_down_data: down,
+                w_down_sc: ds,
+                x_bf16: &x,
+                g_f32: &g,
+                limit: cfg.limit,
+            }))
+        } else {
+            run(Input::Ernie(ErnieExpertInput {
+                lat,
+                inter: h,
+                w_gate_nib: gate,
+                w_gate_sc: gs,
+                w_up_nib: up,
+                w_up_sc: us,
+                w_down_nib: down,
+                w_down_sc: ds,
+                x_bf16: &x,
+                g_f32: &g,
+                beta: 4.,
+                linear_beta: 25.,
+            }))
+        }
+    }
+}
+
+enum Input<'a> {
+    Mistral(ExpertInput<'a>),
+    Ernie(ErnieExpertInput<'a>),
+    Deepseek(DeepseekExpertInput<'a>),
+}
+
+impl Input<'_> {
+    fn score(self, solver: &ReapPpSolver, widths: &[usize]) -> Result<ExpertCurveResult> {
+        match self {
+            Self::Mistral(x) => solver.score_expert_curves(x, widths),
+            Self::Ernie(x) => solver.score_ernie_expert_curves(x, widths),
+            Self::Deepseek(x) => solver.score_deepseek_expert_curves(x, widths),
+        }
+    }
+
+    fn prune(
+        self,
+        solver: &ReapPpSolver,
+        k: usize,
+        out_mx8: bool,
+        opts: &RefitOptions,
+    ) -> Result<([Vec<u8>; 3], bool)> {
+        let (first, second, mut down, sc, refit) = match self {
+            Self::Mistral(x) => {
+                let (keep, n, s, refit) = solver.prune_and_refit_expert(x, k, opts)?;
+                let (lo, hi) = keep.split_at(k / 2);
+                let gather = |ids: &[usize]| gather_rows(x.w1_nib, x.w1_sc, x.lat / 2, x.lat, ids);
+                (gather(lo), gather(hi), n, s, refit)
+            }
+            Self::Ernie(x) => {
+                let (keep, n, s, refit) = solver.prune_and_refit_ernie_expert(x, k, opts)?;
+                let gather = |data, sc| gather_rows(data, sc, x.lat / 2, x.lat, &keep);
+                (
+                    gather(x.w_gate_nib, x.w_gate_sc),
+                    gather(x.w_up_nib, x.w_up_sc),
+                    n,
+                    s,
+                    refit,
+                )
+            }
+            Self::Deepseek(x) => {
+                let (keep, n, s, refit) =
+                    solver.prune_and_refit_deepseek_expert(x, k, out_mx8, opts)?;
+                let gather = |data, sc| -> Result<Vec<u8>> {
+                    if x.in_mxfp8 && !out_mx8 {
+                        solver.requant_mxfp8_rows_to_mxfp4(data, sc, &keep, x.h)
+                    } else {
+                        Ok(gather_rows(
+                            data,
+                            sc,
+                            if out_mx8 { x.h } else { x.h / 2 },
+                            x.h,
+                            &keep,
+                        ))
+                    }
+                };
+                (
+                    gather(x.w_gate_data, x.w_gate_sc)?,
+                    gather(x.w_up_data, x.w_up_sc)?,
+                    n,
+                    s,
+                    refit,
+                )
+            }
+        };
+        down.extend(sc);
+        Ok(([first, second, down], refit))
     }
 }
 
@@ -231,9 +490,10 @@ struct PackWriter {
     offset: u64,
     toc: Vec<u8>,
     max: [usize; 3],
+    version: PackVersion,
 }
 impl PackWriter {
-    fn new(file: File) -> Result<Self> {
+    fn new(file: File, version: PackVersion) -> Result<Self> {
         let mut out = BufWriter::with_capacity(16 << 20, file);
         out.write_all(&[0; SECTOR_BYTES])?;
         Ok(Self {
@@ -241,11 +501,12 @@ impl PackWriter {
             offset: SECTOR_BYTES as u64,
             toc: Vec::new(),
             max: [0; 3],
+            version,
         })
     }
-    fn push(&mut self, entry: &ExpertEntry, blobs: [Vec<u8>; 3]) -> Result<()> {
+    fn push(&mut self, zipf_rank: u32, blobs: [Vec<u8>; 3]) -> Result<()> {
         let mut rec = [0u8; 64];
-        rec[48..52].copy_from_slice(&entry.zipf_rank.to_le_bytes());
+        rec[48..52].copy_from_slice(&zipf_rank.to_le_bytes());
         for (p, data) in blobs.iter().enumerate() {
             let stride = align_4k(data.len());
             self.out.write_all(data)?;
@@ -254,20 +515,28 @@ impl PackWriter {
             rec[8 * p..8 * p + 8].copy_from_slice(&self.offset.to_le_bytes());
             rec[24 + 4 * p..28 + 4 * p].copy_from_slice(&u32::try_from(data.len())?.to_le_bytes());
             rec[36 + 4 * p..40 + 4 * p].copy_from_slice(&u32::try_from(stride)?.to_le_bytes());
-            rec[52 + p] = entry.components[p].k2;
+            rec[52 + p] = if self.version == PackVersion::V5Mxfp8 {
+                16
+            } else {
+                8
+            };
             self.max[p] = self.max[p].max(stride);
             self.offset += stride as u64;
         }
         self.toc.extend(rec);
         Ok(())
     }
-    fn finish(mut self, cat: &PackCatalog) -> Result<()> {
+    fn finish(mut self, layers: usize, experts: usize) -> Result<()> {
         self.out.write_all(&self.toc)?;
         self.out.flush()?;
         let mut header = [0u8; 56];
-        header[..8].copy_from_slice(MAGIC_V4);
-        header[8..12].copy_from_slice(&(cat.layers as u32).to_le_bytes());
-        header[12..16].copy_from_slice(&(cat.experts_per_layer as u32).to_le_bytes());
+        header[..8].copy_from_slice(match self.version {
+            PackVersion::V4Mxfp4 => MAGIC_V4,
+            PackVersion::V5Mxfp8 => MAGIC_V5,
+            _ => return Err("expected native MX pack version".into()),
+        });
+        header[8..12].copy_from_slice(&u32::try_from(layers)?.to_le_bytes());
+        header[12..16].copy_from_slice(&u32::try_from(experts)?.to_le_bytes());
         for (chunk, v) in header[16..].chunks_exact_mut(8).zip(
             [self.offset, self.toc.len() as u64]
                 .into_iter()
@@ -298,9 +567,20 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         return Err("output exists (pass --force to overwrite)".into());
     }
     let cat = PackCatalog::open(src)?;
-    if cat.version != PackVersion::V4Mxfp4 || cat.has_pruned() {
-        return Err("prune-neurons requires an M3TISPK4 pack without expert tombstones".into());
+    if cat.has_pruned() {
+        return Err("prune-neurons requires a pack without expert tombstones".into());
     }
+    let ckpt = src.parent().unwrap_or(Path::new("."));
+    let arch = a.architecture(ckpt)?;
+    let version = a.output_version(arch, cat.version)?;
+    let in_mx8 = cat.version == PackVersion::V5Mxfp8;
+    let out_mx8 = version == PackVersion::V5Mxfp8;
+    let converting = version != cat.version;
+    let inactive = if converting {
+        "converting to MXFP4 at current width"
+    } else {
+        "copying verbatim"
+    };
     let experts = cat.experts_per_layer;
     let skip = a
         .skip
@@ -315,9 +595,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             return Err("output aliases a trace".into());
         }
         if skip.contains(&l) {
-            println!("layer {l}: skipped, copying verbatim");
+            println!("layer {l}: skipped, {inactive}");
         } else if !path.try_exists()? {
-            println!("layer {l}: missing {}, copying verbatim", path.display());
+            println!("layer {l}: missing {}, {inactive}", path.display());
         } else {
             active.push(l);
         }
@@ -327,48 +607,37 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let (lat, topk) = (trace.lat, trace.topk);
     drop(trace);
     if lat % 32 != 0 || topk > experts {
-        return Err("invalid Mistral 5 trace dimensions".into());
+        return Err("invalid REAP++ trace dimensions".into());
     }
-    let ckpt = src.parent().unwrap_or(Path::new("."));
-    let row_bytes = lat / 2 + lat / 32;
-    let mut clamp = 16.;
-    let h = if ckpt.join("params.json").try_exists()? {
-        let cfg = Mistral5Config::from_ckpt_dir(ckpt)?;
-        if (
-            cfg.expert_latent_dim,
-            cfg.num_experts_per_tok,
-            cfg.num_experts,
-        ) != (lat, topk, experts)
-            || cat.layers < cfg.num_moe_layers
-        {
-            return Err("pack and traces disagree with Mistral 5 params.json".into());
-        }
-        clamp = cfg.clamp_scale;
-        cfg.expert_hidden_dim
-    } else {
-        eprintln!(
-            "[m3tis reap prune-neurons] note: no params.json next to {}, using default clamp_scale={clamp}",
-            src.display()
-        );
-        cat.entries
-            .iter()
-            .map(|e| 2 * (e.components[0].len / row_bytes))
-            .max()
-            .unwrap_or(0)
-    };
+    let family = Family::load(arch, ckpt, src, &cat, lat, topk)?;
+    let (h, align) = family.width_and_alignment();
     let validate = |c: &PackCatalog| -> Result<Vec<i32>> {
         if c.layers != cat.layers || c.has_pruned() {
             return Err("unexpected pack layers or tombstones".into());
         }
-        validate_mxfp4_geometry(c, lat, h, cat.layers, experts, topk)
+        let live = match &family {
+            Family::Mistral { .. } => {
+                let mut halves = validate_mxfp4_geometry(c, lat, h, cat.layers, experts, topk)?;
+                for w in &mut halves {
+                    *w *= 2;
+                }
+                halves
+            }
+            Family::Ernie => validate_ernie55_mxfp4_geometry(c)?,
+            Family::Deepseek(cfg) => validate_mx_pack_geometry(cfg, c)?,
+        };
+        if live.iter().any(|&w| w <= 0 || w as usize % align != 0) {
+            return Err(format!("each expert width must be a positive multiple of {align}").into());
+        }
+        Ok(live)
     };
-    let halves = validate(&cat)?;
-    let (widths, min) = a.widths(h)?;
+    let live = validate(&cat)?;
+    let (widths, min) = a.widths(h, align)?;
     let active_count = (active.len() * experts) as f64;
     let input_mean: f64 = active
         .iter()
-        .flat_map(|&l| &halves[l * experts..(l + 1) * experts])
-        .map(|&n| 2 * n as usize)
+        .flat_map(|&l| &live[l * experts..(l + 1) * experts])
+        .map(|&n| n as usize)
         .sum::<usize>() as f64
         / active_count;
     let target = h as f64 * (1. - a.ratio);
@@ -401,18 +670,21 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         let mut grids = Vec::with_capacity(experts);
         let mut scale = 0.;
         for e in 0..experts {
-            let e_h = 2 * halves[l * experts + e] as usize;
+            let e_h = live[l * experts + e] as usize;
             let e_widths = expert_candidate_widths(&widths, min, e_h);
             if layer.routes[e].is_empty() {
                 errors.push(vec![0.; e_widths.len()]);
                 grids.push(e_widths);
                 continue;
             }
-            let expert = Expert::new(
+            let curve = family.with_input(
                 components(&file, &cat.entries[l * experts + e])?,
                 layer.samples(e),
-            );
-            let curve = solver.score_expert_curves(expert.input(lat, e_h, clamp), &e_widths)?;
+                lat,
+                e_h,
+                in_mx8,
+                |input| input.score(&solver, &e_widths),
+            )?;
             scale += curve.y_sq;
             errors.push(curve.err_del);
             grids.push(e_widths);
@@ -428,7 +700,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         "REAP++: latent={lat}, H={h}, input mean={input_mean:.2}, output mean={mean:.2} (target {target:.2})"
     );
     let tmp = OwnedTempPath::create_sibling(dst)?;
-    let mut out = PackWriter::new(tmp.file.try_clone()?)?;
+    let mut out = PackWriter::new(tmp.file.try_clone()?, version)?;
     let mut planned = Vec::with_capacity(cat.entries.len());
     let mut refits = 0usize;
     for l in 0..cat.layers {
@@ -439,28 +711,32 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         for e in 0..experts {
             let entry = &cat.entries[l * experts + e];
             let blobs = components(&file, entry)?;
-            let e_h = 2 * halves[l * experts + e] as usize;
+            let e_h = live[l * experts + e] as usize;
             let k = row.map_or(e_h, |w| w[e]);
-            planned.push((k / 2) as i32);
-            if let Some(layer) = layer.as_ref().filter(|_| k < e_h) {
-                let expert = Expert::new(blobs, layer.samples(e));
-                let (keep, mut n, s, refit) =
-                    solver.prune_and_refit_expert(expert.input(lat, e_h, clamp), k, &a.opts)?;
-                refits += usize::from(refit);
-                n.extend(s);
-                let (lo, hi) = keep.split_at(k / 2);
-                out.push(
-                    entry,
-                    [expert.gather_w1(lat, lo), expert.gather_w1(lat, hi), n],
-                )?;
-            } else {
-                out.push(entry, blobs)?;
+            if k == 0 || k > e_h || k % align != 0 {
+                return Err(format!("invalid allocated width {k} for layer {l} expert {e}").into());
             }
+            planned.push(k as i32);
+            if k == e_h && !converting {
+                out.push(entry.zipf_rank, blobs)?;
+                continue;
+            }
+            let samples = layer
+                .as_ref()
+                .filter(|_| k < e_h)
+                .map(|t| t.samples(e))
+                .unwrap_or_default();
+            let (packed, refit) = family.with_input(blobs, samples, lat, e_h, in_mx8, |input| {
+                input.prune(&solver, k, out_mx8, &a.opts)
+            })?;
+            refits += usize::from(refit);
+            out.push(entry.zipf_rank, packed)?;
         }
         println!("layer {l}: written");
     }
-    out.finish(&cat)?;
-    if validate(&PackCatalog::open(tmp.path())?)? != planned {
+    out.finish(cat.layers, cat.experts_per_layer)?;
+    let written = PackCatalog::open(tmp.path())?;
+    if written.version != version || validate(&written)? != planned {
         return Err("REAP++ output widths disagree with allocation".into());
     }
     tmp.persist(dst, a.force)?;
@@ -481,6 +757,313 @@ mod tests {
         glm53::ForwardOpts,
         mistral5::Mistral5Engine,
     };
+
+    fn parse_neurons(flags: &str) -> Result<Args> {
+        Args::parse(
+            &format!("src traces dst --ratio 0.5 {flags}")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn native_output_formats_cpu() -> Result<()> {
+        use ModelArch::{DeepseekV4, Ernie55, Mistral5};
+        use PackVersion::{V2MixedZipf, V4Mxfp4, V5Mxfp8};
+        for flags in ["", "--out-format auto"] {
+            let a = parse_neurons(flags)?;
+            for v in [V4Mxfp4, V5Mxfp8] {
+                assert_eq!(a.output_version(DeepseekV4, v)?, v);
+            }
+            for arch in [Ernie55, Mistral5] {
+                assert_eq!(a.output_version(arch, V4Mxfp4)?, V4Mxfp4);
+                assert!(a.output_version(arch, V5Mxfp8).is_err());
+            }
+            assert!(a.output_version(DeepseekV4, V2MixedZipf).is_err());
+        }
+        assert_eq!(
+            parse_neurons("--out-format mxfp4")?.output_version(DeepseekV4, V5Mxfp8)?,
+            V4Mxfp4
+        );
+        let a = parse_neurons("--out-format mxfp8")?;
+        assert_eq!(a.output_version(DeepseekV4, V5Mxfp8)?, V5Mxfp8);
+        for arch in [Mistral5, Ernie55, DeepseekV4] {
+            assert!(
+                a.output_version(arch, V4Mxfp4)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("upcast")
+            );
+        }
+        assert!(parse_neurons("--out-format exl3").is_err());
+        assert!(parse_neurons("--out-format").is_err());
+        Ok(())
+    }
+
+    const V41: &str = include_str!("../../../m3tis-models/src/deepseek_v4/fixture.json");
+    const V4: &str = include_str!("../../../m3tis-models/src/deepseek_v4/fixture_v4.json");
+
+    #[test]
+    fn native_arch_and_qat_widths_cpu() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let config = dir.join("config.json");
+        let args = parse_neurons("")?;
+        assert_eq!(args.architecture(dir)?, ModelArch::Mistral5);
+        assert_eq!(
+            parse_neurons("--arch ernie55")?.architecture(dir)?,
+            ModelArch::Ernie55
+        );
+        assert!(parse_neurons("--arch unknown").is_err());
+        fs::write(&config, r#"{"model_type":"ernie5_5_moe"}"#)?;
+        assert_eq!(args.architecture(dir)?, ModelArch::Ernie55);
+        assert_eq!(args.widths(2048, 32)?.0, [256, 512, 1024, 1536, 2048]);
+        assert_eq!(
+            parse_neurons("--arch deepseek_v4")?.architecture(dir)?,
+            ModelArch::DeepseekV4
+        );
+        fs::write(&config, r#"{"model_type":"qwen3"}"#)?;
+        assert!(args.architecture(dir).is_err());
+        let flash = V4.replace("modelopt", "fp8");
+        for (text, expected) in [(V41, 32), (V4, 32), (flash.as_str(), 128)] {
+            fs::write(&config, text)?;
+            assert_eq!(args.architecture(dir)?, ModelArch::DeepseekV4);
+            let mut cfg = DeepseekV4Config::parse(text.as_bytes())?;
+            cfg.inter = 256;
+            let (h, align) = Family::Deepseek(Box::new(cfg)).width_and_alignment();
+            assert_eq!(align, expected);
+            assert_eq!(args.widths(h, align)?.0, [128, 256]);
+            let widths = parse_neurons("--widths 32,96,256")?.widths(h, align);
+            assert_eq!(widths.is_ok(), align == 32);
+            assert!(args.widths(96, 128).is_err());
+        }
+        Ok(())
+    }
+
+    fn gated_blobs(lat: usize, width: usize, mx8: bool, zero_prefix: bool) -> [Vec<u8>; 3] {
+        std::array::from_fn(|p| {
+            let code = if mx8 {
+                [0x38, 0xb8, 0x38][p]
+            } else {
+                [0x66, 0xee, 0x66][p]
+            };
+            let size = lat * width / if mx8 { 1 } else { 2 };
+            let mut blob = vec![code; size];
+            blob.resize(size + lat * width / 32, if mx8 { 123 } else { 121 });
+            if p != 2 && zero_prefix {
+                blob[..size / 2].fill(0);
+                blob[size..size + lat * width / 64].fill(0);
+            }
+            blob
+        })
+    }
+
+    fn v41_mx8_config() -> String {
+        V41.replace(
+            r#""quant_method": "fp8""#,
+            r#""quant_method": "modelopt", "quant_algo": "MXFP8""#,
+        )
+    }
+
+    #[test]
+    fn native_pack_writer_and_gate_rows_cpu() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cfg = DeepseekV4Config::parse(v41_mx8_config().as_bytes())?;
+        for mx8 in [true, false] {
+            let version = if mx8 {
+                PackVersion::V5Mxfp8
+            } else {
+                PackVersion::V4Mxfp4
+            };
+            let path = tmp.path().join("out.m3tis");
+            let mut out = PackWriter::new(File::create(&path)?, version)?;
+            for key in 0..18 {
+                out.push(
+                    17 - key,
+                    gated_blobs(128, if key == 0 { 64 } else { 128 }, mx8, true),
+                )?;
+            }
+            out.finish(6, 3)?;
+            let cat = PackCatalog::open(&path)?;
+            assert_eq!(cat.version, version);
+            let widths = validate_mx_pack_geometry(&cfg, &cat)?;
+            assert_eq!(widths[0], 64);
+            assert_eq!(widths[1..], [128; 17]);
+            let file = File::open(&path)?;
+            for entry in &cat.entries {
+                assert_eq!(entry.zipf_rank, 17 - entry.key as u32);
+                assert!(
+                    entry
+                        .components
+                        .iter()
+                        .all(|c| c.k2 == if mx8 { 16 } else { 8 })
+                );
+                let h = widths[entry.key] as usize;
+                Family::Deepseek(Box::new(cfg.clone())).with_input(
+                    components(&file, entry)?,
+                    Default::default(),
+                    128,
+                    h,
+                    mx8,
+                    |input| {
+                        let Input::Deepseek(x) = input else { panic!() };
+                        let ids: Vec<_> = (h / 2..h).rev().collect();
+                        let [gate, up, _] = gated_blobs(128, h / 2, mx8, false);
+                        let stride = if mx8 { 128 } else { 64 };
+                        assert_eq!(
+                            gather_rows(x.w_gate_data, x.w_gate_sc, stride, 128, &ids),
+                            gate
+                        );
+                        assert_eq!(gather_rows(x.w_up_data, x.w_up_sc, stride, 128, &ids), up);
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_situ_layout_and_row_order_cpu() -> Result<()> {
+        let mut blobs = gated_blobs(2048, 64, false, false);
+        for (p, blob) in blobs.iter_mut().enumerate() {
+            for i in 0..64 {
+                blob[i * 1024..(i + 1) * 1024].fill((i + p * 64) as u8);
+                blob[64 * 1024 + i * 64..64 * 1024 + (i + 1) * 64].fill((i + 100 + p) as u8);
+            }
+        }
+        Family::Ernie.with_input(
+            blobs,
+            (vec![0; 2048], vec![0.25]),
+            2048,
+            64,
+            false,
+            |view| {
+                let Input::Ernie(x) = view else { panic!() };
+                assert_eq!((x.lat, x.inter, x.beta, x.linear_beta), (2048, 64, 4., 25.));
+                assert_eq!(x.g_f32, [0.25]);
+                assert_eq!(x.w_down_nib[0], 128);
+                assert_eq!(x.w_down_sc[0], 102);
+                for (p, (w, sc)) in [(x.w_gate_nib, x.w_gate_sc), (x.w_up_nib, x.w_up_sc)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let kept = gather_rows(w, sc, 1024, 2048, &[63, 0, 23]);
+                    for (j, i) in [63, 0, 23].into_iter().enumerate() {
+                        assert_eq!(kept[j * 1024..(j + 1) * 1024], [(i + p * 64) as u8; 1024]);
+                        assert_eq!(
+                            kept[3072 + j * 64..3072 + (j + 1) * 64],
+                            [(i + 100 + p) as u8; 64]
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn trace(dir: &Path, layer: usize, lat: usize, topk: usize) -> Result<()> {
+        let mut f = File::create(dir.join(format!("layer_{layer:02}.bin")))?;
+        m3tis_format::reap::write_trace_frame(
+            &mut f,
+            layer,
+            lat,
+            topk,
+            &vec![0x3c80; 32 * lat],
+            &(0..topk as i32).collect::<Vec<_>>().repeat(32),
+            &vec![0.25; 32 * topk],
+        )?;
+        Ok(())
+    }
+
+    fn invoke_prune(dir: &Path, flags: &str) -> Result<()> {
+        let mut args = vec![
+            "prune-neurons".to_owned(),
+            dir.join("in.m3tis").display().to_string(),
+            dir.display().to_string(),
+            dir.join("out.m3tis").display().to_string(),
+        ];
+        args.extend(flags.split_whitespace().map(str::to_owned));
+        reap(&args)
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn prune_neurons_deepseek_v41_mxfp8_to_mxfp4() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let config = v41_mx8_config();
+        fs::write(dir.join("config.json"), &config)?;
+        let cfg = DeepseekV4Config::parse(config.as_bytes())?;
+        let mut pack = PackWriter::new(File::create(dir.join("in.m3tis"))?, PackVersion::V5Mxfp8)?;
+        for key in 0..18 {
+            pack.push(
+                key,
+                gated_blobs(128, if key == 2 { 64 } else { 128 }, true, key != 2),
+            )?;
+        }
+        pack.finish(6, 3)?;
+        trace(dir, 0, 128, 2)?;
+        trace(dir, 1, 128, 2)?;
+        for (format, version) in [
+            ("auto", PackVersion::V5Mxfp8),
+            ("mxfp4", PackVersion::V4Mxfp4),
+        ] {
+            invoke_prune(
+                dir,
+                &format!(
+                    "--ratio 0.5 --widths 64,128 --skip-layers 1 --force --out-format {format}"
+                ),
+            )?;
+            let path = dir.join("out.m3tis");
+            let cat = PackCatalog::open(&path)?;
+            assert_eq!(cat.version, version);
+            let widths = validate_mx_pack_geometry(&cfg, &cat)?;
+            assert_eq!(&widths[..3], &[64; 3]);
+            assert_eq!(&widths[3..], &[128; 15]);
+            let file = File::open(path)?;
+            for entry in &cat.entries {
+                let h = widths[entry.key] as usize;
+                let mx8 = version == PackVersion::V5Mxfp8;
+                let expected = gated_blobs(128, h, mx8, entry.key >= 3);
+                let actual = components(&file, entry)?;
+                assert_eq!(actual[..2], expected[..2]);
+                if entry.key >= 2 {
+                    assert_eq!(actual[2], expected[2]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and 5 GiB of scratch space"]
+    fn prune_neurons_ernie55_situ_preserves_dspark() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        fs::write(dir.join("config.json"), r#"{"model_type":"ernie5_5_moe"}"#)?;
+        let mut pack = PackWriter::new(File::create(dir.join("in.m3tis"))?, PackVersion::V4Mxfp4)?;
+        for key in 0..45 * 512 {
+            pack.push(
+                key,
+                gated_blobs(2048, if key == 0 { 64 } else { 32 }, false, key == 0),
+            )?;
+        }
+        pack.finish(45, 512)?;
+        trace(dir, 0, 2048, 10)?;
+        invoke_prune(dir, "--ratio 0.984375 --widths 32,2048")?;
+        let path = dir.join("out.m3tis");
+        let cat = PackCatalog::open(&path)?;
+        assert_eq!(validate_ernie55_mxfp4_geometry(&cat)?, vec![32; 45 * 512]);
+        let file = File::open(&path)?;
+        let want = gated_blobs(2048, 32, false, false);
+        assert_eq!(components(&file, &cat.entries[0])?[..2], want[..2]);
+        for entry in &cat.entries[42 * 512..] {
+            assert_eq!(components(&file, entry)?, want);
+        }
+        Ok(())
+    }
 
     #[test]
     fn widths_flags_and_trace_cleanup() -> Result<()> {
@@ -511,7 +1094,7 @@ mod tests {
         ] {
             assert!(
                 parse(&format!("--ratio 0.5 --widths {widths}"))?
-                    .widths(128)
+                    .widths(128, 32)
                     .is_err()
             );
         }
@@ -521,17 +1104,17 @@ mod tests {
         assert!(a.no_rel_norm && !a.opts.do_gptq && !a.opts.do_chol);
         assert_eq!((a.opts.min_cal_toks, a.opts.max_refit_width), (7, 0));
         assert_eq!(
-            a.widths(4096)?,
+            a.widths(4096, 32)?,
             (vec![256, 512, 1024, 1536, 2048, 3072, 4096], 256)
         );
         assert_eq!(
-            a.widths(7168)?,
+            a.widths(7168, 32)?,
             (
                 vec![256, 512, 1024, 1536, 2048, 3072, 4096, 5120, 6144, 7168],
                 256
             )
         );
-        let flash_w = a.widths(7168)?.0;
+        let flash_w = a.widths(7168, 32)?.0;
         assert_eq!(
             expert_candidate_widths(&flash_w, 256, 1632),
             vec![256, 512, 1024, 1536, 1632]
@@ -646,7 +1229,7 @@ mod tests {
                     Expert::new(components(&after, &pruned.entries[key])?, (vec![], vec![]));
                 let rows = |expert: &Expert| -> Vec<Vec<u8>> {
                     (0..expert.n.len() / (lat / 2))
-                        .map(|i| expert.gather_w1(lat, &[i]))
+                        .map(|i| gather_rows(&expert.n, &expert.s, lat / 2, lat, &[i]))
                         .collect()
                 };
                 let mut source: std::collections::HashSet<_> =
@@ -778,13 +1361,13 @@ mod tests {
         let pre_path = dir.join("precompacted.m3tis");
         {
             let f = File::open(&src)?;
-            let mut pw = PackWriter::new(File::create(&pre_path)?)?;
+            let mut pw = PackWriter::new(File::create(&pre_path)?, orig.version)?;
             for l in 0..orig.layers {
                 for (e, &w) in pre_widths.iter().enumerate() {
                     let entry = &orig.entries[l * e_cnt + e];
                     let blobs = components(&f, entry)?;
                     if w == 256 {
-                        pw.push(entry, blobs)?;
+                        pw.push(entry.zipf_rank, blobs)?;
                     } else {
                         let exp = Expert::new(blobs, (vec![], vec![]));
                         let keep: Vec<usize> = (0..w).collect();
@@ -799,13 +1382,17 @@ mod tests {
                             new_w2.extend_from_slice(&w2_sc[r * 8..r * 8 + w / 32]);
                         }
                         pw.push(
-                            entry,
-                            [exp.gather_w1(lat, lo), exp.gather_w1(lat, hi), new_w2],
+                            entry.zipf_rank,
+                            [
+                                gather_rows(&exp.n, &exp.s, lat / 2, lat, lo),
+                                gather_rows(&exp.n, &exp.s, lat / 2, lat, hi),
+                                new_w2,
+                            ],
                         )?;
                     }
                 }
             }
-            pw.finish(&orig)?;
+            pw.finish(orig.layers, orig.experts_per_layer)?;
         }
 
         let pre_s = pre_path.to_str().unwrap();

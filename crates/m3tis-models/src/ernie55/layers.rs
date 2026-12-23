@@ -1,5 +1,5 @@
 use super::{
-    Ernie55Engine, Result,
+    Ernie55Engine, Result, TraceFiles,
     batch::BranchCache,
     config::*,
     decode_graph::{self, LayerGraphs},
@@ -76,6 +76,7 @@ pub(super) struct Scratch {
     router_weights: DeviceBuf,
     router_ranks: DeviceBuf,
     expert_slots: DeviceBuf,
+    expert_inters: DeviceBuf,
     expert_offsets: DeviceBuf,
     expert_group_counts: DeviceBuf,
     expert_tokens: DeviceBuf,
@@ -146,6 +147,7 @@ impl Scratch {
             router_weights: a(batch * TOP_K * 4)?,
             router_ranks: a(DECODE_ROWS * TOP_K * 4)?,
             expert_slots: a(EXPERTS * 4)?,
+            expert_inters: a(EXPERTS * 4)?,
             expert_offsets: a(2 * EXPERTS * 4)?,
             expert_group_counts: a(EXPERTS * 4)?,
             expert_tokens: a(batch * TOP_K * 4)?,
@@ -168,6 +170,7 @@ pub(super) struct RouteIo {
     weights: PinnedHostBuf,
     ranks: PinnedHostBuf,
     slots: PinnedHostBuf,
+    inters: PinnedHostBuf,
     ready: Event,
     resident_ids: PinnedHostBuf,
     resident_rows: [usize; LAYERS - 1],
@@ -182,6 +185,7 @@ impl RouteIo {
             weights: ctx.alloc_pinned(batch * TOP_K * 4)?,
             ranks: ctx.alloc_pinned(DECODE_ROWS * TOP_K * 4)?,
             slots: ctx.alloc_pinned(DECODE_ROWS * TOP_K * 4)?,
+            inters: ctx.alloc_pinned(DECODE_ROWS * TOP_K * 4)?,
             ready: ctx.event()?,
             resident_ids: ctx.alloc_pinned((LAYERS - 1) * DECODE_ROWS * TOP_K * 4)?,
             resident_rows: [0; LAYERS - 1],
@@ -270,7 +274,8 @@ impl Ernie55Engine {
         if end > self.state.max_ctx || tokens.iter().any(|&id| !(0..VOCAB as i32).contains(&id)) {
             return Err("ERNIE-5.5 context or token ID out of range".into());
         }
-        let ahead = if !decode {
+        let prefill = !decode || self.reap_active();
+        let ahead = if prefill {
             self.pool.pf_begin(&self.stream)?;
             (tokens.len() > self.chunk_rows)
                 .then(|| AheadPlan::start(&mut self.pool))
@@ -288,7 +293,7 @@ impl Ernie55Engine {
         if run.is_err() {
             let _ = self.pool.pf_reap_nvme_wave();
         }
-        let drained = if decode { Ok(()) } else { self.pool.pf_end() };
+        let drained = if prefill { self.pool.pf_end() } else { Ok(()) };
         match run.and_then(|rows| {
             drained?;
             Ok(rows)
@@ -318,6 +323,7 @@ impl Ernie55Engine {
         ahead: Option<&AheadPlan>,
     ) -> Result<usize> {
         let e = self;
+        let reap_active = e.reap_active();
         e.route_io.resident_rows.fill(0);
         let s = &e.scratch;
         let pos = e.state.pos;
@@ -337,6 +343,7 @@ impl Ernie55Engine {
             nv: &e.nv,
             cfg: &e.cfg,
             state: &e.state,
+            expert_inters: &e.expert_inters,
             s,
             rows,
             end: pos + rows,
@@ -363,7 +370,7 @@ impl Ernie55Engine {
                 pos + rows
             };
             if let (FeedForward::Moe(moe), Some(g)) = (&w.ffn, &mut graphs)
-                && e.reap_profile.is_none()
+                && !reap_active
                 && resident_layer(&e.pool, l - 1, e.fwd_opts)
             {
                 block.rows = rows;
@@ -381,7 +388,9 @@ impl Ernie55Engine {
                         &e.stream,
                         I32::new(&s.router_ids)?,
                         map,
+                        I32::new(&e.layer_inters)?.slice((l - 1) * EXPERTS, EXPERTS)?,
                         I32::new(&s.expert_slots)?,
+                        I32::new(&s.expert_inters)?,
                         (rows * TOP_K) as u32,
                         EXPERTS as u32,
                     )?;
@@ -423,7 +432,7 @@ impl Ernie55Engine {
                         block.pre(&w.ffn_mix, 1)?;
                     }
                     let layer = l - 1;
-                    let mut reap_arg = e
+                    let reap_arg = e
                         .reap_profile
                         .as_mut()
                         .map(|prof| (&e.ctx, prof, &mut e.reap_bufs));
@@ -432,7 +441,7 @@ impl Ernie55Engine {
                         layer,
                         &mut e.pool,
                         &mut e.route_io,
-                        if reap_arg.is_some() {
+                        if reap_active {
                             None
                         } else if decode {
                             Some(DecodeRouting {
@@ -455,7 +464,8 @@ impl Ernie55Engine {
                         ahead,
                         decode,
                         graphs,
-                        reap_arg.as_mut().map(|(c, p, b)| (*c, &mut **p, &mut **b)),
+                        reap_arg,
+                        e.reap_traces.as_mut(),
                     )?;
                 }
             }
@@ -523,6 +533,7 @@ impl Ernie55Engine {
             nv: &e.nv,
             cfg: &e.cfg,
             state: &e.state,
+            expert_inters: &e.expert_inters,
             s,
             rows,
             end: 0,
@@ -601,6 +612,7 @@ impl Ernie55Engine {
                         None,
                         false,
                         e.decode_graphs.layer(rows, l),
+                        None,
                         None,
                     )?;
                 }
@@ -705,6 +717,7 @@ pub(super) struct Block<'a> {
     pub(super) nv: &'a m3tis_cuda::nvfp4_moe::Nvfp4MoeKernels,
     pub(super) cfg: &'a Ernie55Config,
     pub(super) state: &'a Ernie55State,
+    pub(super) expert_inters: &'a [i32],
     pub(super) s: &'a Scratch,
     pub(super) rows: usize,
     pub(super) end: usize,
@@ -1326,7 +1339,12 @@ impl Block<'_> {
         ahead: Option<&AheadPlan>,
         route_prepared: bool,
         mut graphs: Option<&mut LayerGraphs>,
-        reap: Option<(&Arc<CudaContext>, &mut ReapProfile, &mut Option<(DeviceBuf, DeviceBuf)>)>,
+        reap: Option<(
+            &Arc<CudaContext>,
+            &mut ReapProfile,
+            &mut Option<(DeviceBuf, DeviceBuf)>,
+        )>,
+        traces: Option<&mut TraceFiles>,
     ) -> Result<usize> {
         let (s, stream) = (self.s, self.stream);
         let base = layer * EXPERTS;
@@ -1351,7 +1369,9 @@ impl Block<'_> {
 
         let tags = &mut io.ids.as_i32_mut()[..routes];
         let weights = &mut io.weights.as_f32_mut()[..routes];
-        if tags.iter().any(|&id| !(0..EXPERTS as i32).contains(&id)) {
+        if tags.iter().any(|&id| {
+            !(0..EXPERTS as i32).contains(&id) || self.expert_inters[base + id as usize] == 0
+        }) {
             return Err("ERNIE-5.5 router returned an invalid expert".into());
         }
         if let Some(decode) = decode {
@@ -1389,7 +1409,15 @@ impl Block<'_> {
             .collect();
         if let Some(decode) = decode {
             if pool.can_demand(&keys) {
-                self.stage_decode_experts(base, pool, tags, weights, &keys, &mut io.slots)?;
+                self.stage_decode_experts(
+                    base,
+                    pool,
+                    tags,
+                    weights,
+                    &keys,
+                    &mut io.slots,
+                    &mut io.inters,
+                )?;
                 decode_graph::launch(
                     graphs
                         .as_mut()
@@ -1418,7 +1446,7 @@ impl Block<'_> {
                 return Ok(self.rows);
             } else {
                 pool.pf_begin(stream)?;
-                let run = self.moe_prefill(base, pool, tags, weights, &keys, None, reap);
+                let run = self.moe_prefill(base, pool, tags, weights, &keys, None, reap, traces);
                 if run.is_err() {
                     let _ = pool.pf_reap_nvme_wave();
                 }
@@ -1427,7 +1455,7 @@ impl Block<'_> {
                 drained?;
             }
         } else {
-            self.moe_prefill(base, pool, tags, weights, &keys, ahead, reap)?;
+            self.moe_prefill(base, pool, tags, weights, &keys, ahead, reap, traces)?;
         }
         let graphs = if self.rows == original_rows {
             graphs
@@ -1479,22 +1507,29 @@ impl Block<'_> {
         weights: &mut [f32],
         keys: &[usize],
         staging: &mut PinnedHostBuf,
+        widths: &mut PinnedHostBuf,
     ) -> Result<()> {
         let (s, stream) = (self.s, self.stream);
         pool.demand(stream, base, EXPERTS, keys)?;
         let slots = staging.as_i32_mut();
-        for (slot, &tag) in slots.iter_mut().zip(tags) {
-            *slot = if tag < 0 {
-                -1
+        let inters = widths.as_i32_mut();
+        for ((slot, inter), &tag) in slots.iter_mut().zip(inters).zip(tags) {
+            if tag < 0 {
+                *slot = -1;
+                *inter = 0;
             } else {
-                pool.vram_cache
-                    .peek(base + tag as usize)
-                    .ok_or("missing demanded expert slot")? as i32
-            };
+                let key = base + tag as usize;
+                *slot = pool
+                    .vram_cache
+                    .peek(key)
+                    .ok_or("missing demanded expert slot")? as i32;
+                *inter = self.expert_inters[key];
+            }
         }
         // The next layer waits for its router-read event before reusing these host buffers.
         unsafe {
             stream.htod_async(s.expert_slots.ptr(), staging.as_ptr(), tags.len() * 4)?;
+            stream.htod_async(s.expert_inters.ptr(), widths.as_ptr(), tags.len() * 4)?;
             if tags.contains(&-1) {
                 stream.htod_async(
                     s.router_weights.ptr(),
@@ -1510,15 +1545,32 @@ impl Block<'_> {
         let (s, stream, t) = (self.s, self.stream, self.rows as u32);
         let [gate, up, down] = expert_matrices(pool, false)?;
         let slots = I32::new(&s.expert_slots)?;
+        let inters = I32::new(&s.expert_inters)?;
         let x = Bf16::new(&s.latent_in)?;
         let mid = Bf16::new(&s.expert_mid)?;
         let weights = F32::new(&s.router_weights)?;
         let out = Bf16::new(&s.latent_out)?;
         if self.rows == 1 {
-            self.ops
-                .mxfp4_moe_gate_up_situ(stream, x, gate, up, slots, mid, TOP_K as u32)?;
-            self.ops
-                .mxfp4_moe_down_reduce(stream, mid, down, slots, weights, out, TOP_K as u32)?;
+            self.ops.mxfp4_moe_gate_up_situ(
+                stream,
+                x,
+                gate,
+                up,
+                slots,
+                inters,
+                mid,
+                TOP_K as u32,
+            )?;
+            self.ops.mxfp4_moe_down_reduce(
+                stream,
+                mid,
+                down,
+                slots,
+                inters,
+                weights,
+                out,
+                TOP_K as u32,
+            )?;
         } else {
             self.ops.mxfp4_moe_gate_up_situ_batched(
                 stream,
@@ -1526,6 +1578,7 @@ impl Block<'_> {
                 gate,
                 up,
                 slots,
+                inters,
                 mid,
                 t,
                 TOP_K as u32,
@@ -1535,6 +1588,7 @@ impl Block<'_> {
                 mid,
                 down,
                 slots,
+                inters,
                 weights,
                 out,
                 t,
@@ -1553,10 +1607,29 @@ impl Block<'_> {
         weights: &[f32],
         keys: &[usize],
         ahead: Option<&AheadPlan>,
-        reap: Option<(&Arc<CudaContext>, &mut ReapProfile, &mut Option<(DeviceBuf, DeviceBuf)>)>,
+        reap: Option<(
+            &Arc<CudaContext>,
+            &mut ReapProfile,
+            &mut Option<(DeviceBuf, DeviceBuf)>,
+        )>,
+        traces: Option<&mut TraceFiles>,
     ) -> Result<()> {
         let s = self.s;
-        let plan = PrefillPlan::new(pool, base, tags, weights, keys, ahead);
+        let layer = base / EXPERTS;
+        if let Some(traces) = traces {
+            // Record the original token-major routes before grouping by expert or storage tier.
+            let x = download::<u16>(self.stream, &s.latent_in, self.rows * LATENT)?;
+            let file = match traces.files.entry(layer) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let path = traces.dir.join(format!("layer_{layer:02}.bin"));
+                    e.insert(std::fs::File::create_new(path)?)
+                }
+            };
+            m3tis_format::reap::write_trace_frame(file, layer, LATENT, TOP_K, &x, tags, weights)?;
+        }
+        let plan = PrefillPlan::new(pool, base, tags, weights, keys, ahead, self.expert_inters);
+        upload(self.stream, &s.expert_inters, &plan.inters)?;
         upload(self.stream, &s.expert_slots, &plan.slots)?;
         upload(self.stream, &s.expert_offsets, &plan.offsets)?;
         upload(self.stream, &s.expert_group_counts, &plan.counts)?;
@@ -1591,7 +1664,6 @@ impl Block<'_> {
         {
             pool.pf_submit_nvme_wave(buf, keys)?;
         }
-        let layer = base / EXPERTS;
         let mut released = ahead.map_or(0, |plan| plan.layer_end[layer]);
         let mut release_on_copy = [None; PF_RING_BUFS];
         for (i, wave) in plan.waves.iter().enumerate() {
@@ -1676,6 +1748,7 @@ impl Block<'_> {
         let n = wave.routes.len();
         let groups = ExpertGroups {
             slots: I32::new(&s.expert_slots)?.slice(wave.slots.start, wave.slots.len())?,
+            inters: I32::new(&s.expert_inters)?.slice(wave.slots.start, wave.slots.len())?,
             offsets: I32::new(&s.expert_offsets)?.slice(wave.offsets, wave.slots.len() + 1)?,
             active: I32::new(&s.expert_group_counts)?.slice(i, 1)?,
             groups: wave.slots.len() as u32,
@@ -1848,16 +1921,24 @@ impl AheadPlan {
 }
 
 fn expert_matrices(pool: &TieredExpertPool, staged: bool) -> Result<[ExpertMatrix<'_>; 3]> {
+    let (hot, cold) = if staged {
+        (PF_RING_BUFS * PF_WAVE_SLOTS, 0)
+    } else {
+        pool.vram_hot_cold_slots()
+    };
     let make = |p| {
-        ExpertMatrix::new(
-            Bytes::new(if staged {
-                pool.pf_stage_vram(p)
-            } else {
-                pool.vram_slab(p)
-            })?,
+        let slab = if staged {
+            pool.pf_stage_vram(p)
+        } else {
+            pool.vram_slab(p)
+        };
+        ExpertMatrix::ragged(
+            Bytes::new(slab)?,
             LATENT as u32,
-            LATENT as u32,
+            hot,
+            cold,
             pool.hot_stride(p),
+            pool.cold_stride(p),
         )
     };
     Ok([make(0)?, make(1)?, make(2)?])
@@ -1881,6 +1962,7 @@ struct Wave {
 struct PrefillPlan {
     waves: Vec<Wave>,
     slots: Vec<i32>,
+    inters: Vec<i32>,
     offsets: Vec<i32>,
     counts: Vec<i32>,
     tokens: Vec<i32>,
@@ -1897,6 +1979,7 @@ impl PrefillPlan {
         weights: &[f32],
         keys: &[usize],
         ahead: Option<&AheadPlan>,
+        expert_inters: &[i32],
     ) -> Self {
         let mut residents = Vec::new();
         let mut ram = Vec::new();
@@ -1923,6 +2006,7 @@ impl PrefillPlan {
         let mut plan = Self {
             waves: Vec::new(),
             slots: Vec::new(),
+            inters: Vec::new(),
             offsets: Vec::new(),
             counts: Vec::new(),
             tokens: Vec::with_capacity(tags.len()),
@@ -1931,7 +2015,14 @@ impl PrefillPlan {
             inverse: vec![-1; tags.len()],
         };
         if !residents.is_empty() {
-            plan.wave(Tier::Vram, &residents, base, &sorted, weights);
+            plan.wave(
+                Tier::Vram,
+                &residents,
+                base,
+                &sorted,
+                weights,
+                expert_inters,
+            );
         }
         let mut wave_index = 0;
         for (is_ram, mut keys) in [(true, ram.as_slice()), (false, nvme.as_slice())] {
@@ -1957,7 +2048,7 @@ impl PrefillPlan {
                     .enumerate()
                     .map(|(i, &key)| (key, buf * PF_WAVE_SLOTS + i))
                     .collect::<Vec<_>>();
-                plan.wave(tier, &entries, base, &sorted, weights);
+                plan.wave(tier, &entries, base, &sorted, weights, expert_inters);
             }
         }
         plan
@@ -1970,12 +2061,14 @@ impl PrefillPlan {
         base: usize,
         routes: &[Vec<usize>],
         weights: &[f32],
+        expert_inters: &[i32],
     ) {
         let slot_start = self.slots.len();
         let offset_start = self.offsets.len();
         let route_start = self.tokens.len();
         for &(key, slot) in entries {
             self.slots.push(slot as i32);
+            self.inters.push(expert_inters[key]);
             self.offsets.push((self.tokens.len() - route_start) as i32);
             for &route in &routes[key - base] {
                 self.inverse[route] = self.tokens.len() as i32;

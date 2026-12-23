@@ -266,6 +266,8 @@ pub struct ExpertMatrix<'a> {
     rows: u32,
     cols: u32,
     stride: usize,
+    cold_stride: usize,
+    hot_slots: u32,
     slots: u32,
 }
 impl<'a> ExpertMatrix<'a> {
@@ -290,13 +292,53 @@ impl<'a> ExpertMatrix<'a> {
             rows,
             cols,
             stride: stride_bytes,
+            cold_stride: 0,
+            hot_slots: slots,
             slots,
         })
     }
-    fn matches(self, other: Self) -> Result<()> {
+    /// Fixed activation pitch with variable-width MXFP4 payloads in two contiguous slot tiers.
+    pub fn ragged(
+        slab: Bytes<'a>,
+        latent: u32,
+        hot_slots: usize,
+        cold_slots: usize,
+        stride: usize,
+        cold_stride: usize,
+    ) -> Result<Self> {
+        let bytes = hot_slots
+            .checked_mul(stride)
+            .and_then(|hot| hot.checked_add(cold_slots.checked_mul(cold_stride)?))
+            .ok_or(invalid("expert slab size overflow"))?;
+        let minimum = latent as usize * 17;
         ensure(
-            (self.rows, self.cols, self.stride, self.slots)
-                == (other.rows, other.cols, other.stride, other.slots),
+            latent > 0
+                && latent % 32 == 0
+                && latent <= i32::MAX as u32
+                && stride >= minimum
+                && stride % 4 == 0
+                && (cold_slots == 0 || (cold_stride >= minimum && cold_stride % 4 == 0))
+                && slab.ptr % 4 == 0
+                && bytes <= slab.len
+                && bytes > 0,
+            "invalid ragged MXFP4 slab",
+        )?;
+        Ok(Self {
+            slab,
+            rows: latent,
+            cols: latent,
+            stride,
+            cold_stride,
+            hot_slots: u32::try_from(hot_slots).map_err(|_| invalid("too many hot slots"))?,
+            slots: dim(hot_slots + cold_slots)?,
+        })
+    }
+    fn matches(self, other: Self) -> Result<()> {
+        // Hot strides are pack header bounds. Cold strides come from the matching
+        // aligned gate/up spans of live entries.
+        let layout = |m: Self| (m.rows, m.cols, m.cold_stride, m.hot_slots, m.slots);
+        ensure(
+            layout(self) == layout(other),
             "gate and up slabs must have identical layouts",
         )
     }
@@ -310,6 +352,7 @@ impl<'a> ExpertMatrix<'a> {
 #[derive(Clone, Copy)]
 pub struct ExpertGroups<'a> {
     pub slots: I32<'a>,
+    pub inters: I32<'a>,
     pub offsets: I32<'a>,
     pub active: I32<'a>,
     pub groups: u32,
@@ -383,7 +426,9 @@ impl Ernie55Ops {
         s: &Stream,
         ids: I32,
         map: I32,
+        layer_inters: I32,
         slots: I32,
+        inters: I32,
         routes: u32,
         experts: u32,
     ) -> Result<()> {
@@ -394,7 +439,9 @@ impl Ernie55Ops {
             128,
             ids.read([routes])?,
             map.read([experts])?,
+            layer_inters.read([experts])?,
             slots.write([routes])?,
+            inters.write([routes])?,
             routes,
             experts
         )
@@ -407,6 +454,7 @@ impl Ernie55Ops {
         gate: ExpertMatrix,
         up: ExpertMatrix,
         slots: I32,
+        inters: I32,
         mid: Bf16,
         topk: u32,
     ) -> Result<()> {
@@ -423,12 +471,16 @@ impl Ernie55Ops {
             gate.read()?,
             up.read()?,
             slots.read([routes])?,
+            inters.read([routes])?,
             mid.write([routes, gate.rows])?,
             gate.rows,
             gate.cols,
             topk,
             gate.slots,
-            Arg::Stride(gate.stride as u64)
+            gate.hot_slots,
+            Arg::Stride(gate.stride as u64),
+            Arg::Stride(gate.cold_stride as u64),
+            Arg::Stride(up.stride as u64)
         )
     }
 
@@ -438,6 +490,7 @@ impl Ernie55Ops {
         mid: Bf16,
         down: ExpertMatrix,
         slots: I32,
+        inters: I32,
         weights: F32,
         out: Bf16,
         topk: u32,
@@ -453,13 +506,16 @@ impl Ernie55Ops {
             mid.read([routes, down.cols])?,
             down.read()?,
             slots.read([routes])?,
+            inters.read([routes])?,
             weights.read([routes])?,
             out.write([t, down.rows])?,
             down.rows,
             down.cols,
             topk,
             down.slots,
-            Arg::Stride(down.stride as u64)
+            down.hot_slots,
+            Arg::Stride(down.stride as u64),
+            Arg::Stride(down.cold_stride as u64)
         )
     }
 
@@ -470,6 +526,7 @@ impl Ernie55Ops {
         gate: ExpertMatrix,
         up: ExpertMatrix,
         slots: I32,
+        inters: I32,
         mid: Bf16,
         t: u32,
         topk: u32,
@@ -490,12 +547,16 @@ impl Ernie55Ops {
             gate.read()?,
             up.read()?,
             slots.read([routes])?,
+            inters.read([routes])?,
             mid.write([routes, gate.rows])?,
             gate.rows,
             gate.cols,
             topk,
             gate.slots,
-            Arg::Stride(gate.stride as u64)
+            gate.hot_slots,
+            Arg::Stride(gate.stride as u64),
+            Arg::Stride(gate.cold_stride as u64),
+            Arg::Stride(up.stride as u64)
         )
     }
 
@@ -505,6 +566,7 @@ impl Ernie55Ops {
         mid: Bf16,
         down: ExpertMatrix,
         slots: I32,
+        inters: I32,
         weights: F32,
         out: Bf16,
         t: u32,
@@ -524,13 +586,16 @@ impl Ernie55Ops {
             mid.read([routes, down.cols])?,
             down.read()?,
             slots.read([routes])?,
+            inters.read([routes])?,
             weights.read([routes])?,
             out.write([t, down.rows])?,
             down.rows,
             down.cols,
             topk,
             down.slots,
-            Arg::Stride(down.stride as u64)
+            down.hot_slots,
+            Arg::Stride(down.stride as u64),
+            Arg::Stride(down.cold_stride as u64)
         )
     }
 
@@ -557,6 +622,7 @@ impl Ernie55Ops {
             gate.read()?,
             up.read()?,
             g.slots.read([g.groups])?,
+            g.inters.read([g.groups])?,
             g.offsets.read([g.groups + 1])?,
             g.active.read([1])?,
             tokens.read([g.routes])?,
@@ -566,7 +632,10 @@ impl Ernie55Ops {
             gate.rows,
             gate.cols,
             gate.slots,
-            Arg::Stride(gate.stride as u64)
+            gate.hot_slots,
+            Arg::Stride(gate.stride as u64),
+            Arg::Stride(gate.cold_stride as u64),
+            Arg::Stride(up.stride as u64)
         )
     }
 
@@ -590,6 +659,7 @@ impl Ernie55Ops {
             mid.read([g.routes, down.cols])?,
             down.read()?,
             g.slots.read([g.groups])?,
+            g.inters.read([g.groups])?,
             g.offsets.read([g.groups + 1])?,
             g.active.read([1])?,
             weights.read([g.routes])?,
@@ -598,7 +668,9 @@ impl Ernie55Ops {
             down.rows,
             down.cols,
             down.slots,
-            Arg::Stride(down.stride as u64)
+            down.hot_slots,
+            Arg::Stride(down.stride as u64),
+            Arg::Stride(down.cold_stride as u64)
         )
     }
 
@@ -628,6 +700,7 @@ impl Ernie55Ops {
             mid.read([g.routes, down.cols])?,
             down.read()?,
             g.slots.read([g.groups])?,
+            g.inters.read([g.groups])?,
             g.offsets.read([g.groups + 1])?,
             g.active.read([1])?,
             weights.read([g.routes])?,
@@ -638,7 +711,9 @@ impl Ernie55Ops {
             down.rows,
             down.cols,
             down.slots,
-            Arg::Stride(down.stride as u64)
+            down.hot_slots,
+            Arg::Stride(down.stride as u64),
+            Arg::Stride(down.cold_stride as u64)
         )
     }
 
@@ -1795,6 +1870,7 @@ mod tests {
         let weights = fixture(t * topk, 21, 0.75);
         let (xx, slot, weight) = (gpu.bf(&x), gpu.put(&slots), gpu.f(&weights));
         let (mid, out) = (gpu.zeros(slots.len() * n), gpu.zeros(t * k));
+        let inters = gpu.put(&vec![n as i32; slots.len()]);
         let mut mids = vec![0.; slots.len() * n];
         let mut ends = vec![0.; slots.len() * k];
         for (route, &sl) in slots.iter().enumerate() {
@@ -1827,10 +1903,28 @@ mod tests {
         };
         if t <= 8 {
             if t == 1 {
-                op.mxfp4_moe_gate_up_situ(s, xx.v(), mg, mu, slot.v(), mid.v(), topk as _)
-                    .unwrap();
-                op.mxfp4_moe_down_reduce(s, mid.v(), md, slot.v(), weight.v(), out.v(), topk as _)
-                    .unwrap();
+                op.mxfp4_moe_gate_up_situ(
+                    s,
+                    xx.v(),
+                    mg,
+                    mu,
+                    slot.v(),
+                    inters.v(),
+                    mid.v(),
+                    topk as _,
+                )
+                .unwrap();
+                op.mxfp4_moe_down_reduce(
+                    s,
+                    mid.v(),
+                    md,
+                    slot.v(),
+                    inters.v(),
+                    weight.v(),
+                    out.v(),
+                    topk as _,
+                )
+                .unwrap();
             } else {
                 op.mxfp4_moe_gate_up_situ_batched(
                     s,
@@ -1838,6 +1932,7 @@ mod tests {
                     mg,
                     mu,
                     slot.v(),
+                    inters.v(),
                     mid.v(),
                     t as _,
                     topk as _,
@@ -1848,6 +1943,7 @@ mod tests {
                     mid.v(),
                     md,
                     slot.v(),
+                    inters.v(),
                     weight.v(),
                     out.v(),
                     t as _,
@@ -1888,6 +1984,7 @@ mod tests {
             let (ids, off, active) = (gpu.put(&ids), gpu.put(&offsets), gpu.put(&[groups as i32]));
             let gr = ExpertGroups {
                 slots: ids.v(),
+                inters: inters.v(),
                 offsets: off.v(),
                 active: active.v(),
                 groups: groups + 1,
@@ -1975,6 +2072,164 @@ mod tests {
     #[test]
     fn ernie55_mxfp4_grouped_prefill_tensor_cores() {
         check_moe(37, 96, 64, 4)
+    }
+
+    #[test]
+    fn ernie55_mxfp4_ragged_decode_prefill_resident_graph() {
+        let gpu = Gpu::new();
+        let (op, s) = (&gpu.op, &gpu.s);
+        const LAT: usize = 2048;
+        const ROW: usize = LAT / 2 + LAT / 32;
+        let (hot, cold) = (160 * ROW, 96 * ROW);
+        // One hot and two cold slots. Poison padding so a full-width scale base or
+        // a hot stride in the cold tier cannot produce the expected values.
+        let slab = |code, stride| {
+            let mut data = vec![0xffu8; stride + 2 * cold];
+            for (start, h) in [(0, 160), (stride, 96), (stride + cold, 32)] {
+                data[start..start + h * LAT / 2].fill(code);
+                data[start + h * LAT / 2..start + h * ROW].fill(127);
+            }
+            gpu.put(&data)
+        };
+        let g = slab(0x22, hot);
+        let u = slab(0x33, hot + 4096);
+        let d = slab(0x99, hot);
+        let gate = ExpertMatrix::ragged(g.v(), LAT as _, 1, 2, hot, cold).unwrap();
+        let up = ExpertMatrix::ragged(u.v(), LAT as _, 1, 2, hot + 4096, cold).unwrap();
+        let down = ExpertMatrix::ragged(d.v(), LAT as _, 1, 2, hot, cold).unwrap();
+        let widths = [96i32, 160, 32, 0];
+        let map = gpu.put(&[1i32, 0, 2, 0]);
+        let table = gpu.put(&widths);
+        let ids = gpu.put(&[0i32, 1, 2, 3, 3, 2, 1, 0]);
+        let slots = gpu.zeros::<i32>(8);
+        let inters = gpu.zeros::<i32>(8);
+        let mut tokens = vec![0.; LAT * 2];
+        tokens[0] = 1.;
+        tokens[LAT] = -0.5;
+        let x = gpu.bf(&tokens);
+        let mid = gpu.put(&vec![0x7fc0u16; 8 * LAT]);
+        let out = gpu.zeros::<u16>(2 * LAT);
+        let weights = [0.5, 0.25, 0.125, 1., 1., 0.125, 0.25, 0.5];
+        let rw = gpu.f(&weights);
+        let activations = [bf(situ(1., 1.5)), bf(situ(-0.5, -0.75))];
+        let project = |t: usize, h: i32| -0.5 * h as f64 * activations[t];
+        let run_decode = |rows| {
+            op.map_expert_slots(
+                s,
+                ids.v(),
+                map.v(),
+                table.v(),
+                slots.v(),
+                inters.v(),
+                rows * 4,
+                4,
+            )
+            .unwrap();
+            if rows == 1 {
+                op.mxfp4_moe_gate_up_situ(s, x.v(), gate, up, slots.v(), inters.v(), mid.v(), 4)
+                    .unwrap();
+                op.mxfp4_moe_down_reduce(
+                    s,
+                    mid.v(),
+                    down,
+                    slots.v(),
+                    inters.v(),
+                    rw.v(),
+                    out.v(),
+                    4,
+                )
+                .unwrap();
+            } else {
+                op.mxfp4_moe_gate_up_situ_batched(
+                    s,
+                    x.v(),
+                    gate,
+                    up,
+                    slots.v(),
+                    inters.v(),
+                    mid.v(),
+                    rows,
+                    4,
+                )
+                .unwrap();
+                op.mxfp4_moe_down_reduce_batched(
+                    s,
+                    mid.v(),
+                    down,
+                    slots.v(),
+                    inters.v(),
+                    rw.v(),
+                    out.v(),
+                    rows,
+                    4,
+                )
+                .unwrap();
+            }
+        };
+        let check = |rows: usize| {
+            let tags = gpu.get(&ids);
+            let widths_out = gpu.get(&inters);
+            let mids = gpu.get(&mid);
+            let output = gpu.get(&out);
+            for t in 0..rows {
+                let mut sum = 0.;
+                for r in t * 4..t * 4 + 4 {
+                    let h = widths[tags[r] as usize];
+                    assert_eq!(widths_out[r], h);
+                    let row = &mids[r * LAT..][..LAT];
+                    assert!(row[..h as usize].iter().all(|&v| v == bits(activations[t])));
+                    assert!(row[h as usize..].iter().all(|&v| v == 0));
+                    sum += weights[r] * project(t, h);
+                }
+                assert!(output[t * LAT..][..LAT].iter().all(|&v| v == bits(sum)));
+            }
+        };
+        run_decode(1);
+        check(1);
+        s.begin_capture().unwrap();
+        run_decode(2);
+        let graph = s.end_capture_instantiate().unwrap();
+        graph.launch(s).unwrap();
+        check(2);
+        let changed = gpu.put(&[1i32, 2, 3, 0, 0, 1, 2, 3]);
+        s.dtod_async(ids.0.ptr(), changed.0.ptr(), 8 * 4).unwrap();
+        graph.launch(s).unwrap();
+        check(2);
+
+        let offsets = gpu.put(&[0i32, 2, 4, 6, 8]);
+        let active = gpu.put(&[4i32]);
+        let groups = ExpertGroups {
+            slots: map.v(),
+            inters: table.v(),
+            offsets: offsets.v(),
+            active: active.v(),
+            groups: 4,
+            routes: 8,
+        };
+        let tok = gpu.put(&[0i32, 1, 0, 1, 0, 1, 0, 1]);
+        let plain = gpu.zeros::<u16>(8 * LAT);
+        let reap = gpu.zeros::<u16>(8 * LAT);
+        let sq = gpu.zeros::<f32>(8);
+        let ord = gpu.zeros::<i32>(8);
+        s.memset_d32_async(mid.0.ptr(), 0x7fc07fc0, 8 * LAT / 2)
+            .unwrap();
+        op.mxfp4_moe_pf_gate_up_situ(s, x.v(), gate, up, groups, tok.v(), mid.v(), 2)
+            .unwrap();
+        op.mxfp4_moe_pf_down(s, mid.v(), down, groups, rw.v(), plain.v())
+            .unwrap();
+        op.mxfp4_moe_pf_down_reap(s, mid.v(), down, groups, rw.v(), reap.v(), sq.v(), ord.v())
+            .unwrap();
+        let actual = gpu.get(&plain);
+        assert_eq!(actual, gpu.get(&reap));
+        let sq = gpu.get(&sq);
+        let ord = gpu.get(&ord);
+        for (r, row) in actual.chunks_exact(LAT).enumerate() {
+            let y = project(r % 2, widths[r / 2]);
+            assert!(row.iter().all(|&v| decode(v) == bf(y * weights[r])));
+            assert_eq!(Ernie55Ops::decode_ordered_f32(ord[r] as u32), y as f32);
+            let expected = LAT as f64 * y * y;
+            assert!((sq[r] as f64 - expected).abs() <= expected * 1e-5);
+        }
     }
 
     #[test]
@@ -3251,7 +3506,8 @@ mod tests {
         let ids = gpu.put(&[0i32]);
         let out = gpu.zeros(n);
         let aligned = xx.v().slice(8, k).unwrap();
-        op.mxfp4_moe_gate_up_situ(s, aligned, gmat, umat, ids.v(), out.v(), 1)
+        let inters = gpu.put(&[n as i32]);
+        op.mxfp4_moe_gate_up_situ(s, aligned, gmat, umat, ids.v(), inters.v(), out.v(), 1)
             .unwrap();
         let reference = gate
             .project(0, &x[8..])
@@ -3267,6 +3523,7 @@ mod tests {
                 gmat,
                 umat,
                 ids.v(),
+                inters.v(),
                 out.v(),
                 1
             )
@@ -3280,6 +3537,7 @@ mod tests {
         let pf_wts = gpu.put(&[1.0f32]);
         let pf_groups = ExpertGroups {
             slots: pf_slots.v(),
+            inters: inters.v(),
             offsets: pf_offs.v(),
             active: pf_active.v(),
             groups: 1,
@@ -3313,6 +3571,11 @@ mod tests {
         let down = Slab::new(n, k, 1, 9);
         let d_down = gpu.put(&down.bytes);
         let dmat = down.matrix(&d_down);
+        let down_inters = gpu.put(&[k as i32]);
+        let pf_groups = ExpertGroups {
+            inters: down_inters.v(),
+            ..pf_groups
+        };
         let pf_out = gpu.zeros(n);
         assert!(
             op.mxfp4_moe_pf_down(
@@ -3430,8 +3693,10 @@ mod tests {
         let d_slots = gpu.put(&[0i32, 1i32]);
         let d_offs = gpu.put(&[0i32, 4i32, 5i32]);
         let d_act = gpu.put(&[2i32]);
+        let inters = gpu.put(&[cols_k as i32; 2]);
         let gr = ExpertGroups {
             slots: d_slots.v(),
+            inters: inters.v(),
             offsets: d_offs.v(),
             active: d_act.v(),
             groups: 2,

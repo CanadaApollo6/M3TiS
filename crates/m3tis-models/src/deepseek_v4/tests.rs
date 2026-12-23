@@ -115,6 +115,406 @@ fn test_catalog(cfg: &DeepseekV4Config) -> PackCatalog {
         pruned_provenance: None,
     }
 }
+fn mx_catalog(c: &DeepseekV4Config, widths: &[usize]) -> PackCatalog {
+    let mut cat = test_catalog(c);
+    assert_eq!(cat.entries.len(), widths.len());
+    cat.max_strides = [0; 3];
+    for (entry, &width) in cat.entries.iter_mut().zip(widths) {
+        for (p, part) in entry.components.iter_mut().enumerate() {
+            part.len = part.len / c.inter * width;
+            part.aligned_len = m3tis_format::align_4k(part.len);
+            cat.max_strides[p] = cat.max_strides[p].max(part.aligned_len);
+            if width == 0 {
+                part.offset = 0;
+                part.k2 = 0;
+            }
+        }
+    }
+    cat
+}
+
+#[test]
+fn ragged_mx_geometry_widths_and_qat() -> Result<()> {
+    for raw in [
+        include_bytes!("fixture.json").as_slice(),
+        include_bytes!("fixture_v4.json"),
+    ] {
+        let mut c = DeepseekV4Config::parse(raw)?;
+        c.layers = 2;
+        c.inter = 256;
+        let widths = [32, 0, 96, 160, 128, 0];
+        let cat = mx_catalog(&c, &widths);
+        assert!(cat.max_strides[0] < test_catalog(&c).max_strides[0]);
+        c.check_pack(&cat)?;
+        assert_eq!(
+            validate_mx_pack_geometry(&c, &cat)?,
+            widths.map(|w| w as i32)
+        );
+        c.block = [128, 128];
+        assert!(
+            c.check_pack(&mx_catalog(&c, &[128, 0, 96, 256, 128, 0]))
+                .is_err()
+        );
+        c.check_pack(&mx_catalog(&c, &[128, 0, 256, 256, 128, 0]))?;
+        c.block[1] = 0;
+        c.check_pack(&cat)?;
+    }
+    let flash = include_str!("fixture_v4.json").replace("modelopt", "fp8");
+    let c = DeepseekV4Config::parse(flash.as_bytes())?;
+    assert_eq!(c.block[1], 128);
+    c.check_pack(&test_catalog(&c))?;
+    assert!(
+        c.check_pack(&mx_catalog(&c, &[0, 96, 128].repeat(c.layers)))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn ragged_mx_geometry_rejects_malformed_packs() -> Result<()> {
+    for raw in [
+        include_bytes!("fixture.json").as_slice(),
+        include_bytes!("fixture_v4.json"),
+    ] {
+        let mut c = DeepseekV4Config::parse(raw)?;
+        c.layers = 2;
+        let cat = mx_catalog(&c, &[0, 32, 96, 64, 96, 128]);
+        c.check_pack(&cat)?;
+        for p in 0..3 {
+            let mut bad = cat.clone();
+            bad.entries[1].components[p].len -= 1;
+            assert!(c.check_pack(&bad).is_err());
+            for stride in [0, 4096, cat.max_strides[p] + 4096] {
+                let mut bad = cat.clone();
+                bad.max_strides[p] = stride;
+                assert!(c.check_pack(&bad).is_err());
+            }
+        }
+        for widths in [
+            [0, 32, 96, 0, 0, 128],
+            [0, 48, 96, 64, 96, 128],
+            [0, 32, 96, 64, 96, 160],
+        ] {
+            assert!(c.check_pack(&mx_catalog(&c, &widths)).is_err());
+        }
+        let mut bad = cat.clone();
+        bad.entries[0].components[2] = cat.entries[1].components[2];
+        assert!(c.check_pack(&bad).is_err());
+        bad = cat.clone();
+        bad.version = m3tis_format::PackVersion::V2MixedZipf;
+        assert!(c.check_pack(&bad).is_err());
+    }
+    Ok(())
+}
+
+// Tiny V4.1 checkpoint with no external model or Python dependency. The two
+// active experts switch widths between layers. The drafter has its own IDs.
+fn ragged_fixture(fp4: bool, padded: bool) -> Result<Fixture> {
+    let dir = std::env::temp_dir().join(format!(
+        "ds4-ragged-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir(&dir)?;
+    let tmp = Fixture(dir.clone());
+    let quant = if fp4 {
+        r#""quant_method":"fp8""#
+    } else {
+        r#""quant_method":"modelopt","quant_algo":"MXFP8""#
+    };
+    let config = r#"{
+        "model_type":"deepseek_v41","quantization_config":{QUANT},"text_config":{
+        "hidden_size":128,"vocab_size":128,"moe_intermediate_size":128,"num_hidden_layers":2,
+        "n_routed_experts":3,"num_experts_per_tok":2,"n_shared_experts":1,"num_attention_heads":2,
+        "q_lora_rank":128,"o_groups":2,"o_lora_rank":128,"num_key_value_heads":1,"head_dim":512,
+        "qk_rope_head_dim":64,"sliding_window":8,"compress_ratios":[0,0],"index_n_heads":32,
+        "index_head_dim":128,"index_topk":6,"hc_mult":4,"hc_sinkhorn_iters":2,"hc_eps":1e-6,
+        "rms_norm_eps":1e-6,"scoring_func":"sqrtsoftplus","routed_scaling_factor":1.5,
+        "swiglu_limit":10,"max_position_embeddings":32,"rope_theta":10000,"compress_rope_theta":160000,
+        "kv_source_layer_ids":[],"index_source_layer_ids":[],"num_nextn_predict_layers":1,
+        "dspark_block_size":2,"dspark_noise_token_id":125,"dspark_target_layer_ids":[0],
+        "dspark_markov_rank":64,"dspark_n_routed_experts":4,"dspark_num_experts_per_tok":2
+    }}"#.replace("QUANT",quant);
+    fs::write(dir.join("config.json"), config)?;
+    let mut data = Vec::new();
+    let mut headers = Vec::new();
+    let mut tensor = |name: &str, dims: &[usize]| {
+        let start = data.len();
+        for i in 0..dims.iter().product::<usize>() {
+            let value: f32 = match name {
+                "embed.weight" => {
+                    if (i / 128 + i % 128) % 3 == 0 {
+                        -1.
+                    } else {
+                        1.
+                    }
+                }
+                "head.weight" | "mtp.0.main_proj.weight" if i / 128 == i % 128 => 1.,
+                // At layer zero the input before QAT has magnitude 1.03125, after QAT 1.
+                "layers.0.ffn_norm.weight" => 1.03125,
+                _ if name.ends_with("norm.weight") => 1.,
+                _ if name.ends_with("gate.bias") => i as f32,
+                _ => 0.,
+            };
+            data.extend_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        headers.push(format!(
+            r#""{name}":{{"dtype":"BF16","shape":{dims:?},"data_offsets":[{start},{}]}}"#,
+            data.len()
+        ));
+    };
+    tensor("embed.weight", &[128, 128]);
+    tensor("head.weight", &[128, 128]);
+    tensor("norm.weight", &[128]);
+    tensor("mtp.0.main_proj.weight", &[128, 128]);
+    tensor("mtp.0.main_norm.weight", &[128]);
+    tensor("mtp.0.norm.weight", &[128]);
+    tensor("mtp.0.markov_head.embed.weight", &[128, 64]);
+    tensor("mtp.0.markov_head.head.weight", &[128, 64]);
+    tensor("mtp.0.confidence_head.proj.weight", &[1, 192]);
+    for (base, experts) in [("layers.0", 3), ("layers.1", 3), ("mtp.0", 4)] {
+        for tag in ["attn", "ffn"] {
+            tensor(&format!("{base}.hc_{tag}_fn"), &[24, 512]);
+            tensor(&format!("{base}.hc_{tag}_base"), &[24]);
+            tensor(&format!("{base}.hc_{tag}_scale"), &[3]);
+            tensor(&format!("{base}.{tag}_norm.weight"), &[128]);
+        }
+        for (name, n, k) in [
+            ("wq_a", 128, 128),
+            ("wq_b", 1024, 128),
+            ("wkv", 512, 128),
+            ("wo_a", 256, 512),
+            ("wo_b", 128, 256),
+        ] {
+            tensor(&format!("{base}.attn.{name}.weight"), &[n, k]);
+        }
+        tensor(&format!("{base}.attn.q_norm.weight"), &[128]);
+        tensor(&format!("{base}.attn.kv_norm.weight"), &[512]);
+        tensor(&format!("{base}.attn.attn_sink"), &[2]);
+        tensor(&format!("{base}.ffn.gate.weight"), &[experts, 128]);
+        tensor(&format!("{base}.ffn.gate.bias"), &[experts]);
+        for p in 1..=3 {
+            tensor(
+                &format!("{base}.ffn.shared_experts.w{p}.weight"),
+                &[128, 128],
+            );
+        }
+    }
+    let header = format!("{{{}}}", headers.join(","));
+    let mut st = (header.len() as u64).to_le_bytes().to_vec();
+    st.extend(header.as_bytes());
+    st.extend(data);
+    fs::write(dir.join("model.safetensors"), st)?;
+    let pack = |name: &str, experts: usize, widths: &[usize]| -> Result<()> {
+        let mut bytes = vec![0; 4096];
+        let mut toc = vec![0; 64 * widths.len()];
+        let mut stride = 0;
+        for (key, &live) in widths.iter().enumerate() {
+            if live == 0 {
+                continue;
+            }
+            let width = if padded { 128 } else { live };
+            let rec = &mut toc[key * 64..][..64];
+            rec[48..52].copy_from_slice(&(key as u32).to_le_bytes());
+            for p in 0..3 {
+                let k = if p == 2 { width } else { 128 };
+                let start = bytes.len();
+                let packed = width * 128 / if fp4 { 2 } else { 1 };
+                let len = packed + width * 4;
+                let aligned = m3tis_format::align_4k(len);
+                stride = stride.max(aligned);
+                bytes.resize(start + aligned, 0);
+                bytes[start + packed..start + len].fill(126);
+                for row in 0..live {
+                    let i = row * k + row;
+                    if fp4 {
+                        bytes[start + i / 2] |= 2 << (4 * (i % 2));
+                    } else {
+                        bytes[start + i] = 0x38;
+                    }
+                }
+                rec[8 * p..8 * p + 8].copy_from_slice(&(start as u64).to_le_bytes());
+                rec[24 + 4 * p..28 + 4 * p].copy_from_slice(&(len as u32).to_le_bytes());
+                rec[36 + 4 * p..40 + 4 * p].copy_from_slice(&(aligned as u32).to_le_bytes());
+                rec[52 + p] = if fp4 { 8 } else { 16 };
+            }
+        }
+        bytes[..8].copy_from_slice(if fp4 {
+            m3tis_format::MAGIC_V4
+        } else {
+            m3tis_format::MAGIC_V5
+        });
+        bytes[8..12].copy_from_slice(&((widths.len() / experts) as u32).to_le_bytes());
+        bytes[12..16].copy_from_slice(&(experts as u32).to_le_bytes());
+        for (i, n) in [bytes.len(), toc.len(), stride, stride, stride]
+            .into_iter()
+            .enumerate()
+        {
+            bytes[16 + 8 * i..24 + 8 * i].copy_from_slice(&(n as u64).to_le_bytes());
+        }
+        bytes[56..60].copy_from_slice(&m3tis_format::PACK_FLAG_HAS_PRUNED.to_le_bytes());
+        bytes.extend(toc);
+        fs::write(dir.join(name), bytes)?;
+        Ok(())
+    };
+    pack("experts.m3tis", 3, &[0, 32, 96, 0, 96, 32])?;
+    pack(weights::DSPARK_PACK_NAME, 4, &[0, 0, 32, 96])?;
+    Ok(tmp)
+}
+
+fn ragged_options() -> LoadOptions {
+    LoadOptions {
+        max_ctx: 16,
+        max_chunk_rows: 3,
+        prefill_batch: 3,
+        prefix_cache_slots: 1,
+        pack_dense_q4: false,
+        pack_head_q4: false,
+        disable_drafter: false,
+        vram_gib: Some(0.02),
+        ram_gib: 0.02,
+        prewarm_vram: true,
+        prewarm_cold: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ragged_mx_geometry_v41_pack_and_dspark_preflight() -> Result<()> {
+    for fp4 in [true, false] {
+        for padded in [false, true] {
+            let tmp = ragged_fixture(fp4, padded)?;
+            let dir = &tmp.0;
+            let pack = dir.join("experts.m3tis");
+            let c = DeepseekV4Config::parse(&fs::read(dir.join("config.json"))?)?;
+            let st = SafetensorsIndex::open_dir(dir)?;
+            let opts = ragged_options();
+            DeepseekV4Engine::preflight_cpu(dir, &pack, &opts, &st)?;
+            let draft = weights::draft_geometry(&c, &opts, dir, &st)?.unwrap();
+            let cat = PackCatalog::open(&dir.join(weights::DSPARK_PACK_NAME))?;
+            let (a, b) = if padded { (128, 128) } else { (32, 96) };
+            assert_eq!(validate_mx_pack_geometry(&draft, &cat)?, [0, 0, a, b]);
+            assert_eq!(
+                validate_mx_pack_geometry(&c, &PackCatalog::open(&pack)?)?,
+                [0, a, b, 0, b, a]
+            );
+            assert!(c.check_pack(&cat).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn gpu_ragged_mx_v41_resident_streamed_trace() -> Result<()> {
+    use m3tis_format::reap::ReapTrace;
+    let ctx = CudaContext::new(0)?;
+    let tokens = [3, 4, 5, 7, 9, 11, 12];
+    let req = GenerateRequest {
+        prompt_tokens: &tokens,
+        vision_spans: &[],
+        max_tokens: 0,
+        max_drafts: 2,
+        conf_threshold: 0.,
+        temperature: 0.,
+        top_p: 1.,
+        min_p: 0.,
+        seed: 0,
+        fwd_opts: Default::default(),
+    };
+    for fp4 in [true, false] {
+        let compact = ragged_fixture(fp4, false)?;
+        let padded = ragged_fixture(fp4, true)?;
+        let load = |f: &Fixture, prewarm| {
+            let opts = LoadOptions {
+                prewarm_vram: prewarm,
+                ..ragged_options()
+            };
+            DeepseekV4Engine::load(&ctx, &f.0, &f.0.join("experts.m3tis"), &opts)
+        };
+        let mut reference = load(&padded, true)?;
+        let want = reference.forward_logits(&tokens)?;
+        let draft = reference.draft_trace(8)?;
+        reference.set_reap_calibration(true)?;
+        assert_eq!(reference.forward_logits(&tokens)?, want);
+        let profile = reference.take_reap_profile().unwrap();
+        assert!(
+            profile.stats[1].ean_sum > 0. && profile.stats[2].ean_sum > profile.stats[1].ean_sum
+        );
+        drop(reference);
+
+        let mut cold = load(&compact, false)?;
+        assert!(!cold.all_resident);
+        assert_eq!(cold.forward_logits(&tokens)?, want);
+        assert!(cold.pool.stats.disk_bytes > 0);
+        cold.dspark.as_mut().unwrap().resident = false;
+        assert_eq!(cold.draft_trace(8)?, draft);
+        drop(cold);
+
+        let mut engine = load(&compact, true)?;
+        assert!(engine.all_resident && engine.dspark.as_ref().unwrap().resident);
+        assert!(engine.pool.vram_hot_cold_slots().1 > 0);
+        assert_eq!(engine.forward_logits(&tokens)?, want);
+        assert_eq!(engine.draft_trace(8)?, draft);
+        engine.state.reset(&engine.stream)?;
+        for token in tokens {
+            engine.ingest(&[token])?;
+        }
+        assert_eq!(engine.last_logits_host()?, want);
+        assert_eq!(engine.prepare(&tokens)?.tokens, tokens.len());
+        let mut baseline = Vec::new();
+        for calibrate in [false, true] {
+            let traces = compact.0.join(if calibrate { "both" } else { "trace" });
+            engine.set_reap_trace_dir(Some(&traces))?;
+            engine.set_reap_calibration(calibrate)?;
+            let result = engine.generate_stream(&req, &mut |_| panic!("unexpected decode"))?;
+            assert_eq!(result.prefix_cached_tokens, 0);
+            assert_eq!(engine.last_logits_host()?, want);
+            // Even an explicit draft while recording must not append trunk frames.
+            assert_eq!(engine.draft_trace(8)?, draft);
+            engine.set_reap_trace_dir(None)?;
+            if calibrate {
+                let actual = engine.take_reap_profile().unwrap();
+                assert_eq!(actual.total_tokens, tokens.len() as u64);
+                assert_eq!(actual.stats, profile.stats);
+            } else {
+                assert!(engine.take_reap_profile().is_none());
+            }
+            assert_eq!(fs::read_dir(&traces)?.count(), 2);
+            for l in 0..2 {
+                let bytes = fs::read(traces.join(format!("layer_{l:02}.bin")))?;
+                assert_eq!(bytes.len(), 3 * 16 + tokens.len() * (128 * 2 + 2 * 8));
+                let trace = ReapTrace::read(&bytes, l)?;
+                assert_eq!((trace.lat, trace.topk), (128, 2));
+                assert_eq!(trace.tags, [2, 1].repeat(tokens.len()));
+                assert_eq!(trace.weights, vec![0.75; tokens.len() * 2]);
+                if l == 0 {
+                    for (&token, row) in tokens.iter().zip(trace.latent_in.chunks_exact(128)) {
+                        for (i, &x) in row.iter().enumerate() {
+                            assert_eq!(
+                                x,
+                                if (token as usize + i) % 3 == 0 {
+                                    0xbf80
+                                } else {
+                                    0x3f80
+                                }
+                            );
+                        }
+                    }
+                }
+                if calibrate {
+                    assert_eq!(trace, baseline[l]);
+                } else {
+                    baseline.push(trace);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_release_geometry(cfg: &DeepseekV4Config, dir: &Path) -> Result<()> {
     let mut cat = test_catalog(cfg);
     let opts = LoadOptions {
@@ -840,5 +1240,39 @@ fn real_dspark_headers() -> Result<()> {
             vision.is_some()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn converted_mx_trunk_preserves_mxfp8_draft_and_qat_cpu() -> Result<()> {
+    let original = ragged_fixture(false, false)?;
+    let converted = ragged_fixture(true, false)?;
+    let dir = &original.0;
+    let pack = converted.0.join("experts.m3tis");
+    let st = SafetensorsIndex::open_dir(dir)?;
+    let opts = ragged_options();
+    let cfg = DeepseekV4Config::parse(&fs::read(dir.join("config.json"))?)?;
+    let cat = PackCatalog::open(&pack)?;
+    cfg.check_pack(&cat)?;
+    assert_eq!(cfg.pack_kind(&cat), ExpertKind::Mxfp4);
+    DeepseekV4Engine::preflight_cpu(dir, &pack, &opts, &st)?;
+    let draft = weights::draft_geometry(&cfg, &opts, dir, &st)?.unwrap();
+    assert_eq!(draft.kind, ExpertKind::Mxfp8);
+    let fp4 = DeepseekV4Config::parse(&fs::read(converted.0.join("config.json"))?)?;
+    assert!(
+        fp4.check_pack(&PackCatalog::open(&dir.join("experts.m3tis"))?)
+            .is_err()
+    );
+
+    let intellect = DeepseekV4Config::parse(include_bytes!("fixture_v4.json"))?;
+    let mut target = intellect.clone();
+    target.kind = ExpertKind::Mxfp4;
+    let widths = [32, 96, 128].repeat(intellect.layers);
+    let mx4 = mx_catalog(&target, &widths);
+    assert_eq!(intellect.block, [1, 32]);
+    assert_eq!(
+        validate_mx_pack_geometry(&intellect, &mx4)?,
+        widths.into_iter().map(|w| w as i32).collect::<Vec<_>>()
+    );
     Ok(())
 }

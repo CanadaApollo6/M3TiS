@@ -131,6 +131,7 @@ impl Ernie55Engine {
                 nv: &self.nv,
                 cfg: &self.cfg,
                 state: &self.state,
+                expert_inters: &self.expert_inters,
                 s: &self.scratch,
                 rows: n,
                 end,
@@ -213,6 +214,7 @@ impl Ernie55Engine {
             nv: &self.nv,
             cfg: &self.cfg,
             state: &self.state,
+            expert_inters: &self.expert_inters,
             s,
             rows,
             end: pos + rows,
@@ -239,6 +241,7 @@ impl Ernie55Engine {
                 }),
                 None,
                 false,
+                None,
                 None,
                 None,
             )?;

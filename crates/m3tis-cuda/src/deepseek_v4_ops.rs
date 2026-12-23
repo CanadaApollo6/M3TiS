@@ -1403,6 +1403,24 @@ impl DeepseekV4Ops {
         routes: u32,
         experts: u32,
     ) -> Result<()> {
+        self.map_expert_slots_with_inters(s, ids, map, slots, None, routes, experts)
+    }
+    /// Gather both physical slots and compact widths in a single graph-safe launch.
+    pub fn map_expert_slots_with_inters(
+        &self,
+        s: &Stream,
+        ids: I32,
+        map: I32,
+        slots: I32,
+        widths: Option<(I32, I32)>,
+        routes: u32,
+        experts: u32,
+    ) -> Result<()> {
+        let (layer_inters, inters) = if let Some((table, out)) = widths {
+            (table.read([experts])?, out.write([routes])?)
+        } else {
+            (Arg::Null, Arg::Null)
+        };
         call!(
             self.map_expert_slots,
             s,
@@ -1411,6 +1429,8 @@ impl DeepseekV4Ops {
             ids.read([routes])?,
             map.read([experts])?,
             slots.write([routes])?,
+            layer_inters,
+            inters,
             routes,
             experts
         )
@@ -1442,10 +1462,40 @@ pub struct ExpertMatrix<'a> {
     k: u32,
     stride: usize,
     slots: u32,
+    hot: u32,
+    cold_stride: usize,
+    inters: Option<I32<'a>>,
 }
 impl<'a> ExpertMatrix<'a> {
     /// Each slot contains the packed matrix followed by one UE8M0 byte per 32 columns.
     pub fn new(slab: Bytes<'a>, kind: ExpertKind, n: u32, k: u32, stride: usize) -> Result<Self> {
+        Self::build(slab, kind, n, k, stride, None, None)
+    }
+
+    /// `n` and `k` describe the fixed activation layout. Each route (or sorted group)
+    /// supplies the packed gate row count / down column count, or zero to skip.
+    /// A split slab has `hot_slots` regular slots followed by slots of `cold_stride` bytes.
+    pub fn ragged(
+        slab: Bytes<'a>,
+        kind: ExpertKind,
+        n: u32,
+        k: u32,
+        stride: usize,
+        inters: I32<'a>,
+        split: Option<(usize, usize)>,
+    ) -> Result<Self> {
+        Self::build(slab, kind, n, k, stride, Some(inters), split)
+    }
+
+    fn build(
+        slab: Bytes<'a>,
+        kind: ExpertKind,
+        n: u32,
+        k: u32,
+        stride: usize,
+        inters: Option<I32<'a>>,
+        split: Option<(usize, usize)>,
+    ) -> Result<Self> {
         let (bytes, align) = match kind {
             ExpertKind::Mxfp4 => (17, 4),
             ExpertKind::Mxfp8 => (33, 8),
@@ -1455,14 +1505,30 @@ impl<'a> ExpertMatrix<'a> {
                 && k % 32 == 0
                 && k <= i32::MAX as u32 - 256
                 && slab.ptr % align == 0
+                && stride > 0
                 && stride % align as usize == 0,
             "invalid expert alignment or shape",
         )?;
         let size = elements(&[n, k / 32])?
             .checked_mul(bytes)
             .ok_or(invalid("expert size overflow"))?;
-        ensure(stride >= size && slab.len >= size, "expert slot too short")?;
-        let slots = dim(1 + (slab.len - size) / stride)?;
+        let (slots, hot, cold_stride) = if let Some((hot, cold)) = split {
+            ensure(
+                hot <= slab.len / stride && cold > 0 && cold % align as usize == 0,
+                "invalid cold expert layout",
+            )?;
+            let rest = slab.len - hot * stride;
+            ensure(rest % cold == 0, "partial cold expert slot")?;
+            (dim(hot + rest / cold)?, hot as u32, cold)
+        } else if inters.is_some() {
+            ensure(slab.len % stride == 0, "partial compact expert slot")?;
+            let slots = dim(slab.len / stride)?;
+            (slots, slots, 0)
+        } else {
+            ensure(stride >= size && slab.len >= size, "expert slot too short")?;
+            let slots = dim(1 + (slab.len - size) / stride)?;
+            (slots, slots, 0)
+        };
         Ok(Self {
             slab,
             kind,
@@ -1470,6 +1536,9 @@ impl<'a> ExpertMatrix<'a> {
             k,
             stride,
             slots,
+            hot,
+            cold_stride,
+            inters,
         })
     }
     fn read(self, kind: ExpertKind, x: Bf16) -> Result<Arg<'a>> {
@@ -1481,8 +1550,9 @@ impl<'a> ExpertMatrix<'a> {
     }
     fn matches(self, up: Self) -> Result<()> {
         ensure(
-            (self.kind, self.n, self.k, self.slots, self.stride)
-                == (up.kind, up.n, up.k, up.slots, up.stride),
+            (self.kind, self.n, self.k, self.slots, self.hot)
+                == (up.kind, up.n, up.k, up.slots, up.hot)
+                && self.inters.map(|v| v.ptr) == up.inters.map(|v| v.ptr),
             "gate and up layouts differ",
         )
     }
@@ -1526,13 +1596,18 @@ macro_rules! expert_ops {
                     w.read($kind, x)?,
                     up.read($kind, x)?,
                     slots.read([routes])?,
+                    optional(w.inters, [routes])?,
                     optional(weights, [routes])?,
                     mid.write([routes, w.n])?,
                     w.n,
                     w.k,
                     topk,
                     w.slots,
+                    w.hot,
                     Arg::Stride(w.stride as u64),
+                    Arg::Stride(w.cold_stride as u64),
+                    Arg::Stride(up.stride as u64),
+                    Arg::Stride(up.cold_stride as u64),
                     limit
                 )
             }
@@ -1557,13 +1632,16 @@ macro_rules! expert_ops {
                     mid.read([routes, w.k])?,
                     w.read($kind, mid)?,
                     slots.read([routes])?,
+                    optional(w.inters, [routes])?,
                     optional(weights, [routes])?,
                     out.write([rows, w.n])?,
                     w.n,
                     w.k,
                     topk,
                     w.slots,
-                    Arg::Stride(w.stride as u64)
+                    w.hot,
+                    Arg::Stride(w.stride as u64),
+                    Arg::Stride(w.cold_stride as u64)
                 )
             }
             pub fn $pg(
@@ -1591,6 +1669,7 @@ macro_rules! expert_ops {
                     w.read($kind, x)?,
                     up.read($kind, x)?,
                     g.slots.read([g.groups])?,
+                    optional(w.inters, [g.groups])?,
                     g.offsets.read([g.groups + 1])?,
                     g.active.read([1])?,
                     tokens.read([g.routes])?,
@@ -1601,7 +1680,11 @@ macro_rules! expert_ops {
                     w.n,
                     w.k,
                     w.slots,
+                    w.hot,
                     Arg::Stride(w.stride as u64),
+                    Arg::Stride(w.cold_stride as u64),
+                    Arg::Stride(up.stride as u64),
+                    Arg::Stride(up.cold_stride as u64),
                     limit
                 )
             }
@@ -1689,6 +1772,7 @@ impl DeepseekV4Ops {
             mid.read([g.routes, w.k])?,
             w.read(kind, mid)?,
             g.slots.read([g.groups])?,
+            optional(w.inters, [g.groups])?,
             g.offsets.read([g.groups + 1])?,
             g.active.read([1])?,
             optional(weights, [g.routes])?,
@@ -1699,7 +1783,9 @@ impl DeepseekV4Ops {
             w.n,
             w.k,
             w.slots,
-            Arg::Stride(w.stride as u64)
+            w.hot,
+            Arg::Stride(w.stride as u64),
+            Arg::Stride(w.cold_stride as u64)
         )
     }
 }
@@ -3299,6 +3385,239 @@ mod tests {
                     .map(|&x| DeepseekV4Ops::decode_ordered_f32(x as u32) as f64)
                     .collect::<Vec<_>>();
                 compare("reap max", &decoded, &max, 1e-6, 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn ragged_mx_decode_grouped_reap_fp64() {
+        let gpu = Gpu::new();
+        let (op, s) = (&gpu.op, &gpu.s);
+        let (rows, d, h) = (9usize, 64usize, 256usize);
+        // Expert IDs, physical slots and route indices are distinct. The zero-width
+        // expert intentionally points at a valid nonzero matrix.
+        let widths = [32, 96, 160, 256, 0];
+        let map = [3, 2, 1, 0, 0];
+        let order = [1, 4, 3, 0, 2];
+        let topk = order.len();
+        let routes = rows * topk;
+        let ids = order.repeat(rows);
+        let slots = gpu.zeros(routes);
+        let inters = gpu.zeros(routes);
+        let (did, dmap, table) = (gpu.put(&ids), gpu.put(&map), gpu.put(&widths));
+        op.map_expert_slots_with_inters(
+            s,
+            did.v(),
+            dmap.v(),
+            slots.v(),
+            Some((table.v(), inters.v())),
+            routes as _,
+            topk as _,
+        )
+        .unwrap();
+        assert_eq!(gpu.get(&slots), order.map(|i| map[i as usize]).repeat(rows));
+        assert_eq!(
+            gpu.get(&inters),
+            order.map(|i| widths[i as usize]).repeat(rows)
+        );
+        let x = (0..rows * d)
+            .map(|i| ((i * 11 + i / d * 3) % 13 + 1) as f64 / 16.)
+            .collect::<Vec<_>>();
+        let dx = gpu.bf(&x);
+        let sorted = (0..routes)
+            .map(|r| r % rows * topk + r / rows)
+            .collect::<Vec<_>>();
+        let tokens = gpu.put(
+            &sorted
+                .iter()
+                .map(|&i| (i / topk) as i32)
+                .collect::<Vec<_>>(),
+        );
+        let gs = gpu.put(&order.map(|i| map[i as usize]));
+        let gi = gpu.put(&order.map(|i| widths[i as usize]));
+        let offsets = gpu.put(&(0..=topk).map(|i| (i * rows) as i32).collect::<Vec<_>>());
+        let active = gpu.put(&[topk as i32]);
+        let groups = ExpertGroups {
+            slots: gs.v(),
+            offsets: offsets.v(),
+            active: active.v(),
+            groups: topk as _,
+            routes: routes as _,
+        };
+        let weights = (0..routes)
+            .map(|i| (1 + i % 4) as f64 / 8.)
+            .collect::<Vec<_>>();
+        let dw = gpu.f(&weights);
+        let sw = gpu.f(&sorted.iter().map(|&i| weights[i]).collect::<Vec<_>>());
+        for kind in [ExpertKind::Mxfp4, ExpertKind::Mxfp8] {
+            let fp4 = kind == ExpertKind::Mxfp4;
+            let size = |width| width * d / 32 * if fp4 { 17 } else { 33 };
+            let (hot, cold) = (size(256), size(96));
+            let mut slabs = [(); 3].map(|_| vec![0xffu8; 2 * hot + 2 * cold]);
+            let mut m = vec![0.; routes * h];
+            let mut out = vec![0.; rows * d];
+            let mut pf = vec![0.; routes * d];
+            let mut sq = vec![0.; routes];
+            let mut mx = vec![0f64; routes];
+            for (group, &id) in order.iter().enumerate() {
+                let width = widths[id as usize] as usize;
+                if width == 0 {
+                    continue;
+                }
+                let slot = map[id as usize] as usize;
+                let start = slot.min(2) * hot + slot.saturating_sub(2) * cold;
+                // One dyadic coefficient per 32 columns keeps the reference sums exact.
+                let [gate, up, down] = [0, 1, 2].map(|p| {
+                    let (n, k) = if p == 2 { (d, width) } else { (width, d) };
+                    let raw = &mut slabs[p][start..start + size(width)];
+                    raw.fill(0);
+                    let mut mat = vec![0.; n * k];
+                    for b in 0..n * k / 32 {
+                        let col = b * 32 + (b * 7 + p * 13 + slot) % 32;
+                        let exponent = 124 + ((b + p + slot) % 3) as u8;
+                        raw[n * k / if fp4 { 2 } else { 1 } + b] = exponent;
+                        if fp4 {
+                            raw[col / 2] = 2 << (4 * (col % 2));
+                        } else {
+                            raw[col] = 0x38;
+                        }
+                        mat[col] = 2f64.powi(exponent as i32 - 127);
+                    }
+                    mat
+                });
+                for row in 0..rows {
+                    let route = row * topk + group;
+                    let r = group * rows + row;
+                    let xi = &x[row * d..(row + 1) * d];
+                    let mi = &mut m[route * h..route * h + width];
+                    for j in 0..width {
+                        let g = bf(dot(xi, &gate[j * d..]));
+                        mi[j] = bf(g * sigmoid(g) * bf(dot(xi, &up[j * d..])));
+                    }
+                    for j in 0..d {
+                        let v = dot(mi, &down[j * width..]);
+                        sq[r] += v * v;
+                        mx[r] = mx[r].max(v);
+                        pf[r * d + j] = bf(v * weights[route]);
+                        out[row * d + j] += v * weights[route];
+                    }
+                }
+            }
+            let buffers = slabs.map(|v| gpu.put(&v));
+            let [decode_mats, group_mats] = [inters.v(), gi.v()].map(|widths| {
+                std::array::from_fn(|p| {
+                    let (n, k) = if p == 2 { (d, h) } else { (h, d) };
+                    ExpertMatrix::ragged(
+                        buffers[p].v(),
+                        kind,
+                        n as _,
+                        k as _,
+                        hot,
+                        widths,
+                        Some((2, cold)),
+                    )
+                    .unwrap()
+                })
+            });
+            let [g, u, w] = decode_mats;
+            let [pg, pu, pw] = group_mats;
+            let gate = if fp4 {
+                DeepseekV4Ops::mxfp4_moe_gate_up_swiglu
+            } else {
+                DeepseekV4Ops::mxfp8_moe_gate_up_swiglu
+            };
+            let down = if fp4 {
+                DeepseekV4Ops::mxfp4_moe_down_reduce
+            } else {
+                DeepseekV4Ops::mxfp8_moe_down_reduce
+            };
+            let pf_gate = if fp4 {
+                DeepseekV4Ops::mxfp4_moe_pf_gate_up_swiglu
+            } else {
+                DeepseekV4Ops::mxfp8_moe_pf_gate_up_swiglu
+            };
+            let pf_down = if fp4 {
+                DeepseekV4Ops::mxfp4_moe_pf_down_reap
+            } else {
+                DeepseekV4Ops::mxfp8_moe_pf_down_reap
+            };
+            let mid = gpu.put(&vec![0x7fc0u16; routes * h]);
+            let pmid = gpu.put(&vec![0x7fc0u16; routes * h]);
+            let (y, py, norm, max) = (
+                gpu.zeros(rows * d),
+                gpu.zeros(routes * d),
+                gpu.zeros(routes),
+                gpu.zeros(routes),
+            );
+            gate(
+                op,
+                s,
+                dx.v(),
+                g,
+                u,
+                slots.v(),
+                None,
+                mid.v(),
+                rows as _,
+                topk as _,
+                1.25,
+            )
+            .unwrap();
+            down(
+                op,
+                s,
+                mid.v(),
+                w,
+                slots.v(),
+                Some(dw.v()),
+                y.v(),
+                rows as _,
+                topk as _,
+            )
+            .unwrap();
+            pf_gate(
+                op,
+                s,
+                dx.v(),
+                pg,
+                pu,
+                groups,
+                tokens.v(),
+                None,
+                pmid.v(),
+                rows as _,
+                1.25,
+            )
+            .unwrap();
+            pf_down(
+                op,
+                s,
+                pmid.v(),
+                pw,
+                groups,
+                Some(sw.v()),
+                py.v(),
+                norm.v(),
+                max.v(),
+            )
+            .unwrap();
+            let sorted_mid = sorted
+                .iter()
+                .flat_map(|&r| m[r * h..(r + 1) * h].iter().copied())
+                .collect::<Vec<_>>();
+            gpu.check_b("gate and zero tail", &mid, &m, 0., 0.);
+            gpu.check_b("grouped gate and zero tail", &pmid, &sorted_mid, 0., 0.);
+            gpu.check_b(
+                "down",
+                &y,
+                &out.into_iter().map(bf).collect::<Vec<_>>(),
+                0.,
+                0.,
+            );
+            gpu.check_b("grouped down", &py, &pf, 0., 0.);
+            gpu.check_f("unweighted squared norm", &norm, &sq, 0., 1e-6);
+            for (ord, want) in gpu.get(&max).into_iter().zip(mx) {
+                assert_eq!(DeepseekV4Ops::decode_ordered_f32(ord as u32) as f64, want);
             }
         }
     }

@@ -14,7 +14,7 @@ use m3tis_cuda::CudaContext;
 use m3tis_format::reap::{ReapMetric, ReapPlanOpts, ReapProfile};
 use m3tis_format::tokenizer::BpeTokenizer;
 use m3tis_format::PackCatalog;
-use m3tis_models::engine::{open_engine, GenerateRequest, LoadOptions};
+use m3tis_models::engine::{open_engine, GenerateRequest, LoadOptions, ModelArch};
 use m3tis_models::glm53::ForwardOpts;
 use std::error::Error;
 use std::fs;
@@ -26,7 +26,8 @@ const CALIBRATE_USAGE: &str = "\
 usage: m3tis reap calibrate <model|checkpoint_dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>
        [--traces-dir <dir>] [--engram-dir <PATH>] [--max-tokens 32768] [--chunk 2048] [--ram-gib 12.0] [--vram-gib <f>]
        [--prewarm] [--prewarm-ram] [--dense-exl3 | --no-dense-exl3]
-       [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--force]";
+       [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--force]
+       REAP++ traces support Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4.";
 
 const PRUNE_USAGE: &str = "\
 usage: m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.0..1.0>
@@ -528,9 +529,9 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
 
     let arch = m3tis_models::engine::detect_model_arch(&ckpt_dir)?;
     if let Some(dir) = &parsed.traces_dir {
-        if arch != m3tis_models::engine::ModelArch::Mistral5 {
+        if !matches!(arch, ModelArch::Mistral5 | ModelArch::Ernie55 | ModelArch::DeepseekV4) {
             return Err(format!(
-                "--traces-dir is currently supported only for Mistral 5 checkpoints (found {})",
+                "--traces-dir supports only Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4 (found {})",
                 arch.as_str()
             )
             .into());

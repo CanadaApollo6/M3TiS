@@ -776,18 +776,8 @@ pub(super) fn validate_draft_headers(
     st: &SafetensorsIndex,
     cat: &PackCatalog,
 ) -> Result<DeepseekV4Config> {
-    c.check_dspark_pack(cat)?;
-    let ds = c.dspark.as_ref().unwrap();
-    // The MTP namespace uses the backbone block geometry without compression or Engram.
-    let mut draft = c.clone();
-    draft.layers = ds.layers;
-    draft.experts = ds.experts;
-    draft.topk = ds.topk;
-    draft.ratios = vec![0; ds.layers];
-    draft.kv_owner = (0..ds.layers).collect();
-    draft.index_source = vec![false; ds.layers];
-    draft.engram = None;
-    draft.candidate = None;
+    let draft = c.draft_config()?;
+    draft.check_pack(cat)?;
     validate_headers(&draft, st, st, false, cat, "mtp", false)?;
     Ok(draft)
 }

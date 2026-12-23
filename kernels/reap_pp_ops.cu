@@ -1,6 +1,7 @@
-// Offline Mistral 5 REAP++. All external matrices are contiguous row-major.
+// Offline REAP++. All external matrices are contiguous row-major.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 static __device__ float e2m1(unsigned q) {
     const float lut[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
@@ -41,6 +42,62 @@ extern "C" __global__ void reap_mxfp4_quant_f32(
     if (err) err[i] = e2m1(code) * scale - v;
 }
 
+static __device__ float reap_e4m3(unsigned code) {
+    unsigned mag = code & 127;
+    if (mag == 127) return 0.f;
+    float x = mag < 8 ? mag / 512.f : __uint_as_float((mag << 20) + (120u << 23));
+    return code & 128 ? -x : x;
+}
+
+static __device__ float reap_ue8(unsigned b) {
+    return b == 0 ? 0x1p-127f : b == 255 ? 0.f : __uint_as_float(b << 23);
+}
+
+extern "C" __global__ void reap_mxfp8_dequant_f32(
+    const uint8_t *codes, const uint8_t *scales, float *out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = reap_e4m3(codes[i]) * reap_ue8(scales[i / 32]);
+}
+
+// Shared exponent floor(log2(amax)) - 8. Round once, including the
+// subnormal-to-normal boundary, and saturate at the last finite code.
+extern "C" __global__ void reap_mxfp8_quant_f32(
+    const float *w, uint8_t *codes, uint8_t *scales, float *err,
+    int *bad, int n, int cols, int col0, int width) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int pos = (i / width) * cols + col0 + i % width;
+    float v = w[pos];
+    if (!isfinite(v)) atomicExch(bad, 1);
+    float amax = fabsf(v);
+    for (int s = 16; s; s >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, s));
+    unsigned exp = max(0, int(__float_as_uint(amax) >> 23) - 8);
+    float scale = reap_ue8(exp);
+    float a = fminf(fabsf(v) / scale, 448.f);
+    unsigned u = __float_as_uint(a);
+    unsigned mag = a < 0x1p-6f ? __float2uint_rn(a * 512.f)
+                              : ((u + 0x7ffffu + ((u >> 20) & 1)) >> 20) - (120u << 3);
+    unsigned code = mag | ((__float_as_uint(v) >> 24) & 128);
+    codes[pos] = code;
+    if (!(i & 31)) scales[pos / 32] = exp;
+    if (err) err[i] = reap_e4m3(code) * scale - v;
+}
+
+extern "C" __global__ void reap_swiglu_weighted_f32(
+    const float *gate, const float *up, const float *g, float *out, int n, int h, float limit) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gf = float(__float2bfloat16_rn(gate[i]));
+    float uf = float(__float2bfloat16_rn(up[i]));
+    if (limit > 0.f) {
+        gf = fminf(gf, limit);
+        uf = fmaxf(-limit, fminf(uf, limit));
+    }
+    float y = (gf * (1.f / (1.f + expf(-gf)))) * uf * g[i / h];
+    out[i] = float(__float2bfloat16_rn(y));
+}
+
 extern "C" __global__ void reap_clamped_relu2_weighted_f32(
     float *x, const float *g, int n, int h, float clamp_scale) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -48,6 +105,16 @@ extern "C" __global__ void reap_clamped_relu2_weighted_f32(
     float c = clamp_scale * tanhf(x[i] / clamp_scale);
     float r = fmaxf(0.f, float(__float2bfloat16_rn(c)));
     x[i] = float(__float2bfloat16_rn(r * r)) * g[i / h];
+}
+
+extern "C" __global__ void reap_situ_weighted_f32(
+    const float *gate, const float *up, const float *g, float *out,
+    int n, int h, float beta, float linear_beta) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = beta * tanhf(gate[i] / beta) * (1.f / (1.f + expf(-gate[i])))
+              * (linear_beta * tanhf(up[i] / linear_beta));
+    out[i] = float(__float2bfloat16_rn(s)) * g[i / h];
 }
 
 extern "C" __global__ void reap_col_l2_norms_f32(

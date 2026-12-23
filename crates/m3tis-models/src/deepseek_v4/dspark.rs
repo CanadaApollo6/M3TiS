@@ -27,6 +27,7 @@ pub(super) struct Dspark {
     pub cfg: DeepseekV4Config,
     pub weights: weights::DraftWeights,
     pub pool: TieredExpertPool,
+    pub expert_inters: Vec<i32>,
     pub resident: bool,
     pub scratch: Scratch,
     pub taps: DeviceBuf,
@@ -46,6 +47,7 @@ impl Dspark {
         cfg: DeepseekV4Config,
         weights: weights::DraftWeights,
         pool: TieredExpertPool,
+        expert_inters: Vec<i32>,
         resident: bool,
         chunk: usize,
     ) -> Result<Self> {
@@ -54,7 +56,7 @@ impl Dspark {
         Ok(Self {
             taps: ctx.alloc_device(2 * chunk * width)?,
             tail: ctx.alloc_device(2 * chunk.min(cfg.window) * width)?,
-            scratch: Scratch::new(ctx, s, &cfg, ds.block_size, 1, &pool)?,
+            scratch: Scratch::new(ctx, s, &cfg, ds.block_size, 1, &pool, &expert_inters)?,
             logits: ctx.alloc_device(ds.block_size * cfg.vocab * 4)?,
             markov: ctx.alloc_device(ds.markov_rank * 2)?,
             bias: ctx.alloc_device(cfg.vocab * 4)?,
@@ -65,6 +67,7 @@ impl Dspark {
             cfg,
             weights,
             pool,
+            expert_inters,
             resident,
         })
     }
