@@ -379,19 +379,19 @@ mod tests {
     #[test]
     fn launcher_pi_setup_opts_applies_served_max_ctx_to_catalog_model() {
         let (opts, model_id) =
-            launcher_pi_setup_opts("inkling-small", 512, "http://127.0.0.1:8080/v1".into());
-        assert_eq!(model_id, "inkling-2-small");
-        assert_eq!(opts.extra_model_id.as_deref(), Some("inkling-2-small"));
+            launcher_pi_setup_opts("inkling2-mini", 512, "http://127.0.0.1:8080/v1".into());
+        assert_eq!(model_id, "inkling-2-mini");
+        assert_eq!(opts.extra_model_id.as_deref(), Some("inkling-2-mini"));
         let json = pi::build_m3tis_provider_json(&opts);
-        let small = json
+        let mini = json
             .get("models")
             .unwrap()
             .as_arr()
             .unwrap()
             .iter()
-            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .find(|m| m.get_str("id") == Some("inkling-2-mini"))
             .unwrap();
-        assert_eq!(small.get_i64("contextWindow"), Some(512));
-        assert_eq!(small.get_i64("maxTokens"), Some(512));
+        assert_eq!(mini.get_i64("contextWindow"), Some(512));
+        assert_eq!(mini.get_i64("maxTokens"), Some(512));
     }
 }

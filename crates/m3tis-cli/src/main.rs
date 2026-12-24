@@ -3774,21 +3774,21 @@ mod tests {
         assert_eq!(def.get_i64("maxTokens"), Some(128));
 
         let (alias_opts, alias_launch_id, _, _, _) =
-            build_pi_setup_opts(&s(&["--model", "inkling-small", "--context", "512", "--max-tokens", "128"]))
+            build_pi_setup_opts(&s(&["--model", "inkling2-mini", "--context", "512", "--max-tokens", "128"]))
                 .unwrap();
-        assert_eq!(alias_launch_id, "inkling-2-small");
-        assert_eq!(alias_opts.extra_model_id.as_deref(), Some("inkling-2-small"));
+        assert_eq!(alias_launch_id, "inkling-2-mini");
+        assert_eq!(alias_opts.extra_model_id.as_deref(), Some("inkling-2-mini"));
         let alias_json = pi::build_m3tis_provider_json(&alias_opts);
-        let small = alias_json
+        let mini = alias_json
             .get("models")
             .unwrap()
             .as_arr()
             .unwrap()
             .iter()
-            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .find(|m| m.get_str("id") == Some("inkling-2-mini"))
             .unwrap();
-        assert_eq!(small.get_i64("contextWindow"), Some(512));
-        assert_eq!(small.get_i64("maxTokens"), Some(128));
+        assert_eq!(mini.get_i64("contextWindow"), Some(512));
+        assert_eq!(mini.get_i64("maxTokens"), Some(128));
 
         assert!(build_pi_setup_opts(&s(&["--context", "oops"])).is_err());
         assert!(build_pi_setup_opts(&s(&["--context", "0"])).is_err());

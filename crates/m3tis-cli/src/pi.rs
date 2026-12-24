@@ -489,7 +489,7 @@ mod tests {
 
     #[test]
     fn active_model_keeps_explicit_limits_within_context() {
-        for id in ["inkling-2-small", "local-checkpoint"] {
+        for id in ["inkling-2-mini", "local-checkpoint"] {
             for (max_tokens, expected) in [(128, 128), (4096, 512)] {
                 let opts = PiSetupOpts {
                     models_json_path: PathBuf::from("/tmp/models.json"),
@@ -667,7 +667,7 @@ mod tests {
         let initial = PiSetupOpts {
             models_json_path: path.clone(),
             base_url: DEFAULT_BASE_URL.into(),
-            extra_model_id: Some("inkling-2-small".into()),
+            extra_model_id: Some("inkling-2-mini".into()),
             context_window: 8_192,
             max_tokens: 2_048,
         };
@@ -676,11 +676,11 @@ mod tests {
         let launch_opts = PiSetupOpts {
             models_json_path: path.clone(),
             base_url: DEFAULT_BASE_URL.into(),
-            extra_model_id: Some("inkling-2-small".into()),
+            extra_model_id: Some("inkling-2-mini".into()),
             context_window: 512,
             max_tokens: 128,
         };
-        sync_pi_launch_models_json(&launch_opts, "inkling-2-small", Some(512), Some(128), false).unwrap();
+        sync_pi_launch_models_json(&launch_opts, "inkling-2-mini", Some(512), Some(128), false).unwrap();
 
         let parsed = parse_json(&fs::read(&path).unwrap()).unwrap();
         let models = parsed
@@ -694,13 +694,13 @@ mod tests {
             .unwrap();
         let small = models
             .iter()
-            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .find(|m| m.get_str("id") == Some("inkling-2-mini"))
             .unwrap();
         assert_eq!(small.get_i64("contextWindow"), Some(512));
         assert_eq!(small.get_i64("maxTokens"), Some(128));
 
         // Lowering context alone must also clamp existing maxTokens to the new context.
-        sync_pi_launch_models_json(&launch_opts, "inkling-2-small", Some(64), None, false).unwrap();
+        sync_pi_launch_models_json(&launch_opts, "inkling-2-mini", Some(64), None, false).unwrap();
         let parsed2 = parse_json(&fs::read(&path).unwrap()).unwrap();
         let small2 = parsed2
             .get("providers")
@@ -712,7 +712,7 @@ mod tests {
             .as_arr()
             .unwrap()
             .iter()
-            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .find(|m| m.get_str("id") == Some("inkling-2-mini"))
             .unwrap();
         assert_eq!(small2.get_i64("contextWindow"), Some(64));
         assert_eq!(small2.get_i64("maxTokens"), Some(64));
@@ -745,13 +745,13 @@ mod tests {
         let launch_opts = PiSetupOpts {
             models_json_path: path.clone(),
             base_url: DEFAULT_BASE_URL.into(),
-            extra_model_id: Some("inkling-2-small".into()),
+            extra_model_id: Some("inkling-2-mini".into()),
             context_window: 512,
             max_tokens: 128,
         };
         let effective_url = sync_pi_launch_models_json(
             &launch_opts,
-            "inkling-2-small",
+            "inkling-2-mini",
             Some(512),
             Some(128),
             false,
@@ -770,7 +770,7 @@ mod tests {
         assert!(models.iter().any(|m| m.get_str("id") == Some("lab-model")));
         let small = models
             .iter()
-            .find(|m| m.get_str("id") == Some("inkling-2-small"))
+            .find(|m| m.get_str("id") == Some("inkling-2-mini"))
             .unwrap();
         assert_eq!(small.get_i64("contextWindow"), Some(512));
         assert_eq!(small.get_i64("maxTokens"), Some(128));
