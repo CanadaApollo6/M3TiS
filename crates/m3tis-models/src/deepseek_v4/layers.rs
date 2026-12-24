@@ -297,9 +297,17 @@ fn view<T: Copy>(b: &DeviceBuf) -> Result<Tensor<'_, T>> {
     Ok(Tensor::new(b)?)
 }
 impl Block<'_> {
-    fn qat(&self, x: &DeviceBuf, n: usize, d: usize) -> Result<()> {
+    fn qat_block(&self, d: usize) -> usize {
         let block = self.c.block[1];
         if block != 0 && d % block == 0 {
+            block
+        } else {
+            0
+        }
+    }
+    fn qat(&self, x: &DeviceBuf, n: usize, d: usize) -> Result<()> {
+        let block = self.qat_block(d);
+        if block != 0 {
             self.k.ops.act_quant_fp8_inplace(
                 self.s,
                 view(x)?,

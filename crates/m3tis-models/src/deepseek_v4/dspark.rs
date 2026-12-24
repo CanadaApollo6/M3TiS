@@ -58,7 +58,7 @@ impl Dspark {
             taps: ctx.alloc_device(2 * chunk * width)?,
             tail: ctx.alloc_device(2 * chunk.min(cfg.window) * width)?,
             scratch: Scratch::new(ctx, s, &cfg, ds.block_size, 1, &pool, &expert_inters)?,
-            wave: layers::WaveIo::new(ctx, &cfg, ds.block_size)?,
+            wave: layers::WaveIo::new(ctx, &cfg, ds.block_size, None)?,
             logits: ctx.alloc_device(ds.block_size * cfg.vocab * 4)?,
             markov: ctx.alloc_device(ds.markov_rank * 2)?,
             bias: ctx.alloc_device(cfg.vocab * 4)?,

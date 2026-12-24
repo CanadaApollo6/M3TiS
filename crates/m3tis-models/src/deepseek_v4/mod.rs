@@ -1,5 +1,6 @@
 //! DeepSeek-V4 and V4.1 single-sequence inference.
 pub mod config;
+mod cpu_mxfp4;
 mod decode_graph;
 mod dspark;
 use crate::vision::{self, EncodedImage, VisionEmbedSpan, VisionSpanKey, VisionSpec};
@@ -13,6 +14,7 @@ mod state;
 mod tests;
 mod weights;
 use self::{
+    cpu_mxfp4::CpuRoute,
     layers::{Kernels, Scratch},
     prefix_cache::PrefixCache,
     state::State,
@@ -290,7 +292,15 @@ impl DeepseekV4Engine {
             &pool,
             &expert_inters,
         )?;
-        let wave = layers::WaveIo::new(ctx, &cfg, chunk_rows)?;
+        let cpu_route = if !all_resident
+            && cfg.pack_kind(&pool.catalog) == config::ExpertKind::Mxfp4
+            && pool.all_experts_resident()
+        {
+            CpuRoute::new(ctx, &cfg, |key| std::env::var(key).ok())?
+        } else {
+            None
+        };
+        let wave = layers::WaveIo::new(ctx, &cfg, chunk_rows, cpu_route)?;
         let prefix_cache = PrefixCache::new(
             opts,
             &raw,

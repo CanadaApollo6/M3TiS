@@ -1364,6 +1364,257 @@ fn compare_calibration(
 
 #[test]
 #[ignore = "requires CUDA"]
+fn gpu_cpu_mxfp4_kernel_ragged_parity() -> Result<()> {
+    use crate::nemotron_h::weights::upload_slice;
+    use m3tis_cache::cpu_mxfp4::{Activation, CpuMxfp4Engine, CpuMxfp4ExpertJob};
+    use m3tis_cuda::deepseek_v4_ops::{DeepseekV4Ops, ExpertKind as Mx, ExpertMatrix};
+    use m3tis_format::exl3_ref::{f32_slice_to_bf16, f32_to_bf16};
+
+    let ctx = CudaContext::new(0)?;
+    let s = ctx.stream()?;
+    let ops = DeepseekV4Ops::load(&ctx)?;
+    let mut cpu = CpuMxfp4Engine::new(4);
+    let (h, inter) = (4096usize, 2304usize);
+    let widths = [32usize, 256, inter];
+    let k = widths.len();
+    let stride = h * inter / 32 * 17;
+    let mut seed = 37u64;
+    let mut byte = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 32) as u8
+    };
+    let host = [(); 3].map(|_| {
+        let mut slab = vec![0u8; k * stride];
+        for (part, width) in slab.chunks_exact_mut(stride).zip(widths) {
+            let n = h * width;
+            for v in &mut part[..n / 2] {
+                *v = byte();
+            }
+            for v in &mut part[n / 2..n / 2 + n / 32] {
+                *v = 118 + byte() % 4;
+            }
+        }
+        slab
+    });
+    let slabs = [
+        upload_slice(&ctx, &s, &host[0])?,
+        upload_slice(&ctx, &s, &host[1])?,
+        upload_slice(&ctx, &s, &host[2])?,
+    ];
+    for rows in [1usize, 8] {
+        let routes = rows * k;
+        let x: Vec<_> = (0..rows * h)
+            .map(|_| f32_to_bf16(byte() as i8 as f32 / 8.))
+            .collect();
+        let weights: Vec<_> = (0..routes).map(|r| (r + 1) as f32 / 29.).collect();
+        let jobs: Vec<_> = widths
+            .iter()
+            .enumerate()
+            .map(|(i, &width)| {
+                let [first, second, down] = host.each_ref().map(|slab| slab[i * stride..].as_ptr());
+                let mut job = CpuMxfp4ExpertJob {
+                    first,
+                    second,
+                    down,
+                    inter: width as u32,
+                    num_rows: rows as u32,
+                    ..Default::default()
+                };
+                for r in 0..rows {
+                    job.row_idx[r] = r as u32;
+                    job.out_slot[r] = (r * k + i) as u32;
+                    job.weight[r] = weights[r * k + i];
+                }
+                job
+            })
+            .collect();
+        let slots = upload_slice(&ctx, &s, &[0i32, 1, 2].repeat(rows))?;
+        let inters = upload_slice(&ctx, &s, &widths.map(|w| w as i32).repeat(rows))?;
+        let gates = upload_slice(&ctx, &s, &weights)?;
+        let matrix = |p: usize, n: usize, cols: usize| {
+            ExpertMatrix::ragged(
+                Tensor::new(&slabs[p])?,
+                Mx::Mxfp4,
+                n as u32,
+                cols as u32,
+                stride,
+                Tensor::new(&inters)?,
+                None,
+            )
+        };
+        let dx = upload_slice(&ctx, &s, &x)?;
+        let mid = ctx.alloc_device(routes * inter * 2)?;
+        let out = ctx.alloc_device(routes * h * 2)?;
+        for block in [0, 32] {
+            if block != 0 {
+                ops.act_quant_fp8_inplace(
+                    &s,
+                    Tensor::new(&dx)?,
+                    rows as u32,
+                    h as u32,
+                    h as u32,
+                    block,
+                )?;
+            }
+            let input = download::<u16>(&s, &dx, rows * h)?;
+            ops.mxfp4_moe_gate_up_swiglu(
+                &s,
+                Tensor::new(&dx)?,
+                matrix(0, inter, h)?,
+                matrix(1, inter, h)?,
+                Tensor::new(&slots)?,
+                Some(Tensor::new(&gates)?),
+                Tensor::new(&mid)?,
+                rows as u32,
+                k as u32,
+                10.,
+            )?;
+            if block != 0 {
+                ops.act_quant_fp8_inplace(
+                    &s,
+                    Tensor::new(&mid)?,
+                    routes as u32,
+                    inter as u32,
+                    inter as u32,
+                    block,
+                )?;
+            }
+            ops.mxfp4_moe_down_reduce(
+                &s,
+                Tensor::new(&mid)?,
+                matrix(2, h, inter)?,
+                Tensor::new(&slots)?,
+                None,
+                Tensor::new(&out)?,
+                routes as u32,
+                1,
+            )?;
+            let gpu = download::<u16>(&s, &out, routes * h)?;
+            let mut dots = vec![f32::NAN; routes * h];
+            let mode = Activation::SwiGlu {
+                limit: 10.,
+                qat_fp8_block: block as usize,
+            };
+            unsafe { cpu.submit_async(&input, h, mode, &jobs, &mut dots) }.wait_async();
+            let mut bf16 = vec![0; dots.len()];
+            f32_slice_to_bf16(&dots, &mut bf16);
+            let expand = |v: &[u16]| {
+                v.iter()
+                    .copied()
+                    .map(vision::bf16_to_f32)
+                    .collect::<Vec<_>>()
+            };
+            for (r, (actual, expected)) in bf16.chunks_exact(h).zip(gpu.chunks_exact(h)).enumerate()
+            {
+                let expected = expand(expected);
+                let peak = expected.iter().map(|v| v.abs()).fold(0f32, f32::max);
+                compare_cosine(
+                    &format!("rows={rows} block={block} route={r}"),
+                    &expand(actual),
+                    &expected,
+                    peak / 64.,
+                    0.99999,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bounded_ragged_pool(
+    ctx: &Arc<CudaContext>,
+    path: &Path,
+    opts: &LoadOptions,
+    cold: usize,
+) -> Result<TieredExpertPool> {
+    let cat = PackCatalog::open(path)?;
+    let hot = cat.max_strides.iter().sum::<usize>();
+    let budget = (m3tis_cache::PF_STAGE_SLOTS + 1) * hot + cold;
+    Ok(TieredExpertPool::open_bounded(
+        ctx,
+        path,
+        budget as f64 / GIB,
+        opts.ram_gib,
+        opts.ram_policy,
+        false,
+        1,
+    )?)
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn gpu_cpu_mxfp4_exclusive_wave_greedy_parity() -> Result<()> {
+    let ctx = CudaContext::new(0)?;
+    let tmp = ragged_fixture(true, false)?;
+    let dir = &tmp.0;
+    let pack = dir.join("experts.m3tis");
+    let draft = dir.join(weights::DSPARK_PACK_NAME);
+    fs::copy(
+        ragged_fixture(true, true)?
+            .0
+            .join(weights::DSPARK_PACK_NAME),
+        &draft,
+    )?;
+    let opts = LoadOptions {
+        max_chunk_rows: 9,
+        prefill_batch: 9,
+        ..ragged_options()
+    };
+    let run = |flag: &str| -> Result<(Vec<i32>, PoolStats)> {
+        let mut engine = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+        let small = engine.pool.catalog.entries[1].total_disk_bytes();
+        engine.pool = bounded_ragged_pool(&ctx, &pack, &opts, 2 * small)?;
+        engine.all_resident = false;
+        engine.pool.prewarm_vram_raw(&engine.stream, true, true)?;
+        assert!(engine.pool.all_experts_resident());
+        assert_eq!(engine.pool.vram_hot_cold_slots(), (1, 2));
+        // Use a local environment lookup so CUDA worker threads never see a process-wide change.
+        let wave = engine.wave.as_mut().unwrap();
+        wave.cpu_route = CpuRoute::new(&ctx, &engine.cfg, |key| match key {
+            "M3TIS_CPU_MXFP4" => Some(flag.to_owned()),
+            "M3TIS_CPU_MXFP4_MAX_ROWS" => Some("8".into()),
+            _ => None,
+        })?;
+        assert_eq!(wave.cpu_route.is_some(), flag == "1");
+        let d = engine.dspark.as_mut().unwrap();
+        d.pool = bounded_ragged_pool(&ctx, &draft, &opts, 0)?;
+        d.resident = false;
+        d.pool.prewarm_vram_raw(&engine.stream, true, true)?;
+        assert!(d.pool.all_experts_resident());
+        assert!(d.wave.as_ref().unwrap().cpu_route.is_none());
+        d.pool.stats = PoolStats::default();
+
+        engine.reset_pool_stats();
+        engine.forward_logits(&[3; 9])?;
+        assert_eq!(engine.pool_stats().cpu_hits, 0);
+        engine.reset_pool_stats();
+        let mut tokens = vec![argmax(&engine.forward_logits(&[3, 4, 5, 6, 7, 8, 9, 10])?)];
+        assert_eq!(engine.pool_stats().cpu_hits, u64::from(flag == "1"));
+        for _ in 0..4 {
+            engine.ingest(&[*tokens.last().unwrap()])?;
+            tokens.push(argmax(&engine.last_logits_host()?));
+        }
+        let stats = engine.pool_stats();
+        assert_eq!(stats.disk_misses, 0);
+        assert_eq!(stats.cpu_hits, if flag == "1" { 5 } else { 0 });
+        assert_eq!(stats.ram_hits + stats.cpu_hits, 5);
+        assert_eq!(stats.vram_misses, stats.ram_hits);
+        tokens.extend(engine.draft_trace(8)?.0);
+        let draft_stats = engine.dspark.as_ref().unwrap().pool.stats;
+        assert_eq!((draft_stats.cpu_hits, draft_stats.disk_misses), (0, 0));
+        assert!(draft_stats.ram_hits > 0);
+        Ok((tokens, stats))
+    };
+    let (gpu, baseline) = run("0")?;
+    let (hybrid, stats) = run("1")?;
+    assert_eq!(gpu, hybrid);
+    assert!(stats.ram_to_vram_bytes < baseline.ram_to_vram_bytes);
+    assert_eq!(stats.ram_to_vram_bytes, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
 fn gpu_exclusive_wave_ragged_decode_and_verify() -> Result<()> {
     let ctx = CudaContext::new(0)?;
     let opts = LoadOptions {
@@ -1403,32 +1654,18 @@ fn gpu_exclusive_wave_ragged_decode_and_verify() -> Result<()> {
         let draft_logits = bits(resident.draft_trace(8)?.1);
         drop(resident);
 
-        let bounded = |path: &Path, cold: usize| -> Result<TieredExpertPool> {
-            let cat = PackCatalog::open(path)?;
-            let hot = cat.max_strides.iter().sum::<usize>();
-            let budget = (m3tis_cache::PF_STAGE_SLOTS + 1) * hot + cold;
-            Ok(TieredExpertPool::open_bounded(
-                &ctx,
-                path,
-                budget as f64 / GIB,
-                opts.ram_gib,
-                opts.ram_policy,
-                false,
-                1,
-            )?)
-        };
         let mut engine = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
         engine.cfg.eos_tokens.clear();
         // Both small experts and one large expert fit. One layer must mix tiers.
         let small = engine.pool.catalog.entries[1].total_disk_bytes();
-        engine.pool = bounded(&pack, 2 * small)?;
+        engine.pool = bounded_ragged_pool(&ctx, &pack, &opts, 2 * small)?;
         engine.all_resident = false;
         engine.pool.prewarm_vram_raw(&engine.stream, true, true)?;
         assert_eq!(engine.pool.vram_hot_cold_slots(), (1, 2));
         assert!(engine.pool.all_experts_resident());
         let uploaded = engine.pool.catalog.max_strides.iter().sum::<usize>() as u64;
         let d = engine.dspark.as_mut().unwrap();
-        d.pool = bounded(&draft, 0)?;
+        d.pool = bounded_ragged_pool(&ctx, &draft, &opts, 0)?;
         d.resident = false;
         d.pool.prewarm_vram_raw(&engine.stream, true, true)?;
         assert!(d.pool.all_experts_resident());

@@ -3310,6 +3310,11 @@ impl TieredExpertPool {
         self.vram_cache.capacity()
     }
 
+    /// Bytes in the three sector-aligned components staged for one expert.
+    pub fn expert_aligned_bytes(&self, key: usize) -> usize {
+        self.catalog.entries[key].total_disk_bytes()
+    }
+
     /// Return zero-copy pinned-RAM pointers `([gate, up, down], [k2_g, k2_u, k2_d])` if `key` is
     /// currently ready in Tier-2 Pinned RAM (used by Hybrid CPU-GPU EXL3 execution!).
     #[inline]

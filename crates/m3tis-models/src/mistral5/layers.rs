@@ -2622,6 +2622,7 @@ impl Mistral5Engine {
             let (_vram_hits, ram_misses) =
                 self.pool.prepare_exclusive_demand_raw(&self.stream, &keys)?;
             let res = (|| -> Result<bool> {
+                let mut promoted_bytes = 0;
                 let mut stream_keys = if ram_misses.is_empty() {
                     Vec::new()
                 } else if !can_promote {
@@ -2635,7 +2636,13 @@ impl Mistral5Engine {
                         .pool
                         .finish_exclusive_promote_raw(&self.stream, &ram_misses, 2, 2)
                     {
-                        Ok((_promoted, stream)) => stream,
+                        Ok((promoted, stream)) => {
+                            promoted_bytes = promoted
+                                .iter()
+                                .map(|&key| self.pool.expert_aligned_bytes(key))
+                                .sum();
+                            stream
+                        }
                         Err(e) => {
                             self.all_experts_in_vram_plus_ram = false;
                             return Err(e);
@@ -2645,7 +2652,8 @@ impl Mistral5Engine {
                 let mut cpu_jobs = Vec::new();
                 if !stream_keys.is_empty() && self.use_cpu_mxfp4(decode, rows) {
                     cpu_jobs = self.cpu_route.as_ref().unwrap().partition(
-                        &mut self.pool, &mut stream_keys, base, &tags_owned, &self.expert_half_ns, topk,
+                        &mut self.pool, &mut stream_keys, promoted_bytes, base, &tags_owned,
+                        &self.expert_half_ns, topk,
                     );
                 }
                 // Staging below reads only the remaining stream_keys; the Batch guard joins

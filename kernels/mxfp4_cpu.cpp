@@ -22,17 +22,18 @@ struct Job {
     const uint8_t *first, *second, *down;
     uint32_t inter, rows;
     uint32_t row_idx[8], out_slot[8];
+    float weight[8];
 };
 
 // All 2*E2M1 integers have zero low byte in binary16. Shuffle their high
 // bytes so two unpacks and F16C yield sixteen exact floats, including -0 -> 0.
+alignas(16) constexpr int8_t e2m1[] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 constexpr auto make_lut() {
-    constexpr int values[] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     std::array<uint8_t, 16> hi{};
     for (int i = 0; i < 16; ++i) {
-        if (!values[i])
+        if (!e2m1[i])
             continue;
-        auto bits = std::bit_cast<uint32_t>(float(values[i]));
+        auto bits = std::bit_cast<uint32_t>(float(e2m1[i]));
         hi[i] = ((bits >> 24) & 128) | (((bits >> 13) - (112 << 10)) >> 8 & 127);
     }
     return hi;
@@ -47,6 +48,15 @@ constexpr auto make_scales() {
 }
 constexpr auto scales = make_scales();
 
+constexpr auto make_ds_scales() {
+    std::array<float, 256> s = make_scales();
+    // DeepSeek UE8M0 special values: e=0 -> 2^-127 (halved to 2^-128 for 2*E2M1), e=255 -> 0.
+    s[0] = 0x1p-128f;
+    s[255] = 0.f;
+    return s;
+}
+constexpr auto ds_scales = make_ds_scales();
+
 inline float sum8(__m256 x) {
     auto v = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
     v = _mm_add_ps(v, _mm_movehl_ps(v, v));
@@ -55,11 +65,12 @@ inline float sum8(__m256 x) {
 
 // Four sequential row streams share the same 32 inputs. Even columns
 // precede odd columns within each block in our private FP32 intermediate.
-template <class T>
+template <class T, bool DsScale = false>
 inline void dot4(const T* x, const uint8_t* slab, size_t n, size_t k, size_t row, float* dst) {
     const auto table = _mm_load_si128(reinterpret_cast<const __m128i*>(lut.data()));
     const auto mask = _mm_set1_epi8(15);
     const auto zero = _mm_setzero_si128();
+    const auto& scale_lut = DsScale ? ds_scales : scales;
     const auto* data = slab + row * (k / 2);
     const auto* scale = slab + n * (k / 2) + row * (k / 32);
     __m256 sums[4] = {};
@@ -87,7 +98,7 @@ inline void dot4(const T* x, const uint8_t* slab, size_t n, size_t k, size_t row
             a = _mm256_fmadd_ps(x1, _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, lo)), a);
             a = _mm256_fmadd_ps(x2, _mm256_cvtph_ps(_mm_unpacklo_epi8(zero, hi)), a);
             a = _mm256_fmadd_ps(x3, _mm256_cvtph_ps(_mm_unpackhi_epi8(zero, hi)), a);
-            auto s = _mm256_set1_ps(scales[scale[r * (k / 32) + c / 32]]);
+            auto s = _mm256_set1_ps(scale_lut[scale[r * (k / 32) + c / 32]]);
             sums[r] = _mm256_fmadd_ps(a, s, sums[r]);
         }
     }
@@ -100,27 +111,55 @@ inline float bf16(float x) {
     return std::bit_cast<float>((b + 0x7fff + ((b >> 16) & 1)) & 0xffff0000);
 }
 
-void first_tile(const Job& j, const uint16_t* x, size_t lat, size_t start, bool swiglu, float clamp,
-                float* mid) {
-    for (size_t i = start; i < start + 32; i += 4) {
+void qat_fp8(float* block, size_t count) {
+    float peak = 1e-4f;
+    for (size_t i = 0; i < count; ++i)
+        peak = std::fmax(peak, std::fabs(block[i]));
+    auto bits = std::bit_cast<uint32_t>(peak / 448.f);
+    float s = std::bit_cast<float>((bits + 0x7fffffu) & 0x7f800000u);
+    for (size_t i = 0; i < count; ++i) {
+        float x = block[i] / s;
+        float a = std::fmin(std::fabs(x), 448.f);
+        auto u = std::bit_cast<uint32_t>(a);
+        float v = a < 0x1p-6f ? std::nearbyint(a * 512.f) / 512.f
+                              : std::bit_cast<float>((u + 0x7ffffu + ((u >> 20) & 1)) & 0xfff00000u);
+        block[i] = bf16(std::copysign(v, x) * s);
+    }
+}
+
+void swiglu_tile(const Job& j, const uint16_t* x, size_t lat, size_t start, float limit, float weight,
+                 size_t qat_block, float* mid) {
+    for (size_t i = start; i < start + std::max<size_t>(32, qat_block); i += 4) {
         float a[4], b[4];
-        if (swiglu) {
-            dot4(x, j.first, j.inter, lat, i, a);
-            dot4(x, j.second, j.inter, lat, i, b);
-        } else {
-            const size_t half = j.inter / 2;
-            dot4(x, i < half ? j.first : j.second, half, lat, i < half ? i : i - half, a);
-        }
+        dot4<uint16_t, true>(x, j.first, j.inter, lat, i, a);
+        dot4<uint16_t, true>(x, j.second, j.inter, lat, i, b);
         for (int t = 0; t < 4; ++t) {
-            float act;
-            if (swiglu) {
-                act = (a[t] / (1.f + std::exp(-a[t]))) * b[t];
-            } else {
-                // clamped_relu2_bf16_val in mistral5_ops.cu rounds twice.
-                float v = a[t] > 0.f ? bf16(clamp * std::tanh(a[t] / clamp)) : 0.f;
-                act = bf16(v * v);
+            float g = bf16(a[t]), u = bf16(b[t]);
+            if (limit > 0) {
+                g = std::fmin(g, limit);
+                u = std::fmax(-limit, std::fmin(u, limit));
             }
-            mid[start + (i + t - start) / 2 + (t & 1) * 16] = act;
+            float sigmoid = 1.f / (1.f + std::exp(-g));
+            // Even/odd packing stays within each 32-column block (and any QAT block >= 32).
+            size_t col = i + t;
+            size_t blk = col & ~size_t(31);
+            size_t off = col & 31;
+            mid[blk + (off >> 1) + ((off & 1) << 4)] = bf16((g * sigmoid) * u * weight);
+        }
+    }
+    if (qat_block)
+        qat_fp8(mid + start, qat_block);
+}
+
+void first_tile(const Job& j, const uint16_t* x, size_t lat, size_t start, float clamp, float* mid) {
+    for (size_t i = start; i < start + 32; i += 4) {
+        float a[4];
+        const size_t half = j.inter / 2;
+        dot4(x, i < half ? j.first : j.second, half, lat, i < half ? i : i - half, a);
+        for (int t = 0; t < 4; ++t) {
+            // clamped_relu2_bf16_val in mistral5_ops.cu rounds twice.
+            float v = a[t] > 0.f ? bf16(clamp * std::tanh(a[t] / clamp)) : 0.f;
+            mid[start + (i + t - start) / 2 + (t & 1) * 16] = bf16(v * v);
         }
     }
 }
@@ -167,6 +206,7 @@ class Pool {
     size_t lat, num_jobs;
     bool swiglu;
     float clamp;
+    size_t qat_block, tile_width;
     struct Offset {
         size_t tiles, rows;
     };
@@ -178,11 +218,11 @@ class Pool {
         offsets.resize(num_jobs + 1);
         offsets[0] = {};
         for (size_t i = 0; i < num_jobs; ++i) {
-            offsets[i + 1] = {offsets[i].tiles + size_t(jobs[i].rows) * (jobs[i].inter / 32),
+            offsets[i + 1] = {offsets[i].tiles + size_t(jobs[i].rows) * (jobs[i].inter / tile_width),
                               offsets[i].rows + jobs[i].rows};
         }
-        if (size_t need = offsets.back().tiles * 32; need > capacity) {
-            // Each 32-float tile owns two whole cache lines.
+        if (size_t need = offsets.back().tiles * tile_width; need > capacity) {
+            // Each tile owns a whole QAT block and complete cache lines.
             mid.reset(static_cast<float*>(std::aligned_alloc(64, need * sizeof(float))));
             if (!mid) std::abort();
             capacity = need;
@@ -200,10 +240,14 @@ class Pool {
             while (tile >= offsets[index + 1].tiles)
                 ++index;
             const Job& j = jobs[index];
-            const size_t pos = (tile - offsets[index].tiles) * 32;
+            const size_t pos = (tile - offsets[index].tiles) * tile_width;
             const size_t r = pos / j.inter;
-            first_tile(j, input + j.row_idx[r] * lat, lat, pos % j.inter, swiglu, clamp,
-                       mid.get() + offsets[index].tiles * 32 + r * j.inter);
+            auto* out = mid.get() + offsets[index].tiles * tile_width + r * j.inter;
+            auto* x = input + j.row_idx[r] * lat;
+            if (swiglu)
+                swiglu_tile(j, x, lat, pos % j.inter, clamp, j.weight[r], qat_block, out);
+            else
+                first_tile(j, x, lat, pos % j.inter, clamp, out);
         } else {
             const auto pos = offsets.back().rows * lat - ticket * 32;
             const auto row = pos / lat;
@@ -212,10 +256,14 @@ class Pool {
                 ++index;
             const Job& j = jobs[index];
             const auto r = row - offsets[index].rows;
-            const float* act = mid.get() + offsets[index].tiles * 32 + r * j.inter;
+            const float* act = mid.get() + offsets[index].tiles * tile_width + r * j.inter;
             float* dst = output + j.out_slot[r] * lat;
-            for (size_t i = pos % lat; i < pos % lat + 32; i += 4)
-                dot4(act, j.down, lat, j.inter, i, dst + i);
+            for (size_t i = pos % lat; i < pos % lat + 32; i += 4) {
+                if (swiglu)
+                    dot4<float, true>(act, j.down, lat, j.inter, i, dst + i);
+                else
+                    dot4(act, j.down, lat, j.inter, i, dst + i);
+            }
         }
         if (remaining.value.fetch_sub(1, std::memory_order_acq_rel) != 1)
             return;
@@ -291,8 +339,8 @@ class Pool {
         done.value.wait(0);
     }
 
-    void submit(const uint16_t* x, size_t width, bool gated, float limit, const Job* list, size_t count,
-                float* out) {
+    void submit(const uint16_t* x, size_t width, bool gated, float limit, size_t block,
+                const Job* list, size_t count, float* out) {
         wait();
         if (!count)
             return;
@@ -302,6 +350,8 @@ class Pool {
         lat = width;
         swiglu = gated;
         clamp = limit;
+        qat_block = block;
+        tile_width = std::max<size_t>(32, block);
         num_jobs = count;
         done.value.store(0, std::memory_order_relaxed);
         // A worker builds the ragged tile offsets, grows scratch and wakes peers.
@@ -332,9 +382,9 @@ size_t m3tis_cpu_mxfp4_threads(const Pool* p) {
 void m3tis_cpu_mxfp4_destroy(Pool* p) {
     delete p;
 }
-void m3tis_cpu_mxfp4_submit(Pool* p, const uint16_t* x, size_t lat, bool swiglu, float clamp, const Job* jobs,
-                            size_t count, float* out) {
-    p->submit(x, lat, swiglu, clamp, jobs, count, out);
+void m3tis_cpu_mxfp4_submit(Pool* p, const uint16_t* x, size_t lat, bool swiglu, float clamp, size_t block,
+                            const Job* jobs, size_t count, float* out) {
+    p->submit(x, lat, swiglu, clamp, block, jobs, count, out);
 }
 void m3tis_cpu_mxfp4_wait(Pool* p) {
     p->wait();
