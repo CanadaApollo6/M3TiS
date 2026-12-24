@@ -271,7 +271,7 @@ fn batches_do_not_depend_on_scheduling() {
         let mut engine = CpuMul1Engine::new(threads);
         assert!(run(&mut engine, &[]).iter().all(|&v| f32::from_bits(v).is_nan()));
         for round in 0..200 {
-            // The workers stop spinning after well under a millisecond.
+            // Long enough that all workers sleep.
             if round % 20 == 0 {
                 std::thread::sleep(Duration::from_millis(3));
             }
@@ -297,6 +297,7 @@ fn settings_choose_the_policy() {
     };
     let (policy, engine) = with(&[]).unwrap();
     assert_eq!(policy, Policy::default());
+    assert!(policy.adaptive);
     assert!((1..=6).contains(&engine.num_threads()));
     assert!(with(&[("M3TIS_CPU_MUL1", "0")]).is_none());
     assert!(with(&[("M3TIS_CPU_MUL1_SHARE", "0")]).is_none());
@@ -308,10 +309,105 @@ fn settings_choose_the_policy() {
     ])
     .unwrap();
     assert_eq!((policy.share, policy.min_misses, engine.num_threads()), (0.25, 7, 2));
+    assert!(!policy.adaptive, "the guard may not change a share the user chose");
     // Nonsense falls back to the defaults, and a share is a fraction.
     let (policy, _) = with(&[("M3TIS_CPU_MUL1_SHARE", "nan"), ("M3TIS_CPU_MUL1_MIN_MISSES", "-3")]).unwrap();
     assert_eq!(policy, Policy::default());
     assert_eq!(with(&[("M3TIS_CPU_MUL1_SHARE", "3")]).unwrap().0.share, 1.);
+}
+
+/// Microseconds PCIe needs for one of Ornith's experts.
+const EXPERT_US: f64 = 165.;
+const EXPERT: usize = (EXPERT_US * Guard::PCIE_BYTES_PER_US) as usize;
+
+/// Runs `layers` layers of `misses` experts each. `idle` is how long the GPU waits for a CPU that takes
+/// the given number of them. Returns the time saved and the time idled, in microseconds.
+fn guarded(guard: &mut Guard, layers: usize, misses: usize, mut idle: impl FnMut(usize) -> f64) -> (f64, f64) {
+    let (mut saved, mut idled) = (0., 0.);
+    for _ in 0..layers {
+        let cpu = (guard.share() * misses as f64) as usize;
+        if cpu == 0 {
+            guard.rested();
+            continue;
+        }
+        let us = idle(cpu);
+        guard.ran(cpu * EXPERT, us);
+        (saved, idled) = (saved + cpu as f64 * EXPERT_US, idled + us);
+    }
+    (saved, idled)
+}
+
+#[test]
+fn guard_keeps_the_full_share_on_a_quiet_machine() {
+    let mut guard = Guard::new(Policy::default());
+    // Now and then both sides miss each other by a little, and once the scheduler takes a core away.
+    let mut layer = 0;
+    guarded(&mut guard, 10_000, 8, |_| {
+        layer += 1;
+        [0., 20., 0., 60.][layer % 4]
+    });
+    assert_eq!(guard.share(), Policy::default().share);
+    guard.ran(3 * EXPERT, 2000.);
+    assert!(guard.share() > 0.2, "one stall must not stop the CPU");
+    guarded(&mut guard, 2000, 8, |_| 0.);
+    assert_eq!(guard.share(), Policy::default().share);
+}
+
+#[test]
+fn guard_stops_a_cpu_that_holds_up_the_gpu_and_tries_again_later() {
+    let mut guard = Guard::new(Policy::default());
+    guarded(&mut guard, 30, 8, |_| 1000.);
+    assert!(guard.share() * 8. < 1., "it still gets an expert");
+    // It stays off but for a rare try: 3 us of idling per layer.
+    let layers = 100_000;
+    let (saved, idled) = guarded(&mut guard, layers, 8, |_| 1000.);
+    assert!(idled > 0., "it never tried again");
+    assert!(idled < saved / 8. + 3.1 * layers as f64, "idled {idled} us for {saved} us");
+    // The other programs stop. Back at the full share within the documented floor's worth of layers.
+    guarded(&mut guard, 6000, 8, |_| 0.);
+    assert_eq!(guard.share(), Policy::default().share);
+}
+
+/// A CPU that keeps up with some experts but not with the full share gets those it keeps up with.
+#[test]
+fn guard_settles_on_the_share_a_half_busy_machine_can_take() {
+    let mut guard = Guard::new(Policy::default());
+    let (saved, idled) = guarded(&mut guard, 20_000, 10, |cpu| if cpu > 2 { 500. } else { 0. });
+    let per_layer = saved / EXPERT_US / 20_000.;
+    assert!((1.9..2.4).contains(&per_layer), "{per_layer} experts per layer");
+    assert!(idled < saved / 6., "idled {idled} us for {saved} us");
+}
+
+/// The bound in [`Guard`]'s documentation, for a machine that changes its mind at random.
+#[test]
+fn guard_bounds_the_loss() {
+    let mut rng = Rng(0xa409_3822);
+    for run in 0..200 {
+        let mut guard = Guard::new(Policy::default());
+        let (mut saved, mut idled, mut layers) = (0., 0., 0);
+        let worst = 200. + 20. * run as f64;
+        for _ in 0..rng.next() % 40 {
+            let (n, misses) = (rng.next() as usize % 400, 3 + rng.next() as usize % 10);
+            let busy = rng.next() as f64 / 4294967296.;
+            let (s, i) = guarded(&mut guard, n, misses, |_| {
+                if (rng.next() as f64) < busy * 4294967296. { worst * rng.next() as f64 / 4294967296. } else { 0. }
+            });
+            (saved, idled, layers) = (saved + s, idled + i, layers + n);
+        }
+        let once = 2. * Policy::default().share / Guard::DEBIT;
+        assert!(idled <= saved / 8. + 3. * layers as f64 + once, "run {run}: idled {idled} us, saved {saved} us");
+    }
+}
+
+#[test]
+fn guard_leaves_a_chosen_share_alone() {
+    let mut guard = Guard::new(Policy { share: 0.3, adaptive: false, ..Policy::default() });
+    for _ in 0..1000 {
+        guard.ran(EXPERT, 5000.);
+        assert_eq!(guard.share(), 0.3);
+        guard.rested();
+        assert_eq!(guard.share(), 0.3);
+    }
 }
 
 /// CPUs in a sysfs or procfs list such as `0-3,8`.
@@ -366,7 +462,11 @@ fn workers_stay_on_performance_cores() {
     for threads in [0, 5, 64] {
         let cpus = pinned(threads);
         println!("{threads} asked: workers on {cpus:?}, P-cores {fast:?}");
-        assert!(cpus.iter().all(|c| c.len() == 1 && fast.contains(&c[0])));
+        for worker in &cpus {
+            assert!(worker.iter().all(|c| fast.contains(c)), "a worker may run on an E-core");
+            let siblings = fast.iter().filter(|&&c| core(c) == core(worker[0]));
+            assert!(worker.iter().eq(siblings), "a worker needs both threads of one core");
+        }
         let mut cores: Vec<_> = cpus.iter().map(|c| core(c[0])).collect();
         cores.sort();
         cores.dedup();

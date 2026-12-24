@@ -37,7 +37,7 @@ use crate::weight_cache::{
     compute_weight_fingerprint, is_cache_data_error, PinnedUploader, WeightCacheReader,
     WeightCacheStore, WeightCacheWriter, WeightEntryKind,
 };
-use m3tis_cache::cpu_mul1::{Batch, CpuMul1Engine, CpuMul1Job, Policy, MAX_JOBS};
+use m3tis_cache::cpu_mul1::{Batch, CpuMul1Engine, CpuMul1Job, Guard, MAX_JOBS};
 use m3tis_cache::cpu_mxfp4::Miss;
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
 use m3tis_cache::{PoolStats, TieredExpertPool, PF_RING_BUFS, PF_WAVE_SLOTS};
@@ -53,7 +53,9 @@ use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, M1F
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
-use m3tis_cuda::{CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, PinnedHostBuf, RouterRemapKernels, Stream};
+use m3tis_cuda::{
+    CuDevicePtr, CudaContext, CudaGraphExec, DeviceBuf, Event, PinnedHostBuf, RouterRemapKernels, Stream,
+};
 use m3tis_format::ark_gdn::ArkGdnAdapter;
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::image::DecodedImage;
@@ -3952,13 +3954,16 @@ impl WaveLauncher<'_> {
 /// The part of a multi-row wave's RAM misses that P-cores compute where they lie, instead of
 /// bringing them over PCIe ([`m3tis_cache::cpu_mul1`]).
 struct CpuMul1Route {
-    policy: Policy,
+    guard: Guard,
     engine: CpuMul1Engine,
     x: PinnedHostBuf,      // [VERIFY_MAX_ROWS, D] bf16, the layer's expert input
     slot_y: PinnedHostBuf, // [VERIFY_MAX_ROWS * top_k, D] f32, one row per pick like the GPU's
     // The tables of the wave that sums the layer's picks.
     mapped: PinnedHostBuf, // [VERIFY_MAX_ROWS, top_k] i32
     wts: PinnedHostBuf,    // [VERIFY_MAX_ROWS, top_k] f32
+    // When the GPU had nothing left to do but wait for the CPU, and when it could go on.
+    gpu_idle: [Event; 2],
+    timed_bytes: Option<usize>, // the CPU's experts in the layer `gpu_idle` last timed, until read
 }
 
 impl CpuMul1Route {
@@ -3975,27 +3980,39 @@ impl CpuMul1Route {
         };
         let (d, picks) = (cfg.hidden_size, VERIFY_MAX_ROWS * cfg.num_experts_per_tok);
         Ok(Some(Self {
-            policy,
+            guard: Guard::new(policy),
             engine,
             x: ctx.alloc_pinned(VERIFY_MAX_ROWS * d * 2)?,
             slot_y: ctx.alloc_pinned(picks * d * 4)?,
             mapped: ctx.alloc_pinned(picks * 4)?,
             wts: ctx.alloc_pinned(picks * 4)?,
+            gpu_idle: [ctx.timing_event()?, ctx.timing_event()?],
+            timed_bytes: None,
         }))
     }
 
-    /// Move the CPU's share of `streamed` into jobs, experts with the fewest rows first.
+    /// Move the CPU's share of `streamed` into jobs, experts with the fewest rows first. The compute
+    /// stream must have completed the last layer.
     fn take_share(
-        &self,
+        &mut self,
         mr: &MoeRuntime,
         streamed: &mut Vec<usize>,
         promoted: &[usize],
         layer_base: usize,
         split: &SplitPicks,
         top_k: usize,
-    ) -> Vec<CpuMul1Job> {
-        if streamed.len() + promoted.len() < self.policy.min_misses {
-            return Vec::new();
+    ) -> Result<Vec<CpuMul1Job>, m3tis_cuda::CudaError> {
+        // The guard only moves in here, so this is also whether the layer's input was downloaded.
+        let has_input = self.guard.share() > 0.0;
+        if let Some(bytes) = self.timed_bytes.take() {
+            self.guard.ran(bytes, self.gpu_idle[0].us_until(&self.gpu_idle[1])?);
+        }
+        if streamed.len() + promoted.len() < self.guard.policy().min_misses {
+            return Ok(Vec::new());
+        }
+        if !has_input || self.guard.share() == 0.0 {
+            self.guard.rested();
+            return Ok(Vec::new());
         }
         let bytes = |&key: &usize| mr.pool.expert_aligned_bytes(key);
         let mut misses: Vec<Miss> = streamed
@@ -4006,7 +4023,7 @@ impl CpuMul1Route {
                 Miss { key, rows: if fits { rows } else { usize::MAX }, bytes: bytes(&key) }
             })
             .collect();
-        let selected = self.policy.budget().select(&mut misses, promoted.iter().map(bytes).sum());
+        let selected = self.guard.budget().select(&mut misses, promoted.iter().map(bytes).sum());
         let mut jobs = Vec::with_capacity(selected.len());
         streamed.retain(|&key| {
             if jobs.len() == MAX_JOBS || !selected.contains(&key) {
@@ -4019,18 +4036,22 @@ impl CpuMul1Route {
             jobs.push(job);
             false
         });
-        jobs
+        if jobs.is_empty() {
+            self.guard.rested();
+        }
+        Ok(jobs)
     }
 
     /// # Safety
     /// The RAM slots of the jobs' experts must not change until the batch joins.
-    unsafe fn submit<'a>(&'a mut self, jobs: &'a [CpuMul1Job], cfg: &Qwen35MoeConfig, rows: usize) -> Batch<'a> {
+    unsafe fn submit<'a>(&'a mut self, jobs: &'a [CpuMul1Job], cfg: &Qwen35MoeConfig, rows: usize) -> CpuWave<'a> {
         let d = cfg.hidden_size;
-        unsafe {
+        let batch = unsafe {
             // The route readback that chose these experts also completed the download of `x`.
             let x = std::slice::from_raw_parts(self.x.as_ptr().cast(), rows * d);
             self.engine.submit_async(x, d, cfg.moe_intermediate_size, 0.0, jobs, self.slot_y.as_f32_mut())
-        }
+        };
+        CpuWave { batch, gpu_idle: &self.gpu_idle }
     }
 
     /// Copy the joined jobs' outputs into the GPU's `slot_y`. Neighbouring picks share one copy.
@@ -4042,6 +4063,22 @@ impl CpuMul1Route {
             unsafe { stream.htod_async(slot_y + off as u64, self.slot_y.as_ptr().add(off), run.len() * d * 4)? };
         }
         Ok(())
+    }
+}
+
+/// A layer's experts on the CPU. Dropping it joins the workers too.
+struct CpuWave<'a> {
+    batch: Batch<'a>,
+    gpu_idle: &'a [Event; 2],
+}
+
+impl CpuWave<'_> {
+    /// Wait for the CPU. All other work of the layer must be queued on `stream`, so the GPU has nothing
+    /// to do between the two events unless the CPU finishes first.
+    fn join(self, stream: &Stream) -> Result<(), m3tis_cuda::CudaError> {
+        self.gpu_idle[0].record(stream)?;
+        drop(self.batch);
+        self.gpu_idle[1].record(stream)
     }
 }
 
@@ -6853,7 +6890,7 @@ impl Qwen35MoeModel {
         let copies_first =
             self.copies_first && vram_hits.len() < HITS_PER_COPY * ram_misses.len();
         let mut cpu_jobs = Vec::new();
-        let mut cpu_batch = None;
+        let mut cpu_wave = None;
         let queued = if copies_first {
             // The route readback drained the last layer, so its copies are done and this is free.
             mr.pool.pf_sync_copies()?;
@@ -6864,11 +6901,11 @@ impl Qwen35MoeModel {
                 let ms = st.moe.as_mut().unwrap();
                 let split =
                     SplitPicks::new(&ms.h_picks.as_i32_mut()[..p_cnt], &ms.h_wts.as_f32_mut()[..p_cnt], e_cnt);
-                cpu_jobs = cpu.take_share(mr, &mut streamed, &promoted, layer_base, &split, top_k);
+                cpu_jobs = cpu.take_share(mr, &mut streamed, &promoted, layer_base, &split, top_k)?;
                 if !cpu_jobs.is_empty() {
                     // The RAM slots stay put: the next swap comes after the batch joins, at the
                     // latest when this function returns.
-                    cpu_batch = Some(unsafe { cpu.submit(&cpu_jobs, &self.cfg, m) });
+                    cpu_wave = Some(unsafe { cpu.submit(&cpu_jobs, &self.cfg, m) });
                 }
             }
             for (buf, keys) in streamed.chunks(PF_WAVE_SLOTS).take(PF_RING_BUFS).enumerate() {
@@ -6899,7 +6936,7 @@ impl Qwen35MoeModel {
         let mut split = SplitPicks::new(picks, &ms.h_wts.as_f32_mut()[..p_cnt], e_cnt);
         cpu_jobs.iter().flat_map(|j| j.out_slots()).for_each(|&p| split.ran[p as usize] = true);
         // The CPU's outputs come last, so then no GPU wave is the one that sums.
-        let gpu_sums = cpu_batch.is_none();
+        let gpu_sums = cpu_wave.is_none();
         let skip_v = vram_slots as i32;
         let mut has_run = false;
         if !vram_hits.is_empty() {
@@ -6972,8 +7009,10 @@ impl Qwen35MoeModel {
                 }
             }
         }
-        drop(cpu_batch); // Joins the CPU workers.
+        cpu_wave.map(|wave| wave.join(&self.compute_stream)).transpose()?;
         if let Some(cpu) = cpu.filter(|_| !gpu_sums) {
+            let inter = self.cfg.moe_intermediate_size;
+            cpu.timed_bytes = Some(cpu_jobs.iter().map(|j| j.weight_bytes(d, inter)).sum());
             cpu.upload(&self.compute_stream, ms.exl3_sc.slot_y.ptr(), d, &cpu_jobs)?;
             let (map, wts) = (&mut cpu.mapped.as_i32_mut()[..p_cnt], &mut cpu.wts.as_f32_mut()[..p_cnt]);
             split.fill(WaveOut::Combine, skip_v, map, wts, |_| None);
@@ -7362,6 +7401,7 @@ impl Qwen35MoeModel {
                     .dtoh_async(ms.h_wts.as_mut_ptr(), ms.d_wts.ptr(), p_cnt * 4)?;
                 if self.cpu_may_help(m)
                     && let Some(cpu) = &mut self.cpu_mul1
+                    && cpu.guard.share() > 0.0
                 {
                     self.compute_stream.dtoh_async(cpu.x.as_mut_ptr(), st.normed.ptr(), m * d * 2)?;
                 }
@@ -7552,6 +7592,9 @@ impl Qwen35MoeModel {
                 miss_exps.push(key);
             }
         }
+        // The map's order is random. Sorted, every run launches the same waves, but not to the last bit
+        // the same sums: the GPU still adds the experts of a row atomically, in whatever order they finish.
+        vram_exps.sort_unstable();
         miss_exps.sort_unstable();
 
         // Wave 0: All VRAM-resident experts in one flat-tile Tensor Core launch
@@ -14718,6 +14761,7 @@ fn splice_vision_embeds_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use m3tis_cache::cpu_mul1::Policy;
     use std::collections::BTreeMap;
 
     #[test]
@@ -17834,7 +17878,7 @@ mod tests {
             let (mut model, mut st) = load();
             model.copies_first = copies_first;
             if cpu {
-                model.cpu_mul1 = cpu_route(&model, &[]);
+                model.cpu_mul1 = cpu_route(&model, FIXED);
             }
             let (mut failed, mut close) = (0, Closeness::default());
             for (i, &(l, rows, seed)) in calls.iter().enumerate() {
@@ -17859,6 +17903,9 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&base);
     }
+
+    /// The default share, whatever else the machine does.
+    const FIXED: &[(&str, &str)] = &[("M3TIS_CPU_MUL1_SHARE", "0.45")];
 
     /// The CPU route with `set` as its only settings.
     fn cpu_route(model: &Qwen35MoeModel, set: &[(&str, &str)]) -> Option<CpuMul1Route> {
@@ -18018,7 +18065,7 @@ mod tests {
                 (out, model.moe.as_ref().unwrap().pool.stats)
             };
             let (gpu, gpu_stats) = run(&|m| m.cpu_mul1 = None);
-            let (hybrid, stats) = run(&|m| m.cpu_mul1 = cpu_route(m, &[]));
+            let (hybrid, stats) = run(&|m| m.cpu_mul1 = cpu_route(m, FIXED));
 
             let (mut close, mut layers, mut exact) = (Closeness::default(), 0, 0);
             for (i, ((got, s), (want, g))) in hybrid.iter().zip(&gpu).enumerate() {
@@ -18057,9 +18104,21 @@ mod tests {
             same("switched off", &|m| m.cpu_mul1 = cpu_route(m, &[("M3TIS_CPU_MUL1", "0")]));
             same("no share", &|m| m.cpu_mul1 = cpu_route(m, &[("M3TIS_CPU_MUL1_SHARE", "0")]));
             same("too few misses", &|m| m.cpu_mul1 = cpu_route(m, &[("M3TIS_CPU_MUL1_MIN_MISSES", "65")]));
-            same("uploads last", &|m| (m.cpu_mul1, m.copies_first) = (cpu_route(m, &[]), false));
+            same("uploads last", &|m| (m.cpu_mul1, m.copies_first) = (cpu_route(m, FIXED), false));
+            same("the GPU just waited 20 ms for the CPU", &|m| {
+                let mut cpu = cpu_route(m, &[]).unwrap();
+                cpu.gpu_idle[0].record(&m.compute_stream).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                cpu.gpu_idle[1].record(&m.compute_stream).unwrap();
+                m.compute_stream.synchronize().unwrap();
+                let us = cpu.gpu_idle[0].us_until(&cpu.gpu_idle[1]).unwrap();
+                assert!(us > 10e3, "{us} us");
+                assert!(cpu.guard.share() > 0.0);
+                cpu.timed_bytes = Some(1 << 20);
+                m.cpu_mul1 = Some(cpu);
+            });
             same("REAP trace", &|m| {
-                m.cpu_mul1 = cpu_route(m, &[]);
+                m.cpu_mul1 = cpu_route(m, FIXED);
                 m.reap_profile = Some(m3tis_format::reap::ReapProfile::new(SynthMoe::LAYERS, 64).with_top_k(8));
             });
         }
@@ -18095,7 +18154,7 @@ mod tests {
         let token = |i: usize| ((i * 29 + i * i * 7 + 3) % 62) as i32;
         // Sixty verify chunks. `fresh`: each after its own prompt, so nothing builds up between them.
         // Otherwise they continue one sequence, and a difference in one lives on in the next. Prompts
-        // of up to 16 tokens run like verify chunks; longer ones sum their VRAM hits in random order.
+        // of up to 16 tokens run like verify chunks; the GPU sums the experts of longer ones in any order.
         let run = |fresh: bool, setup: &dyn Fn(&mut Qwen35MoeModel)| -> (Vec<Vec<f32>>, u64) {
             let (mut model, mut st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
             (model.slot_combine, model.copies_first) = (true, true);
@@ -18247,11 +18306,49 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Threads that do nothing but keep the performance cores busy, until dropped.
+    struct Hogs(Arc<std::sync::atomic::AtomicBool>, Vec<std::thread::JoinHandle<()>>);
+
+    impl Hogs {
+        fn start(count: usize) -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            unsafe extern "C" {
+                fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+            }
+            let mut mask = [0u64; 16];
+            let cpus = fs::read_to_string("/sys/devices/cpu_core/cpus").unwrap_or("0-1023".to_owned());
+            for range in cpus.trim().split(',') {
+                let (a, b) = range.split_once('-').unwrap_or((range, range));
+                (a.parse().unwrap()..=b.parse::<usize>().unwrap()).for_each(|c| mask[c / 64] |= 1 << (c % 64));
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let spin = move |stop: Arc<AtomicBool>| {
+                assert_eq!(unsafe { sched_setaffinity(0, size_of_val(&mask), mask.as_ptr()) }, 0);
+                while !stop.load(Ordering::Relaxed) {}
+            };
+            let threads = (0..count).map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || spin(stop))
+            });
+            Self(stop.clone(), threads.collect())
+        }
+    }
+
+    impl Drop for Hogs {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.1.drain(..).for_each(|t| t.join().unwrap());
+        }
+    }
+
     /// Layer and whole-pass time with Ornith's expert size, by rows and VRAM misses: swaps one way at
     /// a time, over both PCIe directions, and with P-cores taking a share of the misses. First with
     /// hit counts that make every miss worth a VRAM slot, then with those of the random routes, which
-    /// after a while swap nothing.
-    /// `M3TIS_BENCH_CPU="share:workers,..."` picks other shares and worker counts.
+    /// after a while swap nothing. The modes take turns every few layers, so that whatever else the
+    /// machine does slows all of them alike.
+    ///
+    /// `M3TIS_BENCH_CPU="share:workers[:max_rows],..."` picks the CPU modes. `auto` is the guarded
+    /// default share. `M3TIS_BENCH_HOGS=12` keeps that many threads busy on the P-cores meanwhile.
     #[test]
     #[ignore = "GPU and CPU microbenchmark, writes a 0.9 GB pack to the temp dir"]
     fn gpu_qwen35_duplex_and_cpu_bench() {
@@ -18274,102 +18371,136 @@ mod tests {
             prefix_cache_slots: 0,
             ..Default::default()
         };
-        let mut modes = vec![("one way".to_owned(), false, None), ("duplex".to_owned(), true, None)];
-        let cpu = std::env::var("M3TIS_BENCH_CPU").unwrap_or(format!("{}:0", Policy::default().share));
-        for mode in cpu.split(',') {
-            let (share, workers) = mode.split_once(':').unwrap();
-            modes.push((format!("cpu {mode}"), true, Some((share.to_owned(), workers.to_owned()))));
+        struct Mode {
+            name: String,
+            model: Qwen35MoeModel,
+            st: Qwen35MoeState,
+            rng: u64,
+            // Microseconds by (all swap, rows, misses), and the swapped and CPU experts.
+            layers: BTreeMap<(bool, usize, usize), (Vec<f64>, usize, usize)>,
+            // Microseconds per layer by rows, and the misses.
+            passes: BTreeMap<usize, (Vec<f64>, u64)>,
         }
+        let mode = |name: String, duplex: bool, cpu: Option<&str>| {
+            let (mut model, st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            assert!(model.all_experts_in_vram_plus_ram);
+            model.moe.as_mut().unwrap().pool.set_duplex_swap(duplex).unwrap();
+            model.cpu_mul1 = cpu.and_then(|cpu| {
+                let cpu: Vec<&str> = cpu.split(':').collect();
+                let mut set = vec![("M3TIS_CPU_MUL1_SHARE", cpu[0]), ("M3TIS_CPU_MUL1_THREADS", cpu[1])];
+                set.retain(|s| s.1 != "auto");
+                let mut route = cpu_route(&model, &set)?;
+                if let Some(rows) = cpu.get(2) {
+                    route.guard = Guard::new(Policy { max_rows: rows.parse().unwrap(), ..route.guard.policy() });
+                }
+                Some(route)
+            });
+            Mode { name, model, st, rng: 1, layers: BTreeMap::new(), passes: BTreeMap::new() }
+        };
+        let mut modes = vec![mode("one way".to_owned(), false, None), mode("duplex".to_owned(), true, None)];
+        for cpu in std::env::var("M3TIS_BENCH_CPU").as_deref().unwrap_or("auto:0").split(',') {
+            modes.push(mode(format!("cpu {cpu}"), true, Some(cpu)));
+        }
+        let hogs = std::env::var("M3TIS_BENCH_HOGS").map_or(0, |n| n.parse().unwrap());
+        let _hogs = Hogs::start(hogs);
+
         const ROWS: [usize; 3] = [1, 5, 8];
         let calls: Vec<(usize, usize, u64)> =
             (0..1800).map(|i| (i % SynthMoe::LAYERS, ROWS[i / 4 % 3], 1 + i as u64)).collect();
-        // Per mode: microseconds by (all swap, rows, misses), CPU and swapped experts by the same, and
-        // whole passes by rows.
-        let median = |v: &mut Vec<f64>| -> f64 {
-            v.sort_by(f64::total_cmp);
-            v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
-        };
-        let mut table: Vec<BTreeMap<(bool, usize, usize), (Vec<f64>, usize, usize)>> = vec![BTreeMap::new(); modes.len()];
-        let mut passes: Vec<BTreeMap<usize, (Vec<f64>, u64, usize)>> = vec![BTreeMap::new(); modes.len()];
-        for _ in 0..2 {
-            for (m, (_, duplex, cpu)) in modes.iter().enumerate() {
-                let (mut model, mut st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
-                assert!(model.all_experts_in_vram_plus_ram);
-                model.moe.as_mut().unwrap().pool.set_duplex_swap(*duplex).unwrap();
-                model.cpu_mul1 = cpu.as_ref().and_then(|(share, workers)| {
-                    cpu_route(&model, &[("M3TIS_CPU_MUL1_SHARE", share), ("M3TIS_CPU_MUL1_THREADS", workers)])
-                });
-                let mut rng = 1u64;
-                for (i, &(l, rows, seed)) in calls.iter().enumerate() {
-                    let swap = i < calls.len() / 2;
+        let half = calls.len() / 2;
+        for block in 0..calls.len() / 60 {
+            for m in 0..modes.len() {
+                let at = (block + m) % modes.len();
+                let Mode { model, st, rng, layers, .. } = &mut modes[at];
+                for i in block * 60..(block + 1) * 60 {
+                    let (l, rows, seed) = calls[i];
+                    let swap = i < half;
                     let pool = &mut model.moe.as_mut().unwrap().pool;
                     for k in 0..pool.expert_hits.len() {
-                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                         if swap {
                             let resident = pool.vram_cache.peek(k).is_some();
-                            pool.expert_hits[k] = (rng >> 59) + if resident { 1 } else { 1000 };
-                        } else if i == calls.len() / 2 {
+                            pool.expert_hits[k] = (*rng >> 59) + if resident { 1 } else { 1000 };
+                        } else if i == half {
                             pool.expert_hits[k] = 1;
                         }
                     }
-                    let (_, split, secs) = moe_layer_run(&mut model, &mut st, l, rows, seed).unwrap();
-                    if i % (calls.len() / 2) >= 50 {
-                        let cell = table[m].entry((swap, rows, split.misses())).or_default();
+                    let (_, split, secs) = moe_layer_run(model, st, l, rows, seed).unwrap();
+                    if i % half >= 50 {
+                        let cell = layers.entry((swap, rows, split.misses())).or_default();
                         cell.0.push(secs * 1e6);
                         cell.1 += split.promoted;
                         cell.2 += split.cpu;
                     }
                 }
-                for round in 0..300 {
+            }
+        }
+        for block in 0..40 {
+            for m in 0..modes.len() {
+                let at = (block + m) % modes.len();
+                let Mode { model, st, passes, .. } = &mut modes[at];
+                for round in block * 15..(block + 1) * 15 {
                     let rows = ROWS[round % 3];
                     let tokens: Vec<i32> = (0..rows).map(|r| ((round * 31 + r * 17 + round * round) % 62) as i32).collect();
                     let (pos, before) = (st.pos, model.moe.as_ref().unwrap().pool.stats);
                     let t = Instant::now();
-                    model.forward_chunk(&mut st, &tokens, pos, rows == 1, rows, false, false, ForwardOpts::default()).unwrap();
+                    model.forward_chunk(st, &tokens, pos, rows == 1, rows, false, false, ForwardOpts::default()).unwrap();
                     model.compute_stream.synchronize().unwrap();
-                    let cell = passes[m].entry(rows).or_default();
+                    let cell = passes.entry(rows).or_default();
                     cell.0.push(t.elapsed().as_secs_f64() * 1e6 / SynthMoe::LAYERS as f64);
                     let now = model.moe.as_ref().unwrap().pool.stats;
                     cell.1 += now.vram_misses - before.vram_misses + now.cpu_hits - before.cpu_hits;
-                    cell.2 += SynthMoe::LAYERS;
                     if rows == 1 {
                         st.pos += 1;
                         st.live_tokens.push(tokens[0]);
                     } else {
-                        model.commit_verify(&mut st, &tokens[..rows / 2]).unwrap();
+                        model.commit_verify(st, &tokens[..rows / 2]).unwrap();
                     }
                 }
             }
         }
-        let names: Vec<&str> = modes.iter().map(|m| m.0.as_str()).collect();
-        println!("MoE layer, median us (swapped, CPU experts per layer): rows misses layers | {}", names.join(" | "));
+        // Stalls show in the mean only.
+        let mean_median = |us: &mut Vec<f64>| {
+            us.sort_by(f64::total_cmp);
+            format!("{:6.0} {:5.0}", us.iter().sum::<f64>() / us.len() as f64, us[us.len() / 2])
+        };
+        let names: Vec<&str> = modes.iter().map(|m| m.name.as_str()).collect();
+        let names = names.join(" | ");
+        println!("{hogs} busy threads. MoE layer, mean and median us (swapped, CPU experts per layer): rows misses layers | {names}");
         for swap in [true, false] {
             println!("  {}", if swap { "every miss swaps" } else { "random routes" });
-            let cells = table[0].iter().filter(|(k, v)| k.0 == swap && v.0.len() >= 20);
-            for (rows, misses) in cells.map(|(k, _)| (k.1, k.2)).collect::<Vec<_>>() {
-                let cells: Vec<String> = table
+            let cells = modes[0].layers.iter().filter(|(k, v)| k.0 == swap && v.0.len() >= 20);
+            for (rows, misses, n) in cells.map(|(k, v)| (k.1, k.2, v.0.len())).collect::<Vec<_>>() {
+                let cells: Vec<String> = modes
                     .iter_mut()
-                    .map(|t| {
-                        let (us, swapped, cpu) = t.entry((swap, rows, misses)).or_default();
-                        let per = |n: usize| n as f64 / us.len().max(1) as f64;
+                    .filter_map(|m| m.layers.get_mut(&(swap, rows, misses)))
+                    .map(|(us, swapped, cpu)| {
+                        let per = |n: usize| n as f64 / us.len() as f64;
                         let (swapped, cpu) = (per(*swapped), per(*cpu));
-                        format!("{:6.0} ({swapped:.1} {cpu:.1})", median(us))
+                        format!("{} ({swapped:.1} {cpu:.1})", mean_median(us))
                     })
                     .collect();
-                println!("  {rows} {misses:2} {:4} | {}", table[0][&(swap, rows, misses)].0.len(), cells.join(" | "));
+                println!("  {rows} {misses:2} {n:4} | {}", cells.join(" | "));
             }
         }
-        println!("Whole pass, median us per layer (misses per layer): rows | {}", names.join(" | "));
+        println!("Whole pass, mean and median us per layer (misses per layer): rows | {names}");
         for rows in ROWS {
-            let cells: Vec<String> = passes
+            let cells: Vec<String> = modes
                 .iter_mut()
-                .map(|p| {
-                    let (us, misses, layers) = p.get_mut(&rows).unwrap();
-                    format!("{:7.0} ({:.1})", median(us), *misses as f64 / *layers as f64)
+                .map(|m| {
+                    let (us, misses) = m.passes.get_mut(&rows).unwrap();
+                    let per_layer = *misses as f64 / (us.len() * SynthMoe::LAYERS) as f64;
+                    format!("{} ({per_layer:.1})", mean_median(us))
                 })
                 .collect();
             println!("  {rows} | {}", cells.join(" | "));
         }
+        let shares: Vec<String> = modes
+            .iter()
+            .map(|m| m.model.cpu_mul1.as_ref().map_or("-".to_owned(), |cpu| format!("{:.2}", cpu.guard.share())))
+            .collect();
+        println!("Share at the end | {}", shares.join(" | "));
+        drop(modes);
         fs::remove_dir_all(&base).unwrap();
     }
 }

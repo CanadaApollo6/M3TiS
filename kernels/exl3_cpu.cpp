@@ -791,33 +791,42 @@ static inline __m256 exp8(__m256 x) {
     return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), e));
 }
 
-// Workers claim tickets from one countdown. An expert is `inter / 128` tickets that turn its input into the
-// intermediate vector, then `dims / 128` tickets that write its output rows. All first-half tickets precede
-// all second-half ones, and a ticket only ever waits for earlier tickets, whose owners are running. So there
-// is no batch-wide barrier, and a worker that wakes late holds nobody up.
+// An expert is one ticket that rotates its input, `inter / 128` that turn it into the intermediate vector, and
+// `dims / 128` that write its output rows. A ticket can only be claimed once all it reads is written: the first
+// unlocks the second kind, and the last of those unlocks the third. So the owner of a ticket never waits for
+// another thread, and a preempted worker holds up nothing but the ticket it is on and what that unlocks.
 class Mul1Pool {
-    std::vector<std::thread> workers;
-    std::mutex lock;
-    std::condition_variable wake;
-    Counter available, remaining, sleeping, done;
-    static constexpr size_t stop = SIZE_MAX;
-
     struct alignas(64) Progress {
-        std::atomic<uint32_t> rotated{0}; // the expert's input vectors are ready
-        std::atomic<uint32_t> hidden{0};  // first-half tickets still running
+        // The batch in the upper half, then the tickets claimed so far and those unlocked, 16 bits each.
+        std::atomic<uint64_t> tickets{0};
+        std::atomic<uint32_t> first_left{0}; // first-half tickets not finished
     };
+    struct Ticket {
+        size_t job, index;
+    };
+    static constexpr uint64_t CLAIM = 1 << 16;
+    // About 40 us: longer than any gap inside a batch, shorter than those between layers. Workers that spin
+    // on through those run into the scheduler's fair share, and then lose their core in the next batch.
+    static constexpr int IDLE_SPINS = 1500;
+
+    std::vector<std::thread> workers;
+    // The current batch in the upper half, then its experts and their first-half tickets, 16 bits each.
+    alignas(64) std::atomic<uint64_t> batch{0};
+    alignas(64) std::atomic<uint32_t> signal{0}; // changes when there are new tickets
+    alignas(64) std::atomic<uint32_t> sleeping{0};
+    alignas(64) std::atomic<size_t> remaining{0};
+    alignas(64) std::atomic<uint32_t> done{1};
+    std::atomic<bool> stop{false};
     Progress progress[MAX_JOBS];
+
+    // Written between batches. Only the owner of a ticket may read these.
     Mul1Job jobs[MAX_JOBS];
     size_t row0[MAX_JOBS]; // the expert's first row in the scratch buffers
     const uint16_t* input = nullptr;
     float* output = nullptr;
-    size_t dims = 0, inter = 0, num_jobs = 0, tickets = 0;
+    size_t dims = 0, inter = 0;
     float limit = 0.f;
     std::vector<float> rotated, hidden;
-
-    static void await(const std::atomic<uint32_t>& flag, uint32_t value) {
-        while (flag.load(std::memory_order_acquire) != value) _mm_pause();
-    }
 
     float* input_of(size_t job, size_t row, size_t mat) {
         return rotated.data() + (2 * (row0[job] + row) + mat) * dims;
@@ -895,60 +904,68 @@ class Mul1Pool {
         }
     }
 
-    void run(size_t ticket) {
-        const size_t first = num_jobs * (inter / 128);
-        if (ticket < first) {
-            const size_t job = ticket % num_jobs, chunk = ticket / num_jobs;
-            Progress& p = progress[job];
-            if (chunk == 0) {
-                rotate_input(job);
-                p.rotated.store(1, std::memory_order_release);
-            } else {
-                await(p.rotated, 1);
+    // Takes a ticket that is ready to run, if there is one. Second halves come last: they unlock nothing.
+    bool claim(Ticket& t) {
+        const uint64_t b = batch.load(std::memory_order_acquire);
+        const size_t count = b >> 16 & 0xffff, first = b & 0xffff;
+        for (const size_t end : {first + 1, size_t(0xffff)}) {
+            for (size_t job = 0; job < count; ++job) {
+                std::atomic<uint64_t>& tickets = progress[job].tickets;
+                uint64_t w = tickets.load(std::memory_order_relaxed);
+                for (;;) {
+                    const size_t index = w >> 16 & 0xffff;
+                    if (w >> 32 != b >> 32 || index >= std::min<size_t>(w & 0xffff, end)) break;
+                    if (tickets.compare_exchange_weak(
+                            w, w + CLAIM, std::memory_order_acquire, std::memory_order_relaxed
+                        )) {
+                        t = {job, index};
+                        return true;
+                    }
+                }
             }
-            first_half(job, chunk * 128);
-            p.hidden.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        return false;
+    }
+
+    void unlock(size_t job, size_t count) {
+        progress[job].tickets.fetch_add(count, std::memory_order_release);
+        signal.fetch_add(1);
+        if (sleeping.load()) signal.notify_all();
+    }
+
+    void run(Ticket t) {
+        const size_t first = inter / 128;
+        if (t.index == 0) {
+            rotate_input(t.job);
+            unlock(t.job, first);
+        } else if (t.index <= first) {
+            first_half(t.job, (t.index - 1) * 128);
+            if (progress[t.job].first_left.fetch_sub(1, std::memory_order_acq_rel) == 1) unlock(t.job, dims / 128);
         } else {
-            const size_t chunks = dims / 128;
-            const size_t job = (ticket - first) / chunks;
-            await(progress[job].hidden, 0);
-            second_half(job, (ticket - first) % chunks * 128);
+            second_half(t.job, (t.index - 1 - first) * 128);
         }
-        if (remaining.value.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            done.value.store(1, std::memory_order_release);
-            done.value.notify_one();
+        if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            done.store(1, std::memory_order_release);
+            done.notify_one();
         }
     }
 
-    void wake_all() {
-        std::lock_guard<std::mutex> guard(lock);
-        wake.notify_all();
-    }
-
-    void worker(int cpu) {
-        pin_to(cpu);
+    void worker(cpu_set_t cpus) {
+        pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
         pthread_setname_np(pthread_self(), "m3tis-mul1");
-        for (;;) {
-            size_t left = available.value.load(std::memory_order_relaxed);
-            if (!left) {
-                for (int i = 0; i < 16000 && !available.value.load(std::memory_order_relaxed); ++i) _mm_pause();
-                if (available.value.load(std::memory_order_relaxed)) continue;
-                std::unique_lock<std::mutex> guard(lock);
-                sleeping.value.fetch_add(1);
-                wake.wait(guard, [&] { return available.value.load() != 0; });
-                sleeping.value.fetch_sub(1);
+        while (!stop.load()) {
+            // Read before looking for tickets, so tickets that appear after the look end the sleep.
+            const uint32_t seen = signal.load();
+            Ticket t;
+            if (claim(t)) {
+                run(t);
                 continue;
             }
-            if (left == stop) return;
-            // No worker reads the batch before it owns one of its tickets.
-            if (!available.value.compare_exchange_weak(
-                    left, left - 1, std::memory_order_acquire, std::memory_order_relaxed
-                ))
-                continue;
-            const size_t ticket = tickets - left;
-            // The first worker up wakes the rest, so submitting costs at most one wake-up call.
-            if (ticket == 0 && sleeping.value.load()) wake_all();
-            run(ticket);
+            for (int i = 0; i < IDLE_SPINS && signal.load(std::memory_order_relaxed) == seen; ++i) _mm_pause();
+            if (signal.load(std::memory_order_relaxed) != seen) continue;
+            sleeping.fetch_add(1);
+            signal.wait(seen);
+            sleeping.fetch_sub(1);
         }
     }
 
@@ -960,18 +977,22 @@ class Mul1Pool {
         // Past one worker per P-core the rest share cores with the first ones. E-cores stay out: they slow
         // the pool down.
         n = std::min(n, std::max<size_t>(1, cpus.size()));
-        done.value.store(1);
         workers.reserve(n);
         for (size_t i = 0; i < n; ++i) {
-            const int cpu = i < cpus.size() ? cpus[i] : -1;
-            workers.emplace_back([this, cpu] { worker(cpu); });
+            // Either hyperthread of a core of its own. Free to use every P-core, workers woken together on a
+            // busy machine pile up on a few of them, and the batch takes two to three times as long.
+            cpu_set_t set;
+            if (i < cpus.size()) set = core_mask(cpus[i], cpus);
+            else sched_getaffinity(0, sizeof(set), &set);
+            workers.emplace_back([this, set] { worker(set); });
         }
     }
 
     ~Mul1Pool() {
         wait();
-        available.value.store(stop);
-        wake_all();
+        stop.store(true);
+        signal.fetch_add(1);
+        signal.notify_all();
         for (auto& w : workers) w.join();
     }
 
@@ -980,11 +1001,11 @@ class Mul1Pool {
     size_t threads() const { return workers.size(); }
 
     void wait() {
-        for (int i = 0; i < 2000; ++i) {
-            if (done.value.load(std::memory_order_acquire)) return;
+        for (int i = 0; i < IDLE_SPINS; ++i) {
+            if (done.load(std::memory_order_acquire)) return;
             _mm_pause();
         }
-        done.value.wait(0, std::memory_order_acquire);
+        done.wait(0, std::memory_order_acquire);
     }
 
     void submit(
@@ -997,25 +1018,26 @@ class Mul1Pool {
         dims = width;
         inter = mid;
         limit = clamp;
-        num_jobs = count;
         size_t rows = 0;
         for (size_t i = 0; i < count; ++i) {
             jobs[i] = list[i];
             row0[i] = rows;
             rows += list[i].rows;
-            progress[i].rotated.store(0, std::memory_order_relaxed);
-            progress[i].hidden.store(uint32_t(inter / 128), std::memory_order_relaxed);
         }
         if (rotated.size() < 2 * rows * dims) rotated.resize(2 * rows * dims);
         if (hidden.size() < rows * inter) hidden.resize(rows * inter);
-        tickets = count * (inter / 128 + dims / 128);
-        remaining.value.store(tickets, std::memory_order_relaxed);
-        done.value.store(0, std::memory_order_relaxed);
-        available.value.store(tickets);
-        if (sleeping.value.load() == workers.size()) {
-            std::lock_guard<std::mutex> guard(lock);
-            wake.notify_one();
+        const size_t first = inter / 128;
+        const uint64_t id = uint64_t(uint32_t(batch.load(std::memory_order_relaxed) >> 32) + 1) << 32;
+        remaining.store(count * (1 + first + dims / 128), std::memory_order_relaxed);
+        done.store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < count; ++i) {
+            progress[i].first_left.store(uint32_t(first), std::memory_order_relaxed);
+            progress[i].tickets.store(id | 1, std::memory_order_release);
         }
+        batch.store(id | count << 16 | first, std::memory_order_release);
+        signal.fetch_add(1);
+        // One wake-up is all the caller pays for. The first ticket to finish wakes the other workers.
+        if (sleeping.load()) signal.notify_one();
     }
 };
 

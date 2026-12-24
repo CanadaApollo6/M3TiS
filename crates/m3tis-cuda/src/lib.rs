@@ -132,7 +132,6 @@ struct DriverApi {
     cuEventDestroy_v2: unsafe extern "C" fn(CuEvent) -> CuResult,
     cuEventRecord: unsafe extern "C" fn(CuEvent, CuStream) -> CuResult,
     cuEventSynchronize: unsafe extern "C" fn(CuEvent) -> CuResult,
-    #[cfg(test)]
     cuEventElapsedTime: unsafe extern "C" fn(*mut f32, CuEvent, CuEvent) -> CuResult,
     cuModuleLoadData: unsafe extern "C" fn(*mut CuModule, *const c_void) -> CuResult,
     cuModuleUnload: unsafe extern "C" fn(CuModule) -> CuResult,
@@ -214,7 +213,6 @@ impl DriverApi {
                 cuEventDestroy_v2: load_sym(lib, "cuEventDestroy_v2")?,
                 cuEventRecord: load_sym(lib, "cuEventRecord")?,
                 cuEventSynchronize: load_sym(lib, "cuEventSynchronize")?,
-                #[cfg(test)]
                 cuEventElapsedTime: load_sym(lib, "cuEventElapsedTime")?,
                 cuModuleLoadData: load_sym(lib, "cuModuleLoadData")?,
                 cuModuleUnload: load_sym(lib, "cuModuleUnload")?,
@@ -332,10 +330,19 @@ impl CudaContext {
     }
 
     pub fn event(self: &Arc<Self>) -> Result<Event> {
+        self.event_with(CU_EVENT_DISABLE_TIMING)
+    }
+
+    /// An event that notes when the GPU reached it, for [`Event::us_until`].
+    pub fn timing_event(self: &Arc<Self>) -> Result<Event> {
+        self.event_with(0)
+    }
+
+    fn event_with(self: &Arc<Self>, flags: c_uint) -> Result<Event> {
         let mut raw: CuEvent = ptr::null_mut();
         unsafe {
             self.api
-                .check((self.api.cuEventCreate)(&mut raw, CU_EVENT_DISABLE_TIMING), "cuEventCreate")?;
+                .check((self.api.cuEventCreate)(&mut raw, flags), "cuEventCreate")?;
         }
         Ok(Event {
             ctx: Arc::clone(self),
@@ -615,6 +622,18 @@ impl Event {
                 .api
                 .check((self.ctx.api.cuEventSynchronize)(self.raw), "cuEventSynchronize")
         }
+    }
+
+    /// Microseconds from this event to `later`. Both must come from [`CudaContext::timing_event`],
+    /// be recorded, and have completed.
+    pub fn us_until(&self, later: &Event) -> Result<f64> {
+        let mut ms = 0f32;
+        unsafe {
+            self.ctx
+                .api
+                .check((self.ctx.api.cuEventElapsedTime)(&mut ms, self.raw, later.raw), "cuEventElapsedTime")?;
+        }
+        Ok(ms as f64 * 1e3)
     }
 }
 

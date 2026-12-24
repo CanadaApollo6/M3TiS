@@ -15,6 +15,19 @@ struct alignas(64) Counter {
     std::atomic<size_t> value{0};
 };
 
+// The first logical CPU of the physical core that `cpu` is on.
+inline int core_of(int cpu) {
+    char path[128];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+    int lead = cpu;
+    if (auto* f = std::fopen(path, "r")) {
+        if (std::fscanf(f, "%d", &lead) != 1)
+            lead = cpu;
+        std::fclose(f);
+    }
+    return lead;
+}
+
 // One logical CPU per physical core before SMT siblings, respecting cpusets.
 inline std::vector<int> core_order(size_t& physical) {
     cpu_set_t allowed;
@@ -23,15 +36,7 @@ inline std::vector<int> core_order(size_t& physical) {
         for (int i = 0; i < CPU_SETSIZE; ++i) {
             if (!CPU_ISSET(i, &allowed))
                 continue;
-            char path[128];
-            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list",
-                          i);
-            int lead = i;
-            if (auto* f = std::fopen(path, "r")) {
-                if (std::fscanf(f, "%d", &lead) != 1)
-                    lead = i;
-                std::fclose(f);
-            }
+            const int lead = core_of(i);
             (lead != i && CPU_ISSET(lead, &allowed) ? siblings : first).push_back(i);
         }
     }
@@ -71,6 +76,17 @@ inline std::vector<int> performance_cores(size_t& physical) {
         return cpus;
     physical = std::max<size_t>(1, cores);
     return kept;
+}
+
+// The logical CPUs in `cpus` that share a physical core with `cpu`.
+inline cpu_set_t core_mask(int cpu, const std::vector<int>& cpus) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cpus) {
+        if (core_of(c) == core_of(cpu))
+            CPU_SET(c, &set);
+    }
+    return set;
 }
 
 inline void pin_to(int cpu) {
