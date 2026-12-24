@@ -2862,9 +2862,9 @@ impl Mistral5Engine {
             })();
             if res.is_err() {
                 // The CPU batch joined when the closure returned. A copy or launch may still be in
-                // flight without a recorded event, so drain both streams before a slot or a pinned
+                // flight without a recorded event, so drain every stream before a slot or a pinned
                 // buffer can be reused.
-                let copy = self.pool.copy_stream.synchronize();
+                let copy = self.pool.drain_copies();
                 let compute = self.stream.synchronize();
                 self.pool.vram_cache.release();
                 copy?;

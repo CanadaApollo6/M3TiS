@@ -20,12 +20,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub mod cpu_exl3;
+pub mod cpu_mul1;
 pub mod cpu_mxfp4;
 pub mod ddr5_kv;
+mod duplex;
 pub mod kv_pool;
 mod layer_lru;
 pub mod layer_stream;
 pub mod scales;
+
+use duplex::{DuplexSwap, Lane, Spare, WriteBack};
 
 pub const ABSENT: i32 = -1;
 
@@ -100,6 +104,7 @@ pub struct SlotCache {
     am_cap: usize,
     free_count: usize,
     pinned_count: usize,
+    held_count: usize,
     hand: usize,
     pub hits: u64,
     pub evictions: u64,
@@ -133,6 +138,7 @@ impl SlotCache {
             am_cap,
             free_count: capacity,
             pinned_count: 0,
+            held_count: 0,
             hand: 0,
             hits: 0,
             evictions: 0,
@@ -178,7 +184,7 @@ impl SlotCache {
     }
 
     pub fn free_or_evictable_capacity(&self) -> usize {
-        self.capacity() - self.pinned_count
+        self.capacity() - self.pinned_count - self.held_count
     }
 
     fn is_pinned(&self, key: usize) -> bool {
@@ -372,6 +378,7 @@ impl SlotCache {
         self.current.clear();
         self.a1_fifo.clear();
         self.am_count = 0;
+        self.held_count = 0;
         self.free_count = self.free_or_evictable_capacity();
         self.hand = 0;
     }
@@ -417,12 +424,17 @@ impl SlotCache {
         in_hits: u64,
         expert_hits: &[u64],
     ) -> io::Result<Option<(Ticket, Option<usize>)>> {
-        if self.layer_lru.is_some() || key >= self.map.len() || !self.demand_mark[key] {
-            return Ok(None);
-        }
-        if self.peek(key).is_some() || self.pending(key).is_some() {
-            return Ok(None);
-        }
+        Ok(self.hold_colder(key, in_hits, expert_hits, |_| true).map(|(slot, old)| (self.fill_held(key, slot), old)))
+    }
+
+    /// The coldest of up to 96 sampled slots, if it is free or its expert has fewer hits than
+    /// `in_hits`. Slots whose expert fails `may_leave` are passed over.
+    fn sample_colder(
+        &mut self,
+        in_hits: u64,
+        expert_hits: &[u64],
+        may_leave: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         let cap = self.slots.len();
         let mut best_slot: Option<usize> = None;
         let mut best_hits: u64 = u64::MAX;
@@ -443,14 +455,9 @@ impl SlotCache {
             if s.reading || s.leased {
                 continue;
             }
-            if s.key.is_none() {
-                best_slot = Some(i);
-                best_hits = 0;
-                break;
-            }
-            let k = s.key.unwrap();
+            let Some(k) = s.key else { return Some(i) };
             let kh = expert_hits.get(k).copied().unwrap_or(0);
-            if kh < best_hits {
+            if kh < best_hits && may_leave(k) {
                 best_hits = kh;
                 best_slot = Some(i);
                 if kh == 0 {
@@ -458,27 +465,53 @@ impl SlotCache {
                 }
             }
         }
-        let Some(victim) = best_slot else {
-            return Ok(None);
-        };
-        if self.slots[victim].key.is_some() && best_hits >= in_hits {
-            return Ok(None);
+        best_slot.filter(|_| best_hits < in_hits)
+    }
+
+    /// Empty the slot [`Self::reserve_if_hotter`] would give to `key`, but hold it out of service:
+    /// no reservation takes a held slot. Returns the slot and the expert that was in it.
+    fn hold_colder(
+        &mut self,
+        key: usize,
+        in_hits: u64,
+        expert_hits: &[u64],
+        may_leave: impl Fn(usize) -> bool,
+    ) -> Option<(usize, Option<usize>)> {
+        if self.layer_lru.is_some() || key >= self.map.len() || !self.demand_mark[key] {
+            return None;
         }
-        let old_key = self.slots[victim].key;
-        let old_queue = self.slots[victim].queue;
+        if self.peek(key).is_some() || self.pending(key).is_some() {
+            return None;
+        }
+        let slot = self.sample_colder(in_hits, expert_hits, may_leave)?;
+        let Slot { key: old_key, queue, generation, .. } = self.slots[slot];
         if let Some(ok) = old_key {
             self.map[ok] = ABSENT;
             self.evictions += 1;
         } else {
             self.free_count = self.free_count.saturating_sub(1);
         }
-        if old_queue == QueueKind::Protected {
+        if queue == QueueKind::Protected {
             self.am_count = self.am_count.saturating_sub(1);
         }
-        let gen_next = self.slots[victim].generation.wrapping_add(1);
-        self.slots[victim] = Slot {
+        self.slots[slot] = Slot { generation: generation.wrapping_add(1), leased: true, ..Slot::default() };
+        self.held_count += 1;
+        Some((slot, old_key))
+    }
+
+    fn unhold(&mut self, slot: usize) {
+        assert!(self.slots[slot].key.is_none() && self.slots[slot].leased, "slot {slot} is not held");
+        self.slots[slot].leased = false;
+        self.held_count -= 1;
+    }
+
+    /// Reserve a held slot for `key`.
+    fn fill_held(&mut self, key: usize, slot: usize) -> Ticket {
+        self.unhold(slot);
+        let generation = self.slots[slot].generation.wrapping_add(1);
+        self.slots[slot] = Slot {
             key: Some(key),
-            generation: gen_next,
+            generation,
             reading: true,
             ready: false,
             leased: self.demand_mark[key],
@@ -487,15 +520,14 @@ impl SlotCache {
             queue: QueueKind::Protected,
         };
         self.am_count += 1;
-        self.inflight[key] = victim as i32;
-        Ok(Some((
-            Ticket {
-                key,
-                slot: victim,
-                generation: gen_next,
-            },
-            old_key,
-        )))
+        self.inflight[key] = slot as i32;
+        Ticket { key, slot, generation }
+    }
+
+    /// Put a held slot back among the free ones.
+    fn free_held(&mut self, slot: usize) {
+        self.unhold(slot);
+        self.free_count += 1;
     }
 
     /// Reserve a slot for `key`. Returns `Ok(None)` if `key` is already `Ready` OR already
@@ -776,7 +808,8 @@ impl SlotCache {
     pub fn assert_invariants(&self) {
         assert_eq!(self.slots.iter().filter(|s| s.pinned).count(), self.pinned_count);
         assert_eq!(self.slots.iter().filter(|s| s.queue == QueueKind::Protected).count(), self.am_count);
-        assert_eq!(self.slots.iter().filter(|s| s.key.is_none()).count(), self.free_count);
+        assert_eq!(self.slots.iter().filter(|s| s.key.is_none() && !s.leased).count(), self.free_count);
+        assert_eq!(self.slots.iter().filter(|s| s.key.is_none() && s.leased).count(), self.held_count);
         assert!(self.slots.iter().all(|s| !s.pinned || (s.ready && s.queue == QueueKind::None)));
         let mut ready_cnt = 0usize;
         let mut reading_cnt = 0usize;
@@ -851,7 +884,8 @@ impl SplitSlotCache {
 
     #[inline]
     pub fn free_or_evictable_capacity(&self) -> usize {
-        self.capacity() - self.pinned_count
+        self.hot.free_or_evictable_capacity()
+            + self.cold.as_ref().map_or(0, SlotCache::free_or_evictable_capacity)
     }
 
     fn is_pinned(&self, key: usize) -> bool {
@@ -1043,6 +1077,46 @@ impl SplitSlotCache {
         } else {
             Ok(None)
         }
+    }
+
+    /// The partition `key` lives in: 0 (hot) or 1 (cold).
+    fn class_of(&self, key: usize) -> usize {
+        usize::from(self.cold.is_some() && self.is_cold[key])
+    }
+
+    fn class(&self, class: usize) -> &SlotCache {
+        if class == 0 { &self.hot } else { self.cold.as_ref().unwrap() }
+    }
+
+    fn class_mut(&mut self, class: usize) -> (&mut SlotCache, usize) {
+        if class == 0 { (&mut self.hot, 0) } else { (self.cold.as_mut().unwrap(), self.hot_cap) }
+    }
+
+    /// [`SlotCache::hold_colder`] in `key`'s partition.
+    fn hold_colder(
+        &mut self,
+        key: usize,
+        in_hits: u64,
+        expert_hits: &[u64],
+        may_leave: impl Fn(usize) -> bool,
+    ) -> Option<(usize, Option<usize>)> {
+        let (cache, base) = self.class_mut(self.class_of(key));
+        let (slot, old_key) = cache.hold_colder(key, in_hits, expert_hits, may_leave)?;
+        if let Some(k) = old_key {
+            self.map[k] = ABSENT;
+        }
+        Some((base + slot, old_key))
+    }
+
+    fn fill_held(&mut self, key: usize, slot: usize) -> Ticket {
+        let (cache, base) = self.class_mut(self.class_of(key));
+        let t = cache.fill_held(key, slot - base);
+        Ticket { slot, ..t }
+    }
+
+    fn free_held(&mut self, class: usize, slot: usize) {
+        let (cache, base) = self.class_mut(class);
+        cache.free_held(slot - base);
     }
 
     pub fn reserve_evict(&mut self, key: usize, is_prefetch: bool) -> io::Result<Option<(Ticket, Option<usize>)>> {
@@ -2703,6 +2777,8 @@ impl LayerWriteback {
 
 
 pub struct TieredExpertPool {
+    /// Dropped first, so its write-backs land before the slabs go.
+    duplex: Option<DuplexSwap>,
     pub catalog: PackCatalog,
     file: DirectFile,
     pub io: DualRingIo,
@@ -2761,9 +2837,29 @@ pub struct TieredExpertPool {
     pub expert_hits: Vec<u64>,
     pub zipf_hits: Vec<u64>,
     pub stats: PoolStats,
+    /// Swap steps left until one fails.
+    #[cfg(test)]
+    fault_in: std::cell::Cell<Option<usize>>,
 }
 
 impl TieredExpertPool {
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn fault(&self) -> Result<(), m3tis_cuda::CudaError> {
+        Ok(())
+    }
+
+    /// Fail the swap step a test picked.
+    #[cfg(test)]
+    fn fault(&self) -> Result<(), m3tis_cuda::CudaError> {
+        let left = self.fault_in.get();
+        self.fault_in.set(left.and_then(|n| n.checked_sub(1)));
+        if left == Some(0) {
+            return Err(m3tis_cuda::CudaError { op: "injected", code: 1, msg: "test fault".into() });
+        }
+        Ok(())
+    }
+
     pub fn open(
         ctx: &Arc<CudaContext>,
         pack_path: &Path,
@@ -3037,7 +3133,16 @@ impl TieredExpertPool {
             ram_cache.seed_zipf_prior(&ranks);
         }
 
+        // Only an exclusive pool writes victims back.
+        let duplex = if ram_cache.residency == RamResidency::Legacy && layer_decode_width.is_none() {
+            let on = std::env::var("M3TIS_DUPLEX_SWAP").map_or(true, |v| v != "0");
+            Some(DuplexSwap::new(ctx, ram_cache.capacity(), packed.is_none(), on)?)
+        } else {
+            None
+        };
+
         Ok(Self {
+            duplex,
             packed,
             vram_cache,
             ram_cache,
@@ -3096,6 +3201,8 @@ impl TieredExpertPool {
             expert_hits: vec![0u64; total],
             zipf_hits: vec![0u64; total],
             stats: PoolStats::default(),
+            #[cfg(test)]
+            fault_in: Default::default(),
         })
     }
 
@@ -3202,6 +3309,7 @@ impl TieredExpertPool {
             .filter(|&key| self.vram_cache.peek(key).is_none() && self.ram_cache.peek(key).is_some())
             .collect();
         if candidates.is_empty() { return Ok(0); }
+        self.settle_swaps()?;
         let mut lease = self.vram_cache.current_keys().to_vec();
         lease.extend_from_slice(&next_live_keys);
         self.vram_cache.release();
@@ -3356,6 +3464,7 @@ impl TieredExpertPool {
         if start == end { return Ok(()); }
         // A slot from the previous layer can still be the source of an asynchronous H2D.
         self.copy_stream.synchronize()?;
+        self.settle_swaps()?;
         self.ram_cache.release();
         let ahead = self.ahead.as_ref().expect("active layer prefetch");
         for i in start..end {
@@ -3407,13 +3516,18 @@ impl TieredExpertPool {
         Ok(loaded)
     }
 
-    fn ensure_live_keys(&self, keys: &[usize]) -> io::Result<()> {
+    /// Fails once a copy stream could not be drained: some slot may still be written to.
+    fn check_streams(&self) -> io::Result<()> {
         if self.copy_stream_poisoned {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "expert cache copy_stream poisoned after unrecoverable DMA drain failure",
             ));
         }
+        Ok(())
+    }
+
+    fn ensure_live_keys(&self, keys: &[usize]) -> io::Result<()> {
+        self.check_streams()?;
         for &key in keys {
             match self.catalog.entries.get(key) {
                 Some(e) if !e.is_pruned() => {}
@@ -3536,9 +3650,13 @@ impl TieredExpertPool {
 
     /// Return zero-copy pinned-RAM pointers `([gate, up, down], [k2_g, k2_u, k2_d])` if `key` is
     /// currently ready in Tier-2 Pinned RAM (used by Hybrid CPU-GPU EXL3 execution!).
+    /// Blocks while the expert is still on its way back from VRAM.
     #[inline]
     pub fn ram_expert_ptrs(&self, key: usize) -> Option<([*const u32; 3], [i32; 3])> {
         let rslot = self.ram_cache.peek(key)?;
+        if let Some(dx) = &self.duplex {
+            dx.host_wait(dx.last_into(rslot)).ok()?;
+        }
         let entry = &self.catalog.entries[key];
         let mut ptrs = [std::ptr::null::<u32>(); 3];
         let mut k2s = [0i32; 3];
@@ -3870,6 +3988,9 @@ impl TieredExpertPool {
             {
                 continue;
             }
+            if self.settle_swaps().is_err() {
+                break;
+            }
             let ticket = match self.ram_cache.reserve(key, true) {
                 Ok(Some(t)) => t,
                 Ok(None) => continue,
@@ -3991,6 +4112,7 @@ impl TieredExpertPool {
         skipped_cold_out: &mut Vec<usize>,
     ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
         self.ensure_live_keys(all_keys)?;
+        self.settle_swaps()?;
         if self.spec.count > 0 {
             self.poll_spec_prefetch(false)?;
         }
@@ -4428,6 +4550,7 @@ impl TieredExpertPool {
             return Ok(());
         }
         self.ensure_live_keys(keys)?;
+        self.settle_swaps()?;
         // 1. Score speculative prefetch hits and non-blockingly reap early completions!
         if self.spec.count > 0 {
             for i in 0..self.spec.count {
@@ -4695,6 +4818,7 @@ impl TieredExpertPool {
         if n_cands == 0 {
             return Ok(0);
         }
+        self.settle_swaps()?;
         // Extend `ram_cache` leases to include our new DMA sources alongside Layer L's leased keys
         // so any subsequent `start_spec_prefetch` cannot evict a RAM buffer mid-DMA!
         let mut keep_ram = Vec::with_capacity(self.ram_cache.current_keys().len() + n_cands);
@@ -4747,6 +4871,7 @@ impl TieredExpertPool {
         if max == 0 {
             return Ok(0);
         }
+        self.settle_swaps()?;
         let mut waited = false;
         for &key in ranked_keys {
             if staged.len() >= max {
@@ -4846,9 +4971,7 @@ impl TieredExpertPool {
 
     /// Ensure any in-flight decode speculative prefetch or background promotion finishes before streaming prefill.
     pub fn pf_begin(&mut self, compute_stream: &Stream) -> Result<(), Box<dyn std::error::Error>> {
-        if self.copy_stream_poisoned {
-            return Err("expert cache copy_stream poisoned after unrecoverable DMA drain failure".into());
-        }
+        self.check_streams()?;
         if self.bg_copy_pending {
             self.copy_done.synchronize()?;
             self.bg_copy_pending = false;
@@ -5125,6 +5248,7 @@ impl TieredExpertPool {
     ) -> Result<(), Box<dyn std::error::Error>> {
         debug_assert!(buf < PF_RING_BUFS);
         debug_assert!(keys.len() <= PF_WAVE_SLOTS);
+        self.check_streams()?;
         if keys.is_empty() {
             return Ok(());
         }
@@ -5152,12 +5276,14 @@ impl TieredExpertPool {
         let slot_base = buf * PF_WAVE_SLOTS;
         for (i, &key) in keys.iter().enumerate() {
             let stage_slot = slot_base + i;
-            let entry = &self.catalog.entries[key];
             let rslot = if from_tier2_ram {
-                Some(self.ram_cache.peek(key).ok_or("pf_stage_htod_wave: key missing from Tier-2 RAM")?)
+                let slot = self.ram_cache.peek(key).ok_or("pf_stage_htod_wave: key missing from Tier-2 RAM")?;
+                self.order_ram_read(slot)?;
+                Some(slot)
             } else {
                 None
             };
+            let entry = &self.catalog.entries[key];
             for p in 0..3 {
                 let len = entry.components[p].aligned_len;
                 let src = if let Some(rs) = rslot {
@@ -5246,10 +5372,13 @@ impl TieredExpertPool {
         Ok(())
     }
 
-    /// Wait out every copy a failed layer left in flight, so no later call can meet half-written
-    /// slots or reuse a host buffer that is still being read. Poisons the pool if that fails.
+    /// Wait out every copy a failed layer left in flight, in both directions, so no later call can
+    /// meet half-written slots or reuse a host buffer that is still being read. Poisons the pool if
+    /// that fails.
     pub fn drain_copies(&mut self) -> Result<(), m3tis_cuda::CudaError> {
-        if let Err(e) = self.copy_stream.synchronize() {
+        let uploads = self.copy_stream.synchronize();
+        let write_backs = self.duplex.as_ref().map_or(Ok(()), DuplexSwap::drain);
+        if let Err(e) = uploads.and(write_backs) {
             self.copy_stream_poisoned = true;
             return Err(e);
         }
@@ -5443,9 +5572,8 @@ impl TieredExpertPool {
         fill_cold: bool,
         fill_ram: bool,
     ) -> Result<(usize, usize, f64), Box<dyn std::error::Error>> {
-        if self.copy_stream_poisoned {
-            return Err("expert cache copy_stream poisoned after unrecoverable DMA drain failure".into());
-        }
+        self.check_streams()?;
+        self.settle_swaps()?;
         let t0 = std::time::Instant::now();
         let plan = self.ram_cache.prewarm_plan(&self.catalog, &self.vram_cache, fill_cold, self.keep_hot_in_ram);
         let canonical = fill_ram && self.ram_cache.keep_all_unpinned_in_ram();
@@ -5584,6 +5712,7 @@ impl TieredExpertPool {
         if ranked_missing.is_empty() {
             return Ok((0, 0));
         }
+        self.settle_swaps()?;
 
         // Split missing keys into ready Tier-2 RAM hits vs cold NVMe misses
         let mut ram_ready = Vec::new();
@@ -5675,17 +5804,171 @@ impl TieredExpertPool {
         Ok(())
     }
 
-    fn enqueue_dtoh(&mut self, key: usize, vram_slot: usize, ram_slot: usize) -> Result<(), m3tis_cuda::CudaError> {
-        let entry = &self.catalog.entries[key];
-        for p in 0..3 {
-            let len = entry.components[p].len;
-            let roff = self.ram_slot_byte_offset(p, ram_slot);
-            let voff = self.vram_slot_byte_offset(p, vram_slot);
-            let src = self.vram_slabs[p].at(voff);
-            let dst = unsafe { self.ram_slabs[p].as_mut_ptr().add(roff) };
-            unsafe {
-                self.copy_stream.dtoh_async(dst, src, len)?;
+    /// Whether promotions upload into spare slots while their victims drain on a second stream.
+    pub fn duplex_swap(&self) -> bool {
+        self.duplex.as_ref().is_some_and(|dx| dx.on)
+    }
+
+    /// Switch duplex promotion swaps on or off. `M3TIS_DUPLEX_SWAP=0` starts every pool with them
+    /// off, `M3TIS_Q35_DUPLEX_SWAP=0` only those of Qwen3.5-MoE and Ornith. Pools that never write a
+    /// victim back have none.
+    pub fn set_duplex_swap(&mut self, on: bool) -> Result<(), m3tis_cuda::CudaError> {
+        self.settle_swaps()?;
+        if let Some(dx) = &mut self.duplex {
+            dx.on = on && dx.able;
+        }
+        Ok(())
+    }
+
+    /// Land every write-back and give the spare slots back. Whatever picks slots by its own rules,
+    /// or reads RAM slots without [`Self::order_ram_read`], starts with this.
+    fn settle_swaps(&mut self) -> Result<(), m3tis_cuda::CudaError> {
+        let Some(dx) = &mut self.duplex else { return Ok(()) };
+        if dx.in_flight() {
+            if let Err(e) = dx.drain() {
+                self.copy_stream_poisoned = true;
+                return Err(e);
             }
+        }
+        for (class, spares) in dx.spares.iter_mut().enumerate() {
+            for spare in spares.drain(..) {
+                self.vram_cache.free_held(class, spare.slot);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hold back uploads from `ram_slot` until its last write-back has landed.
+    fn order_ram_read(&mut self, ram_slot: usize) -> Result<(), m3tis_cuda::CudaError> {
+        match &mut self.duplex {
+            Some(dx) => dx.order_after(&self.copy_stream, dx.last_into(ram_slot)),
+            None => Ok(()),
+        }
+    }
+
+    /// Queue a displaced expert's way back to a free RAM slot, unless RAM still has it. After an
+    /// error the caller must drain both streams before it reuses either slot.
+    fn write_back(&mut self, key: usize, vram_slot: usize, lane: Lane) -> Result<WriteBack, Box<dyn std::error::Error>> {
+        let Some(ticket) = self.ram_cache.reserve_exclusive_writeback(key)? else {
+            return Ok(WriteBack::NONE);
+        };
+        let copies: [_; 3] = std::array::from_fn(|p| {
+            let dst = unsafe { self.ram_slabs[p].as_mut_ptr().add(self.ram_slot_byte_offset(p, ticket.slot)) };
+            let src = self.vram_slabs[p].at(self.vram_slot_byte_offset(p, vram_slot));
+            (dst, src, self.catalog.entries[key].components[p].len)
+        });
+        let sent = (|| {
+            let stream = match &self.duplex {
+                Some(dx) if lane == Lane::D2h => &dx.stream,
+                _ => &self.copy_stream,
+            };
+            for (dst, src, len) in copies {
+                self.fault()?;
+                unsafe { stream.dtoh_async(dst, src, len)?; }
+            }
+            self.fault()?;
+            match &mut self.duplex {
+                Some(dx) => dx.record(lane, &self.copy_stream, ticket.slot),
+                None => Ok(WriteBack::NONE),
+            }
+        })();
+        match sent {
+            Ok(drained) => {
+                self.ram_cache.publish(ticket)?;
+                Ok(drained)
+            }
+            Err(e) => {
+                self.ram_cache.abort(ticket)?;
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Hold the slot of an expert colder than `key`, with that expert on its way to RAM. `None` when
+    /// nothing colder was found.
+    fn free_colder_slot(&mut self, key: usize, in_hits: u64, lane: Lane) -> Result<Option<Spare>, Box<dyn std::error::Error>> {
+        let ram = &self.ram_cache;
+        let may_leave = |k| ram.peek(k).is_some() || ram.has_free_slot_for(k);
+        let Some((slot, victim)) = self.vram_cache.hold_colder(key, in_hits, &self.expert_hits, may_leave) else {
+            return Ok(None);
+        };
+        // The GPU's `dev_map` is out of date from here on, even if a later step fails.
+        self.dev_map_dirty = true;
+        let drained = match victim.map(|k| self.write_back(k, slot, lane)) {
+            None => WriteBack::NONE,
+            Some(Ok(drained)) => drained,
+            Some(Err(e)) => {
+                // Nothing has overwritten the victim, so it stays where it was.
+                let ticket = self.vram_cache.fill_held(victim.unwrap(), slot);
+                self.vram_cache.publish(ticket)?;
+                return Err(e);
+            }
+        };
+        Ok(Some(Spare { slot, drained }))
+    }
+
+    /// Fill up the spare slots of `key`'s partition with slots colder than `key`. `false` when the
+    /// pool cannot keep any, or needs none.
+    fn ready_spares(&mut self, key: usize, in_hits: u64) -> Result<bool, Box<dyn std::error::Error>> {
+        let class = self.vram_cache.class_of(key);
+        if !self.duplex_swap() || self.vram_cache.class(class).capacity() < duplex::MIN_CLASS_SLOTS {
+            return Ok(false);
+        }
+        loop {
+            let ready = self.duplex.as_ref().unwrap().spares[class].len();
+            let room = self.ram_cache.bucket(key).cache.free_slots() > duplex::MIN_FREE_RAM;
+            if ready >= duplex::SPARES || !room {
+                return Ok(ready > 0);
+            }
+            let Some(spare) = self.free_colder_slot(key, in_hits, Lane::D2h)? else {
+                return Ok(ready > 0);
+            };
+            self.duplex.as_mut().unwrap().spares[class].push_back(spare);
+        }
+    }
+
+    /// Reserve a VRAM slot for `key` if a colder expert can make way for it, with that expert's
+    /// write-back queued. The upload may follow at once on the copy stream: into the oldest spare
+    /// slot while the victim drains beside it, or without spares into the victim's own slot.
+    fn reserve_swap(&mut self, key: usize, in_hits: u64) -> Result<Option<Ticket>, Box<dyn std::error::Error>> {
+        let class = self.vram_cache.class_of(key);
+        let spares_before = self.duplex.as_ref().map_or(0, |dx| dx.spares[class].len());
+        let duplex = self.ready_spares(key, in_hits)?;
+        let evicted_for_key = self.duplex.as_ref().map_or(0, |dx| dx.spares[class].len()) > spares_before;
+        let lane = if duplex { Lane::D2h } else { Lane::Copy };
+        let fresh = self.free_colder_slot(key, in_hits, lane)?;
+        let slot = if duplex {
+            let dx = self.duplex.as_mut().unwrap();
+            if let Some(s) = fresh {
+                dx.spares[class].push_back(s);
+            } else if !evicted_for_key {
+                return Ok(None);
+            }
+            let slot = dx.spares[class][0];
+            dx.order_after(&self.copy_stream, slot.drained)?;
+            dx.spares[class].pop_front();
+            slot
+        } else {
+            let Some(slot) = fresh else {
+                return Ok(None);
+            };
+            slot
+        };
+        Ok(Some(self.vram_cache.fill_held(key, slot.slot)))
+    }
+
+    /// Order a batch of swaps after the GPU work that still reads their VRAM slots. Write-backs on
+    /// their own stream also follow every upload so far: one may have filled the slot they read, or
+    /// still read the RAM slot they fill.
+    fn fence_swaps(&mut self) -> Result<(), m3tis_cuda::CudaError> {
+        if self.has_prev_compute {
+            self.copy_stream.wait(&self.prev_compute_done)?;
+        }
+        if let Some(dx) = self.duplex.as_ref().filter(|dx| dx.on) {
+            if self.has_prev_compute {
+                dx.stream.wait(&self.prev_compute_done)?;
+            }
+            dx.stream.wait(&self.copy_done)?;
         }
         Ok(())
     }
@@ -5723,8 +6006,17 @@ impl TieredExpertPool {
         compute_stream: &Stream,
         active_keys: &[usize],
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        self.make_room_for(active_keys)?;
         let protect_all = self.can_demand(active_keys);
         self.prepare_exclusive_demand_inner(compute_stream, active_keys, None, true, protect_all)
+    }
+
+    /// Give up the spare slots if `keys` do not fit beside them.
+    fn make_room_for(&mut self, keys: &[usize]) -> Result<(), m3tis_cuda::CudaError> {
+        if self.duplex.as_ref().is_some_and(DuplexSwap::holds_spares) && !self.can_demand(keys) {
+            self.settle_swaps()?;
+        }
+        Ok(())
     }
 
     fn prepare_exclusive_demand_inner(
@@ -5736,6 +6028,7 @@ impl TieredExpertPool {
         protect_all: bool,
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
         self.ensure_live_keys(active_keys)?;
+        self.make_room_for(active_keys)?;
         self.vram_cache.release();
         if protect_all {
             self.vram_cache.protect(active_keys)?;
@@ -5817,6 +6110,19 @@ impl TieredExpertPool {
         self.finish_exclusive_promote_inner(Some(compute_stream), ram_misses, max_promote, min_hits, None)
     }
 
+    /// End the RAM leases of a batch. Only legacy exclusive swaps free the source of a promotion:
+    /// the next write-back waits for the upload before it reuses the slot.
+    fn release_sources(&mut self, promoted: &[usize]) {
+        self.ram_cache.release();
+        for &k_in in promoted {
+            if !self.ram_cache.keep_all_unpinned_in_ram()
+                && (!self.keep_hot_in_ram || self.vram_cache.is_cold[k_in])
+            {
+                self.ram_cache.evict_key(k_in);
+            }
+        }
+    }
+
     /// `compute_stream: None` leaves the copies pending for [`Self::fence_promoted`].
     fn finish_exclusive_promote_inner(
         &mut self,
@@ -5826,9 +6132,7 @@ impl TieredExpertPool {
         min_hits: u64,
         mut scales: Option<&mut scales::Exl3ScaleBank>,
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
-        if self.copy_stream_poisoned {
-            return Err("expert cache copy_stream poisoned after unrecoverable DMA drain failure".into());
-        }
+        self.check_streams()?;
         if ram_misses.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -5853,7 +6157,7 @@ impl TieredExpertPool {
         candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         candidates.truncate(max_promote);
 
-        let mut did_copy = false;
+        let mut fenced = false;
         for &(in_hits, k_in) in &candidates {
             if !self.ram_cache.keep_all_unpinned_in_ram() && !self.ram_cache.has_free_slot_for(k_in) {
                 continue;
@@ -5861,28 +6165,19 @@ impl TieredExpertPool {
             let Some(src_rslot) = self.ram_cache.peek(k_in) else {
                 continue;
             };
-            let Some((vticket, victim_opt)) = self.vram_cache.reserve_if_hotter(k_in, in_hits, &self.expert_hits)? else {
-                continue;
+            let reserved = if fenced { Ok(()) } else { self.fence_swaps().map_err(Into::into) }
+                .and_then(|()| self.reserve_swap(k_in, in_hits));
+            fenced = true;
+            let vticket = match reserved {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(e) => {
+                    let _ = self.drain_copies();
+                    self.release_sources(&promoted);
+                    return Err(e);
+                }
             };
-            // `reserve_if_hotter` mutated `vram_cache` (possibly evicting `victim_opt`), so GPU
-            // `dev_map` is dirty immediately — even if this first candidate or the final upload fails.
-            self.dev_map_dirty = true;
-            let mut pending_rticket: Option<Ticket> = None;
-            let step_res: Result<(), Box<dyn std::error::Error>> = (|| {
-                if !did_copy {
-                    if self.has_prev_compute {
-                        self.copy_stream.wait(&self.prev_compute_done)?;
-                    }
-                    did_copy = true;
-                }
-                if let Some(k_vic) = victim_opt {
-                    if let Some(rticket) = self.ram_cache.reserve_exclusive_writeback(k_vic)? {
-                        pending_rticket = Some(rticket);
-                        self.enqueue_dtoh(k_vic, vticket.slot, rticket.slot)?;
-                        self.ram_cache.publish(rticket)?;
-                        pending_rticket = None;
-                    }
-                }
+            let step_res: Result<(), m3tis_cuda::CudaError> = (|| {
                 self.enqueue_htod(k_in, src_rslot, vticket.slot, UploadSource::RamHit)?;
                 if self.k2_dirty {
                     for p in 0..3 {
@@ -5902,15 +6197,10 @@ impl TieredExpertPool {
                 Ok(())
             })();
             if let Err(e) = step_res {
-                if self.copy_stream.synchronize().is_err() {
-                    self.copy_stream_poisoned = true;
-                }
-                if let Some(rt) = pending_rticket {
-                    let _ = self.ram_cache.abort(rt);
-                }
+                let _ = self.drain_copies();
                 let _ = self.vram_cache.abort(vticket);
-                self.ram_cache.release();
-                return Err(e);
+                self.release_sources(&promoted);
+                return Err(e.into());
             }
             self.vram_cache.publish(vticket)?;
             self.stats.ram_hits += 1;
@@ -5924,22 +6214,17 @@ impl TieredExpertPool {
             }
         }
 
-        // Only legacy exclusive swaps release the source after promotion.
-        // Stream order keeps the upload ahead of any reuse of its RAM slot.
-        self.ram_cache.release();
-        for &k_in in &promoted {
-            if !self.ram_cache.keep_all_unpinned_in_ram()
-                && (!self.keep_hot_in_ram || self.vram_cache.is_cold[k_in])
-            {
-                self.ram_cache.evict_key(k_in);
-            }
-        }
+        self.release_sources(&promoted);
 
-        if !promoted.is_empty() {
+        if !promoted.is_empty() || self.dev_map_dirty {
             // Keep GPU `dev_map` live for residency-biased routing (`>= 0` VRAM, `-2` RAM, `-1` cold)!
             // Drain `copy_stream` on any upload/fence failure so already-published VRAM slots never
             // expose in-flight DMA bytes to subsequent calls; poison the pool if draining fails.
             let finish_res: Result<(), m3tis_cuda::CudaError> = (|| {
+                self.fault()?;
+                if !fenced && self.has_prev_compute {
+                    self.copy_stream.wait(&self.prev_compute_done)?;
+                }
                 self.fill_host_map_tiered();
                 unsafe {
                     self.copy_stream.htod_async(
@@ -5956,9 +6241,7 @@ impl TieredExpertPool {
                 Ok(())
             })();
             if let Err(e) = finish_res {
-                if self.copy_stream.synchronize().is_err() {
-                    self.copy_stream_poisoned = true;
-                }
+                let _ = self.drain_copies();
                 return Err(e.into());
             }
             self.dev_map_dirty = false;
@@ -6008,7 +6291,9 @@ impl TieredExpertPool {
                 );
             }
         }
+        self.order_ram_read(ram_slot)?;
         for p in 0..3 {
+            self.fault()?;
             let (dst, src, len) = self.trellis_copy(key, ram_slot, vram_slot, p);
             unsafe { self.copy_stream.htod_async(dst, src, len)?; }
             self.stats.record_upload(origin, len);
@@ -7680,5 +7965,413 @@ mod tests {
             assert_eq!(got.as_i32_mut()[i], i32::from_le_bytes([1 + key as u8; 4]), "promoted expert {key}");
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// An exclusive pool over a synthetic pack whose every word names its expert, matrix and place.
+    struct SwapRig {
+        path: std::path::PathBuf,
+        ctx: Arc<CudaContext>,
+        compute: Stream,
+        pool: TieredExpertPool,
+        scales: scales::Exl3ScaleBank,
+        lens: Vec<usize>,
+        per_layer: usize,
+    }
+
+    impl Drop for SwapRig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    impl SwapRig {
+        /// `lens[key % lens.len()]` bytes per matrix. The pack's widths follow the lengths.
+        fn new(name: &str, layers: usize, per_layer: usize, lens: &[usize], vram: f64, ram: f64) -> Self {
+            let path = std::env::temp_dir().join(format!("m3tis_cache_{name}_{}.m3tis", std::process::id()));
+            let keys = layers * per_layer;
+            let lens: Vec<usize> = (0..keys).map(|k| lens[k % lens.len()]).collect();
+            let widest = *lens.iter().max().unwrap();
+            let bytes: Vec<[Vec<u8>; 3]> = (0..keys)
+                .map(|k| std::array::from_fn(|p| (0..lens[k] / 4).flat_map(|i| Self::word(k, p, i).to_le_bytes()).collect()))
+                .collect();
+            let payloads: Vec<_> = (0..keys)
+                .map(|k| (k as u32, std::array::from_fn(|p| (&bytes[k][p][..], if lens[k] == widest { 3u8 } else { 2 }))))
+                .collect();
+            PackCatalog::write_v2(&path, layers, per_layer, &payloads).unwrap();
+            drop(payloads);
+            let total: usize = lens.iter().map(|l| 3 * l).sum();
+            let gib = |share: f64| share * total as f64 / GIB as f64;
+            let ctx = CudaContext::new(0).expect("cuda ctx");
+            let compute = ctx.stream().unwrap();
+            let mut pool =
+                TieredExpertPool::open(&ctx, &path, gib(vram), gib(ram), EvictionPolicy::TwoQLfu, false).unwrap();
+            let mut scales = scales::Exl3ScaleBank::alloc(&ctx, keys, pool.vram_slots(), 128, 128).unwrap();
+            pool.prewarm_vram(&compute, &mut scales, true, true).unwrap();
+            compute.synchronize().unwrap();
+            assert!(pool.all_experts_resident() && pool.ram_cache.residency == RamResidency::Legacy);
+            assert!(!pool.ram_cache.buckets.iter().any(|b| b.cache.free_slots() == 0));
+            Self { path, ctx, compute, pool, scales, lens, per_layer }
+        }
+
+        fn word(key: usize, p: usize, i: usize) -> u32 {
+            ((key * 3 + p + 1) as u32).wrapping_mul(0x9E37_79B1) ^ (i as u32).wrapping_mul(0x85EB_CA6B)
+        }
+
+        fn issued(&self) -> u64 {
+            self.pool.duplex.as_ref().unwrap().issued(Lane::D2h)
+        }
+
+        /// The words a wave reads from each expert here: both ends and two places between.
+        fn probes(&self, key: usize) -> [usize; 4] {
+            let n = self.lens[key] / 4;
+            [0, n / 3, n * 2 / 3, n - 1]
+        }
+
+        fn check(&self, key: usize, got: &[i32], what: &str) {
+            for p in 0..3 {
+                for (j, i) in self.probes(key).into_iter().enumerate() {
+                    assert_eq!(got[p * 4 + j] as u32, Self::word(key, p, i), "{what}: expert {key} matrix {p} word {i}");
+                }
+            }
+        }
+
+        /// Compare every byte of every expert, wherever it lives, and the bookkeeping.
+        fn check_all(&mut self, what: &str) {
+            let pool = &mut self.pool;
+            pool.drain_copies().unwrap();
+            self.compute.synchronize().unwrap();
+            assert!(pool.all_experts_resident(), "{what}: an expert is gone");
+            pool.vram_cache.assert_invariants();
+            pool.ram_cache.assert_invariants();
+            let slabs: [PinnedHostBuf; 3] = std::array::from_fn(|p| {
+                let len = pool.vram_slabs[p].len();
+                let mut host = self.ctx.alloc_pinned(len).unwrap();
+                unsafe { self.compute.dtoh_async(host.as_mut_ptr(), pool.vram_slabs[p].ptr(), len).unwrap() };
+                self.compute.synchronize().unwrap();
+                host
+            });
+            for key in 0..self.lens.len() {
+                assert!(pool.vram_cache.peek(key).is_none() || pool.ram_cache.peek(key).is_none(), "{what}: {key} twice");
+                for p in 0..3 {
+                    let ptr = match (pool.vram_cache.peek(key), pool.ram_cache.peek(key)) {
+                        (Some(v), _) => unsafe { slabs[p].as_ptr().add(pool.vram_slot_byte_offset(p, v)) },
+                        (None, Some(r)) => unsafe { pool.ram_slabs[p].as_ptr().add(pool.ram_slot_byte_offset(p, r)) },
+                        _ => unreachable!(),
+                    };
+                    let words = unsafe { std::slice::from_raw_parts(ptr as *const u32, self.lens[key] / 4) };
+                    let bad = words.iter().enumerate().position(|(i, &w)| w != Self::word(key, p, i));
+                    assert_eq!(bad, None, "{what}: expert {key} matrix {p}");
+                }
+            }
+        }
+
+        /// One layer the way the engine runs it: promotions and the first waves are queued, then the
+        /// hits, the promoted and the streamed experts are read on the compute stream. Checks what
+        /// each wave read and returns how many experts were promoted.
+        fn layer(&mut self, layer: usize, active: &[usize]) -> Result<usize, Box<dyn std::error::Error>> {
+            let keys: Vec<usize> = active.iter().map(|e| layer * self.per_layer + e).collect();
+            let mut seen = self.ctx.alloc_pinned(keys.len() * 12 * 4)?;
+            let mut order = Vec::new();
+            let probes: Vec<[usize; 4]> = (0..self.lens.len()).map(|k| self.probes(k)).collect();
+            let pool = &mut self.pool;
+            let (hits, misses) = pool.prepare_exclusive_demand(&self.compute, &keys, &mut self.scales)?;
+            pool.pf_sync_copies()?;
+            let (promoted, streamed) = pool.start_exclusive_promote(&misses, 12, 1, &mut self.scales)?;
+            for (buf, wave) in streamed.chunks(PF_WAVE_SLOTS).take(PF_RING_BUFS).enumerate() {
+                pool.pf_copy_wave(buf, wave, true, &self.scales)?;
+            }
+            let mut read = |pool: &TieredExpertPool, key: usize, stage: Option<usize>| {
+                for p in 0..3 {
+                    let base = match stage {
+                        Some(s) => pool.pf_stage_vram[p].at(s * pool.hot_strides[p]),
+                        None => pool.vram_slabs[p].at(pool.vram_slot_byte_offset(p, pool.vram_cache.peek(key).unwrap())),
+                    };
+                    for (j, i) in probes[key].into_iter().enumerate() {
+                        let at = (order.len() * 12 + p * 4 + j) * 4;
+                        unsafe { self.compute.dtoh_async(seen.as_mut_ptr().add(at), base + i as u64 * 4, 4).unwrap() };
+                    }
+                }
+                order.push(key);
+            };
+            hits.iter().for_each(|&k| read(pool, k, None));
+            pool.fence_promoted(&self.compute)?;
+            promoted.iter().for_each(|&k| read(pool, k, None));
+            pool.mark_compute_done(&self.compute)?;
+            for (i, wave) in streamed.chunks(PF_WAVE_SLOTS).enumerate() {
+                let buf = i % PF_RING_BUFS;
+                pool.pf_wait_wave_copy(&self.compute, buf)?;
+                wave.iter().enumerate().for_each(|(j, &k)| read(pool, k, Some(buf * PF_WAVE_SLOTS + j)));
+                pool.pf_mark_wave_compute_done(&self.compute, buf)?;
+                if let Some(next) = streamed.chunks(PF_WAVE_SLOTS).nth(i + PF_RING_BUFS) {
+                    pool.pf_copy_wave(buf, next, true, &self.scales)?;
+                }
+            }
+            assert_eq!(order.len(), keys.len());
+            self.compute.synchronize()?;
+            for (i, &key) in order.iter().enumerate() {
+                self.check(key, &seen.as_i32_mut()[i * 12..(i + 1) * 12], "wave");
+            }
+            Ok(promoted.len())
+        }
+    }
+
+    fn lcg(seed: &mut u64) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as usize
+    }
+
+    /// Heavy churn with popularity reshuffled every round and write-backs held up behind a long copy,
+    /// so a slot reused or read too early shows wrong bytes.
+    #[test]
+    fn duplex_swaps_keep_every_expert_intact_under_churn() {
+        const LEN: usize = 192 << 10;
+        for (name, lens) in [("duplex_uniform", &[LEN][..]), ("duplex_mixed", &[LEN, LEN * 2 / 3])] {
+            for duplex in [true, false] {
+                let (layers, per_layer) = (4, 40);
+                let mut rig = SwapRig::new(name, layers, per_layer, lens, 0.6, 0.75);
+                rig.pool.set_duplex_swap(duplex).unwrap();
+                assert_eq!(rig.pool.duplex_swap(), duplex);
+                let ballast = rig.ctx.alloc_device(64 << 20).unwrap();
+                let mut sink = rig.ctx.alloc_pinned(64 << 20).unwrap();
+                let (mut seed, mut promoted) = (7u64, 0);
+                let mut evicted: Vec<usize> = Vec::new();
+                for round in 0..24 {
+                    for h in &mut rig.pool.expert_hits {
+                        *h = 1 + (lcg(&mut seed) % 50) as u64;
+                    }
+                    for l in 0..layers {
+                        if round % 2 == 0 {
+                            let dx = rig.pool.duplex.as_ref().unwrap();
+                            let lane = if duplex { &dx.stream } else { &rig.pool.copy_stream };
+                            unsafe { lane.dtoh_async(sink.as_mut_ptr(), ballast.ptr(), 64 << 20).unwrap() };
+                        }
+                        // Ask for what the last layer evicted, while it is still on its way to RAM.
+                        let mut active: Vec<usize> =
+                            evicted.iter().filter(|&&k| k / per_layer == l).map(|k| k % per_layer).take(10).collect();
+                        while active.len() < 20 {
+                            let e = lcg(&mut seed) % per_layer;
+                            if !active.contains(&e) {
+                                active.push(e);
+                            }
+                        }
+                        let before: Vec<bool> = (0..rig.lens.len()).map(|k| rig.pool.vram_cache.peek(k).is_some()).collect();
+                        promoted += rig.layer(l, &active).unwrap();
+                        evicted = (0..rig.lens.len()).filter(|&k| before[k] && rig.pool.vram_cache.peek(k).is_none()).collect();
+                        let held: usize = rig.pool.duplex.as_ref().unwrap().spares.iter().map(|s| s.len()).sum();
+                        assert!(held <= 2 * duplex::SPARES && (held > 0) <= duplex);
+                    }
+                    if round % 6 == 5 {
+                        rig.check_all(&format!("{name} duplex={duplex} round {round}"));
+                    }
+                }
+                assert!(promoted > 300, "{promoted} promotions");
+                assert_eq!(rig.issued() > 0, duplex);
+                assert!(!duplex || rig.issued() >= promoted as u64 * 9 / 10, "{} of {promoted}", rig.issued());
+                // Demands by any other path get the whole cache back.
+                let all: Vec<usize> = (0..8).collect();
+                rig.pool.demand_with_scales(&rig.compute, 0, per_layer, &all, &mut rig.scales).unwrap();
+                rig.compute.synchronize().unwrap();
+                assert!(rig.pool.duplex.as_ref().unwrap().spares.iter().all(|s| s.is_empty()));
+                rig.pool.vram_cache.assert_invariants();
+            }
+        }
+    }
+
+    /// The host gets a pointer to an evicted expert only once its bytes are back in RAM.
+    #[test]
+    fn host_reads_wait_for_the_write_back() {
+        const BALLAST: usize = 256 << 20;
+        for duplex in [true, false] {
+            let mut rig = SwapRig::new("swap_host", 2, 48, &[192 << 10], 0.5, 0.75);
+            rig.pool.set_duplex_swap(duplex).unwrap();
+            let ballast = rig.ctx.alloc_device(BALLAST).unwrap();
+            let mut sink = rig.ctx.alloc_pinned(BALLAST).unwrap();
+            let mut reads = 0;
+            for round in 0..6 {
+                rig.pool.expert_hits.iter_mut().enumerate().for_each(|(k, h)| *h = 1 + ((k * 7 + round * 5) % 11) as u64);
+                let keys: Vec<usize> = (0..20).map(|e| (round % 2) * 48 + (e * 2 + round) % 48).collect();
+                let before: Vec<usize> = (0..96).filter(|&k| rig.pool.vram_cache.peek(k).is_some()).collect();
+                let (_, misses) = rig.pool.prepare_exclusive_demand(&rig.compute, &keys, &mut rig.scales).unwrap();
+                let lane = if duplex { &rig.pool.duplex.as_ref().unwrap().stream } else { &rig.pool.copy_stream };
+                unsafe { lane.dtoh_async(sink.as_mut_ptr(), ballast.ptr(), BALLAST).unwrap() };
+                rig.pool.start_exclusive_promote(&misses, 4, 1, &mut rig.scales).unwrap();
+                for k in before.into_iter().filter(|&k| rig.pool.vram_cache.peek(k).is_none()).collect::<Vec<_>>() {
+                    let (ptrs, _) = rig.pool.ram_expert_ptrs(k).unwrap();
+                    for (p, ptr) in ptrs.into_iter().enumerate() {
+                        let words = unsafe { std::slice::from_raw_parts(ptr, rig.lens[k] / 4) };
+                        let bad = words.iter().enumerate().position(|(i, &w)| w != SwapRig::word(k, p, i));
+                        assert_eq!(bad, None, "duplex={duplex}: host read of expert {k} matrix {p}");
+                    }
+                    reads += 1;
+                }
+                rig.pool.fence_promoted(&rig.compute).unwrap();
+                rig.pool.mark_compute_done(&rig.compute).unwrap();
+                rig.check_all("host reads");
+            }
+            assert!(reads >= 12, "{reads} host reads");
+        }
+    }
+
+    /// Fail every step of a batch of swaps in turn. No expert may be lost, and the layer must run
+    /// right afterwards.
+    #[test]
+    fn a_failed_swap_loses_no_expert() {
+        for duplex in [true, false] {
+            let mut rig = SwapRig::new("swap_fault", 2, 48, &[96 << 10], 0.5, 0.75);
+            rig.pool.set_duplex_swap(duplex).unwrap();
+            let mut seed = 3u64;
+            let mut failures = 0;
+            for step in 0..64 {
+                for h in &mut rig.pool.expert_hits {
+                    *h = 1 + (lcg(&mut seed) % 50) as u64;
+                }
+                let active: Vec<usize> = (0..16).map(|i| (i * 3 + step) % 48).collect();
+                rig.pool.fault_in.set(Some(step % 32));
+                let failed = rig.layer(step % 2, &active);
+                rig.pool.fault_in.set(None);
+                if let Err(e) = failed {
+                    assert!(e.to_string().contains("test fault"), "{e}");
+                    failures += 1;
+                    rig.check_all(&format!("duplex={duplex} step {step}"));
+                }
+                rig.layer(step % 2, &active).unwrap();
+                rig.check_all(&format!("duplex={duplex} after step {step}"));
+            }
+            assert!(failures > 40, "{failures} injected failures");
+            // A stream that cannot be drained closes the pool, staging included.
+            rig.pool.copy_stream_poisoned = true;
+            assert!(rig.layer(0, &[0, 1]).is_err());
+            assert!(rig.pool.pf_copy_wave(0, &[], true, &rig.scales).is_err());
+            assert!(rig.pool.finish_exclusive_promote(&rig.compute, &[], 1, 1, &mut rig.scales).is_err());
+        }
+    }
+
+    /// Without room to keep spares, promotions still go through on the copy stream alone.
+    #[test]
+    fn tight_ram_falls_back_to_single_stream_swaps() {
+        let mut rig = SwapRig::new("swap_tight", 2, 48, &[96 << 10], 0.5, 0.7);
+        let free = rig.pool.ram_cache.buckets[0].cache.free_slots();
+        assert!((1..=duplex::MIN_FREE_RAM).contains(&free), "{free} free RAM slots");
+        assert!(rig.pool.duplex_swap());
+        let (mut seed, mut promoted) = (5u64, 0);
+        for round in 0..40 {
+            for h in &mut rig.pool.expert_hits {
+                *h = 1 + (lcg(&mut seed) % 50) as u64;
+            }
+            let active: Vec<usize> = (0..12).map(|i| (i * 4 + round) % 48).collect();
+            promoted += rig.layer(round % 2, &active).unwrap();
+        }
+        assert!(promoted > 40, "{promoted} promotions");
+        assert_eq!(rig.issued(), 0);
+        rig.check_all("tight RAM");
+
+        // A demand for every slot takes the spares back.
+        let mut rig = SwapRig::new("swap_full", 2, 48, &[96 << 10], 0.68, 0.8);
+        assert_eq!(rig.pool.vram_slots(), 49);
+        rig.pool.expert_hits.iter_mut().enumerate().for_each(|(k, h)| *h = (k % 7) as u64);
+        rig.layer(0, &(0..30).collect::<Vec<_>>()).unwrap();
+        assert!(rig.pool.duplex.as_ref().unwrap().holds_spares());
+        rig.pool.vram_cache.release();
+        assert_eq!(rig.pool.vram_cache.free_or_evictable_capacity(), 49 - duplex::SPARES);
+        rig.layer(1, &(0..48).collect::<Vec<_>>()).unwrap();
+        rig.check_all("full layer");
+    }
+
+    /// When `spares` starts empty and only 1–2 unleased VRAM slots are colder than an incoming hot
+    /// expert, `ready_spares` drains those slots into `spares`; `reserve_swap` must still pop a
+    /// spare to promote the key (never stranding spares or leaving GPU `dev_map` stale).
+    #[test]
+    fn duplex_promotes_when_only_one_or_two_colder_slots_exist() {
+        for colder_count in [1usize, 2] {
+            let mut rig = SwapRig::new(&format!("swap_few_colder_{colder_count}"), 2, 48, &[96 << 10], 0.5, 0.75);
+            rig.pool.set_duplex_swap(true).unwrap();
+            assert!(rig.pool.ram_cache.buckets[0].cache.free_slots() > duplex::MIN_FREE_RAM);
+            assert!(rig.pool.duplex.as_ref().unwrap().spares[0].is_empty());
+
+            // Pick one RAM-only expert to promote; mark every resident VRAM expert hotter except `colder_count`.
+            let vram_keys: Vec<usize> = (0..96).filter(|&k| rig.pool.vram_cache.peek(k).is_some()).collect();
+            let hot_ram_key = (0..96).find(|&k| rig.pool.vram_cache.peek(k).is_none()).unwrap();
+            rig.pool.expert_hits.fill(100);
+            for &k in vram_keys.iter().take(colder_count) {
+                rig.pool.expert_hits[k] = 1;
+            }
+            rig.pool.expert_hits[hot_ram_key] = 50;
+
+            let (hits, misses) = rig.pool.prepare_exclusive_demand(&rig.compute, &[hot_ram_key], &mut rig.scales).unwrap();
+            assert!(hits.is_empty());
+            assert_eq!(misses, vec![hot_ram_key]);
+            // `prepare_exclusive_demand` bumped `hot_ram_key` from 50 to 51 (`1 < 51 < 100`).
+            let (promoted, streamed) =
+                rig.pool.finish_exclusive_promote(&rig.compute, &misses, 4, 2, &mut rig.scales).unwrap();
+            rig.compute.synchronize().unwrap();
+
+            assert_eq!(promoted, vec![hot_ram_key], "colder_count={colder_count}: key must promote into freed spare");
+            assert!(streamed.is_empty(), "colder_count={colder_count}: key must not fall back to streaming");
+            assert_eq!(
+                rig.pool.duplex.as_ref().unwrap().spares[0].len(),
+                colder_count - 1,
+                "colder_count={colder_count}: unexpected spare count"
+            );
+            assert!(!rig.pool.dev_map_dirty, "colder_count={colder_count}: dev_map must be flushed");
+
+            // Read GPU `dev_map` back and verify it matches `vram_cache` / `ram_cache` identically.
+            let n = rig.pool.vram_cache.map_slice().len();
+            let mut gpu_map = vec![0i32; n];
+            unsafe {
+                rig.compute
+                    .dtoh_async(gpu_map.as_mut_ptr() as *mut u8, rig.pool.dev_map.ptr(), n * std::mem::size_of::<i32>())
+                    .unwrap();
+            }
+            rig.compute.synchronize().unwrap();
+            for k in 0..n {
+                let expected = match rig.pool.vram_cache.peek(k) {
+                    Some(slot) => slot as i32,
+                    None if rig.pool.ram_cache.peek(k).is_some() => -2,
+                    None => -1,
+                };
+                assert_eq!(gpu_map[k], expected, "colder_count={colder_count}: stale GPU dev_map at expert {k}");
+            }
+            rig.check_all(&format!("few_colder_{colder_count}"));
+        }
+    }
+
+    /// Promotion swaps of Ornith-sized experts (3.5 MB) on one stream and on two.
+    #[test]
+    #[ignore = "3090 timing"]
+    fn duplex_swap_bench() {
+        let mut rig = SwapRig::new("swap_bench", 2, 80, &[3072 * 1024 * 3 / 8], 0.5, 0.75);
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        for n in [1, 2, 4, 8] {
+            let mut row = format!("{n} promotions:");
+            for duplex in [false, true] {
+                rig.pool.set_duplex_swap(duplex).unwrap();
+                let (mut ready, mut drained) = (Vec::new(), Vec::new());
+                for round in 0..40 {
+                    let l = round % 2;
+                    let keys: Vec<usize> =
+                        (l * 80..(l + 1) * 80).filter(|&k| rig.pool.vram_cache.peek(k).is_none()).take(n).collect();
+                    rig.pool.expert_hits.iter_mut().for_each(|h| *h = 1);
+                    keys.iter().for_each(|&k| rig.pool.expert_hits[k] = 9);
+                    let (_, misses) = rig.pool.prepare_exclusive_demand(&rig.compute, &keys, &mut rig.scales).unwrap();
+                    let t = std::time::Instant::now();
+                    let (promoted, _) = rig.pool.start_exclusive_promote(&misses, n, 1, &mut rig.scales).unwrap();
+                    rig.pool.copy_done.synchronize().unwrap();
+                    let up = t.elapsed();
+                    rig.pool.drain_copies().unwrap();
+                    assert_eq!(promoted.len(), n);
+                    // The first round also fills the spares.
+                    if round >= 4 {
+                        ready.push(up.as_secs_f64() * 1e6);
+                        drained.push(t.elapsed().as_secs_f64() * 1e6);
+                    }
+                }
+                let (ready, drained) = (median(ready), median(drained));
+                row += &format!("  {} streams: ready {ready:.0} us, drained {drained:.0} us", 1 + duplex as usize);
+            }
+            println!("{row}");
+        }
     }
 }

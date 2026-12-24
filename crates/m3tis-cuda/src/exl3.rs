@@ -2410,6 +2410,45 @@ mod tests {
         }
     }
 
+    /// The GPU decodes every 16-bit MUL1 state to the bits of `decode_mul1_state`, the reference the
+    /// CPU expert kernel is held to as well (`cpu_mul1` in m3tis-cache).
+    #[test]
+    fn gpu_exl3_mul1_decoder_matches_reference_on_every_state() {
+        use crate::nemotron_h_ops::test_device::{read, upload};
+        use m3tis_format::exl3_ref::{decode_exl3_tile_16x16, decode_mul1_state, Exl3Codebook};
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let s = ctx.stream().unwrap();
+        let kern = Exl3MoeKernels::load(&ctx).unwrap();
+        // Two million random windows leave none of the 65,536 states out.
+        let (k, n, k2) = (2048usize, 1024usize, 6usize);
+        let mut seed = 0x510e_527f_ade6_82d1u64;
+        let trellis: Vec<u32> = (0..k / 16 * (n / 16) * 4 * k2).map(|_| xorshift(&mut seed) as u32).collect();
+        let (d_t, tmp) = (upload(&ctx, &s, &trellis), ctx.alloc_device(k * n * 4).unwrap());
+        let (mut t, mut o) = (d_t.ptr(), tmp.ptr());
+        let (mut nt, mut n0, mut nc, mut w, mut cb) = ((n / 16) as i32, 0i32, n as i32, k2 as i32, Codebook::Mul1 as i32);
+        let mut args = [(&raw mut t).cast(), (&raw mut o).cast(), (&raw mut nt).cast(), (&raw mut n0).cast(),
+            (&raw mut nc).cast(), (&raw mut w).cast(), (&raw mut cb).cast()];
+        unsafe { kern.dequant_tiles_chunk.launch(((n / 16) as u32, (k / 16) as u32, 1), (32, 1, 1), 0, &s, &mut args).unwrap() };
+        let got = read::<f32>(&s, &tmp);
+        let mut seen = std::collections::HashSet::new();
+        let mut diffs = 0;
+        for (i, tile) in trellis.chunks_exact(4 * k2).enumerate() {
+            let want = decode_exl3_tile_16x16(tile, k2, Exl3Codebook::Mul1);
+            for (j, w) in want.iter().enumerate() {
+                let (row, col) = (i / (n / 16) * 16 + j / 16, i % (n / 16) * 16 + j % 16);
+                diffs += usize::from(got[row * n + col].to_bits() != w.to_bits());
+            }
+            for end in (1..=256usize).map(|p| p * k2 / 2) {
+                let at = |bit: usize| trellis[i * 4 * k2 + bit / 32 % (4 * k2)] >> (31 - bit % 32) & 1;
+                let bits = 128 * k2;
+                seen.insert((0..16).fold(0u32, |st, b| st << 1 | at((end + bits - 16 + b) % bits)));
+            }
+        }
+        let values: std::collections::HashSet<u32> = (0..65536).map(|st| decode_mul1_state(st).to_bits()).collect();
+        println!("MUL1 decoder: {} states, {} values, {diffs} diffs in {} weights", seen.len(), values.len(), k * n);
+        assert_eq!((seen.len(), diffs), (65536, 0));
+    }
+
     #[test]
     fn gpu_exl3_mul1_mixed_widths_match_cpu_reference() {
         check_mul1_mixed(2, [[4, 6, 8, 10]; 3]);

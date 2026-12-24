@@ -37,6 +37,8 @@ use crate::weight_cache::{
     compute_weight_fingerprint, is_cache_data_error, PinnedUploader, WeightCacheReader,
     WeightCacheStore, WeightCacheWriter, WeightEntryKind,
 };
+use m3tis_cache::cpu_mul1::{Batch, CpuMul1Engine, CpuMul1Job, Policy, MAX_JOBS};
+use m3tis_cache::cpu_mxfp4::Miss;
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
 use m3tis_cache::{PoolStats, TieredExpertPool, PF_RING_BUFS, PF_WAVE_SLOTS};
 use m3tis_cuda::ark_gdn::{
@@ -44,7 +46,9 @@ use m3tis_cuda::ark_gdn::{
     ArkGdnVerifyBufs,
 };
 use m3tis_cuda::dice::{dice_sample_host_f32, DiceOpsKernels};
-use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
+use m3tis_cuda::exl3::{
+    Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType, MoePart,
+};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, M1F_MAX_PROJ};
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
@@ -3832,6 +3836,16 @@ impl<'a> SplitPicks<'a> {
         Self { picks, wts, experts, ran: vec![false; picks.len()] }
     }
 
+    /// Whether pick `i` counts at all.
+    fn valid(&self, i: usize) -> bool {
+        self.picks[i] >= 0 && (self.picks[i] as usize) < self.experts && self.wts[i] != 0.0
+    }
+
+    /// The picks of one expert.
+    fn picks_of(&self, expert: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..self.picks.len()).filter(move |&i| self.valid(i) && self.picks[i] as usize == expert)
+    }
+
     /// Fill one wave's tables: `slot_of(expert)` for its own picks, `skip` for the others. A pick
     /// an earlier wave ran is never this wave's.
     fn fill(
@@ -3843,9 +3857,8 @@ impl<'a> SplitPicks<'a> {
         slot_of: impl Fn(usize) -> Option<usize>,
     ) {
         for i in 0..self.picks.len() {
-            let (pick, w) = (self.picks[i], self.wts[i]);
-            let valid = pick >= 0 && (pick as usize) < self.experts && w != 0.0;
-            let slot = if valid && !self.ran[i] { slot_of(pick as usize) } else { None };
+            let w = self.wts[i];
+            let slot = if self.valid(i) && !self.ran[i] { slot_of(self.picks[i] as usize) } else { None };
             self.ran[i] |= slot.is_some();
             map[i] = slot.map_or(skip, |s| s as i32);
             let weighed = if out == WaveOut::Combine { self.ran[i] } else { slot.is_some() };
@@ -3906,6 +3919,129 @@ impl WaveLauncher<'_> {
             experts,
             onto,
         )
+    }
+
+    /// Sum the layer's picks from `slot_y` alone, with tables a [`WaveOut::Combine`] fill without
+    /// slots wrote. The last wave does this itself unless some outputs come from the CPU.
+    fn sum(&self, view: &Exl3ExpertsView, map: *const u8, wts: *const u8) -> Result<(), m3tis_cuda::CudaError> {
+        let bytes = self.rows * self.slots * 4;
+        unsafe {
+            self.stream.htod_async(self.d_mapped, map, bytes)?;
+            self.stream.htod_async(self.d_wts, wts, bytes)?;
+        }
+        self.exl3.run_moe_ext_part(
+            self.stream,
+            view,
+            self.sc,
+            self.x,
+            view.dims,
+            InputDType::Bf16,
+            self.d_mapped,
+            self.d_wts,
+            self.d_out,
+            self.rows,
+            self.slots,
+            true,
+            1,
+            false,
+            MoePart::Combine(self.sc.slot_y.ptr()),
+        )
+    }
+}
+
+/// The part of a multi-row wave's RAM misses that P-cores compute where they lie, instead of
+/// bringing them over PCIe ([`m3tis_cache::cpu_mul1`]).
+struct CpuMul1Route {
+    policy: Policy,
+    engine: CpuMul1Engine,
+    x: PinnedHostBuf,      // [VERIFY_MAX_ROWS, D] bf16, the layer's expert input
+    slot_y: PinnedHostBuf, // [VERIFY_MAX_ROWS * top_k, D] f32, one row per pick like the GPU's
+    // The tables of the wave that sums the layer's picks.
+    mapped: PinnedHostBuf, // [VERIFY_MAX_ROWS, top_k] i32
+    wts: PinnedHostBuf,    // [VERIFY_MAX_ROWS, top_k] f32
+}
+
+impl CpuMul1Route {
+    fn new(
+        ctx: &Arc<CudaContext>,
+        cfg: &Qwen35MoeConfig,
+        setting: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, m3tis_cuda::CudaError> {
+        if cfg.codebook != Codebook::Mul1 {
+            return Ok(None);
+        }
+        let Some((policy, engine)) = CpuMul1Engine::configured(setting) else {
+            return Ok(None);
+        };
+        let (d, picks) = (cfg.hidden_size, VERIFY_MAX_ROWS * cfg.num_experts_per_tok);
+        Ok(Some(Self {
+            policy,
+            engine,
+            x: ctx.alloc_pinned(VERIFY_MAX_ROWS * d * 2)?,
+            slot_y: ctx.alloc_pinned(picks * d * 4)?,
+            mapped: ctx.alloc_pinned(picks * 4)?,
+            wts: ctx.alloc_pinned(picks * 4)?,
+        }))
+    }
+
+    /// Move the CPU's share of `streamed` into jobs, experts with the fewest rows first.
+    fn take_share(
+        &self,
+        mr: &MoeRuntime,
+        streamed: &mut Vec<usize>,
+        promoted: &[usize],
+        layer_base: usize,
+        split: &SplitPicks,
+        top_k: usize,
+    ) -> Vec<CpuMul1Job> {
+        if streamed.len() + promoted.len() < self.policy.min_misses {
+            return Vec::new();
+        }
+        let bytes = |&key: &usize| mr.pool.expert_aligned_bytes(key);
+        let mut misses: Vec<Miss> = streamed
+            .iter()
+            .map(|&key| {
+                let rows = split.picks_of(key - layer_base).count();
+                let fits = rows > 0 && CpuMul1Job::is_fast(&mr.pool, key);
+                Miss { key, rows: if fits { rows } else { usize::MAX }, bytes: bytes(&key) }
+            })
+            .collect();
+        let selected = self.policy.budget().select(&mut misses, promoted.iter().map(bytes).sum());
+        let mut jobs = Vec::with_capacity(selected.len());
+        streamed.retain(|&key| {
+            if jobs.len() == MAX_JOBS || !selected.contains(&key) {
+                return true;
+            }
+            let Some(mut job) = CpuMul1Job::for_expert(&mr.pool, &mr.scales, key) else {
+                return true;
+            };
+            split.picks_of(key - layer_base).for_each(|p| job.push_row(p / top_k, p));
+            jobs.push(job);
+            false
+        });
+        jobs
+    }
+
+    /// # Safety
+    /// The RAM slots of the jobs' experts must not change until the batch joins.
+    unsafe fn submit<'a>(&'a mut self, jobs: &'a [CpuMul1Job], cfg: &Qwen35MoeConfig, rows: usize) -> Batch<'a> {
+        let d = cfg.hidden_size;
+        unsafe {
+            // The route readback that chose these experts also completed the download of `x`.
+            let x = std::slice::from_raw_parts(self.x.as_ptr().cast(), rows * d);
+            self.engine.submit_async(x, d, cfg.moe_intermediate_size, 0.0, jobs, self.slot_y.as_f32_mut())
+        }
+    }
+
+    /// Copy the joined jobs' outputs into the GPU's `slot_y`. Neighbouring picks share one copy.
+    fn upload(&self, stream: &Stream, slot_y: CuDevicePtr, d: usize, jobs: &[CpuMul1Job]) -> Result<(), m3tis_cuda::CudaError> {
+        let mut slots: Vec<u32> = jobs.iter().flat_map(|j| j.out_slots()).copied().collect();
+        slots.sort_unstable();
+        for run in slots.chunk_by(|a, b| a + 1 == *b) {
+            let off = run[0] as usize * d * 4;
+            unsafe { stream.htod_async(slot_y + off as u64, self.slot_y.as_ptr().add(off), run.len() * d * 4)? };
+        }
+        Ok(())
     }
 }
 
@@ -5028,6 +5164,8 @@ pub struct Qwen35MoeModel {
     slot_combine: bool,
     /// Queue a layer's expert uploads before its GPU work, so they overlap all of it.
     copies_first: bool,
+    /// Runs part of a wave's RAM misses. `None` when every expert is in VRAM, and when switched off.
+    cpu_mul1: Option<CpuMul1Route>,
     ops: Qwen35Ops,
     tkv: TieredKvKernels,
     remap: RouterRemapKernels,
@@ -6017,6 +6155,7 @@ impl Qwen35MoeModel {
                 let ram_gib = if fits_all_vram { opts.ram_gib.min(0.6) } else { opts.ram_gib };
 
                 let mut pool = TieredExpertPool::open(ctx, pack_path, vram_gib, ram_gib, opts.ram_policy, opts.sqpoll)?;
+                pool.set_duplex_swap(pool.duplex_swap() && env_on("M3TIS_Q35_DUPLEX_SWAP"))?;
                 pool.catalog.require_exl3()?;
                 crate::engine::validate_pack_live_experts(
                     &pool.catalog,
@@ -6294,6 +6433,11 @@ impl Qwen35MoeModel {
         } else {
             None
         };
+        let cpu_mul1 = if all_experts_in_vram_plus_ram && !all_experts_in_vram {
+            CpuMul1Route::new(ctx, &cfg, |name| std::env::var(name).ok())?
+        } else {
+            None
+        };
         Ok((
             Self {
                 ctx: Arc::clone(ctx),
@@ -6316,6 +6460,7 @@ impl Qwen35MoeModel {
                 exl3,
                 slot_combine: env_on("M3TIS_Q35_SLOT_COMBINE"),
                 copies_first: env_on("M3TIS_Q35_COPIES_FIRST"),
+                cpu_mul1,
                 ops,
                 tkv,
                 remap,
@@ -6679,6 +6824,9 @@ impl Qwen35MoeModel {
     /// stream waits for a copy only right before the wave that reads it. A layer whose hit wave
     /// outlasts its copies keeps the other order: there the copies are done in time anyway, and
     /// queueing them first only leaves the GPU idle. On an error the caller must drain both streams.
+    ///
+    /// With `cpu`, P-cores compute a share of the experts that were not promoted, from their RAM
+    /// slots, while all of that runs. A last launch then sums the layer's picks.
     fn run_exclusive_waves(
         &mut self,
         st: &mut Qwen35MoeState,
@@ -6686,6 +6834,7 @@ impl Qwen35MoeModel {
         m: usize,
         vram_slots: usize,
         active_keys: &[usize],
+        mut cpu: Option<&mut CpuMul1Route>,
     ) -> Result<(), Box<dyn Error>> {
         const MAX_PROMOTE: usize = 12;
         const MIN_HITS: u64 = 1;
@@ -6703,11 +6852,25 @@ impl Qwen35MoeModel {
             mr.pool.prepare_exclusive_demand(&self.compute_stream, active_keys, &mut mr.scales)?;
         let copies_first =
             self.copies_first && vram_hits.len() < HITS_PER_COPY * ram_misses.len();
+        let mut cpu_jobs = Vec::new();
+        let mut cpu_batch = None;
         let queued = if copies_first {
             // The route readback drained the last layer, so its copies are done and this is free.
             mr.pool.pf_sync_copies()?;
-            let (promoted, streamed) =
+            let (promoted, mut streamed) =
                 mr.pool.start_exclusive_promote(&ram_misses, MAX_PROMOTE, MIN_HITS, &mut mr.scales)?;
+            // Promotion picked first: a hot expert the CPU ran every time would never reach VRAM.
+            if let Some(cpu) = cpu.as_deref_mut() {
+                let ms = st.moe.as_mut().unwrap();
+                let split =
+                    SplitPicks::new(&ms.h_picks.as_i32_mut()[..p_cnt], &ms.h_wts.as_f32_mut()[..p_cnt], e_cnt);
+                cpu_jobs = cpu.take_share(mr, &mut streamed, &promoted, layer_base, &split, top_k);
+                if !cpu_jobs.is_empty() {
+                    // The RAM slots stay put: the next swap comes after the batch joins, at the
+                    // latest when this function returns.
+                    cpu_batch = Some(unsafe { cpu.submit(&cpu_jobs, &self.cfg, m) });
+                }
+            }
             for (buf, keys) in streamed.chunks(PF_WAVE_SLOTS).take(PF_RING_BUFS).enumerate() {
                 mr.pool.pf_copy_wave(buf, keys, true, &mr.scales)?;
             }
@@ -6734,6 +6897,9 @@ impl Qwen35MoeModel {
         };
         let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
         let mut split = SplitPicks::new(picks, &ms.h_wts.as_f32_mut()[..p_cnt], e_cnt);
+        cpu_jobs.iter().flat_map(|j| j.out_slots()).for_each(|&p| split.ran[p as usize] = true);
+        // The CPU's outputs come last, so then no GPU wave is the one that sums.
+        let gpu_sums = cpu_batch.is_none();
         let skip_v = vram_slots as i32;
         let mut has_run = false;
         if !vram_hits.is_empty() {
@@ -6763,7 +6929,7 @@ impl Qwen35MoeModel {
             )?,
         };
         if !promoted.is_empty() {
-            let out = WaveOut::new(self.slot_combine, streamed.is_empty(), has_run);
+            let out = WaveOut::new(self.slot_combine, gpu_sums && streamed.is_empty(), has_run);
             let map = &mut ms.h_w2_mapped.as_i32_mut()[..p_cnt];
             split.fill(out, skip_v, map, &mut ms.h_w2_wts.as_f32_mut()[..p_cnt], |e| {
                 mr.pool.vram_cache.peek(layer_base + e)
@@ -6786,7 +6952,7 @@ impl Qwen35MoeModel {
                 }
                 mr.pool.pf_stage_htod_wave(&self.compute_stream, buf, keys, true, &mr.scales)?;
             }
-            let out = WaveOut::new(self.slot_combine, chunks.peek().is_none(), has_run);
+            let out = WaveOut::new(self.slot_combine, gpu_sums && chunks.peek().is_none(), has_run);
             let table = i * p_cnt..(i + 1) * p_cnt;
             let map = &mut ms.h_st_mapped.as_i32_mut()[table.clone()];
             split.fill(out, PF_SCALE_SLOTS as i32, map, &mut ms.h_st_wts.as_f32_mut()[table.clone()], |e| {
@@ -6806,10 +6972,29 @@ impl Qwen35MoeModel {
                 }
             }
         }
-        if !has_run {
+        drop(cpu_batch); // Joins the CPU workers.
+        if let Some(cpu) = cpu.filter(|_| !gpu_sums) {
+            cpu.upload(&self.compute_stream, ms.exl3_sc.slot_y.ptr(), d, &cpu_jobs)?;
+            let (map, wts) = (&mut cpu.mapped.as_i32_mut()[..p_cnt], &mut cpu.wts.as_f32_mut()[..p_cnt]);
+            split.fill(WaveOut::Combine, skip_v, map, wts, |_| None);
+            waves.sum(&view, cpu.mapped.as_ptr(), cpu.wts.as_ptr())?;
+            mr.pool.stats.cpu_hits += cpu_jobs.len() as u64;
+        } else if !has_run {
             self.compute_stream.memset_d32_async(ms.routed_out_f32.ptr(), 0, m * d)?;
         }
         Ok(())
+    }
+
+    /// Whether a wave of `m` rows may hand RAM misses to the CPU. One row never does: serial decode
+    /// misses too few experts to pay for it. Neither does a REAP trace, which records GPU outputs.
+    /// Outputs of either side reach the sum through `slot_y`, and the batch starts with the copies.
+    fn cpu_may_help(&self, m: usize) -> bool {
+        (2..=VERIFY_MAX_ROWS).contains(&m)
+            && self.cpu_mul1.is_some()
+            && self.all_experts_in_vram_plus_ram
+            && self.reap_profile.is_none()
+            && self.slot_combine
+            && self.copies_first
     }
 
     /// Execute shared + routed MoE for one layer `l` on `m` tokens (`normed[m, D]` -> `sh_out_f32`, `sh_gate_logit`, `routed_out_f32`).
@@ -7175,6 +7360,11 @@ impl Qwen35MoeModel {
                     .dtoh_async(ms.h_picks.as_mut_ptr(), ms.d_picks.ptr(), p_cnt * 4)?;
                 self.compute_stream
                     .dtoh_async(ms.h_wts.as_mut_ptr(), ms.d_wts.ptr(), p_cnt * 4)?;
+                if self.cpu_may_help(m)
+                    && let Some(cpu) = &mut self.cpu_mul1
+                {
+                    self.compute_stream.dtoh_async(cpu.x.as_mut_ptr(), st.normed.ptr(), m * d * 2)?;
+                }
             }
         }
         self.compute_stream.synchronize()?;
@@ -7213,7 +7403,12 @@ impl Qwen35MoeModel {
             // - Only genuinely repeated hot RAM experts (`hits >= 2`, up to 4/layer) promote via
             //   exclusive `DtoH(victim -> free_ram_slot) + HtoD(ram -> vram)` swap.
             // - Cold 1-hit tail experts stream straight through `pf_stage` (zero VRAM eviction & zero DtoH!).
-            if let Err(e) = self.run_exclusive_waves(st, l, m, vram_slots, &small_active_keys) {
+            let mut cpu = if self.cpu_may_help(m) { self.cpu_mul1.take() } else { None };
+            let res = self.run_exclusive_waves(st, l, m, vram_slots, &small_active_keys, cpu.as_mut());
+            if let Some(cpu) = cpu {
+                self.cpu_mul1 = Some(cpu);
+            }
+            if let Err(e) = res {
                 // Copies may still be landing in promoted or stage slots, and reading host tables.
                 let drained = self.compute_stream.synchronize();
                 self.moe.as_mut().unwrap().pool.drain_copies()?;
@@ -14523,6 +14718,7 @@ fn splice_vision_embeds_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn qwen35_state_invalidate_live_clears_all_live_metadata() {
@@ -17352,6 +17548,13 @@ mod tests {
         hits: usize,
         promoted: usize,
         streamed: usize,
+        cpu: usize,
+    }
+
+    impl Split {
+        fn misses(&self) -> usize {
+            self.promoted + self.streamed + self.cpu
+        }
     }
 
     /// Run the MoE block of layer `l` on `rows` random rows. Returns the bits of the routed output,
@@ -17394,6 +17597,7 @@ mod tests {
             hits: (now.vram_hits - stats.vram_hits) as usize,
             promoted,
             streamed: (now.vram_misses - stats.vram_misses) as usize - promoted,
+            cpu: (now.cpu_hits - stats.cpu_hits) as usize,
         };
         Ok((out, split, secs))
     }
@@ -17569,6 +17773,7 @@ mod tests {
                     for (on, var) in [(model.slot_combine, "M3TIS_Q35_SLOT_COMBINE"), (model.copies_first, "M3TIS_Q35_COPIES_FIRST")] {
                         assert_eq!(on, std::env::var(var).as_deref() != Ok("0"), "{var}");
                     }
+                    model.cpu_mul1 = None; // It rounds differently.
                     (model.slot_combine, model.copies_first) = (false, copies_first);
                     let sums = run(&mut model, &mut st, cap);
                     assert!(diffs(&sums, &want) > 0, "the wave-by-wave sum should depend on the split");
@@ -17588,8 +17793,9 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// A streamed expert that cannot be copied fails the layer with uploads and waves in flight.
-    /// The layers after it must still be exact.
+    /// A streamed expert that cannot be copied fails the layer with uploads and waves in flight, and
+    /// in the last mode CPU jobs too. The layers after it must still be exact, or as close as the
+    /// CPU's rounding allows.
     #[test]
     fn gpu_qwen35_failed_stream_wave_leaves_later_layers_exact() {
         let base = std::env::temp_dir().join(format!("m3tis_qwen35_split_err_{}", std::process::id()));
@@ -17614,6 +17820,7 @@ mod tests {
             };
             let (mut model, st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
             model.slot_combine = true; // The failures change later splits, so the bits must not depend on them.
+            model.cpu_mul1 = None;
             (model, st)
         };
         let (mut model, mut st) = load();
@@ -17623,10 +17830,13 @@ mod tests {
             calls.iter().map(|&(l, rows, seed)| moe_layer_bits(&mut model, &mut st, l, rows, seed).unwrap().0).collect();
         drop((model, st));
 
-        for copies_first in [true, false] {
+        for (copies_first, cpu) in [(true, false), (false, false), (true, true)] {
             let (mut model, mut st) = load();
             model.copies_first = copies_first;
-            let mut failed = 0;
+            if cpu {
+                model.cpu_mul1 = cpu_route(&model, &[]);
+            }
+            let (mut failed, mut close) = (0, Closeness::default());
             for (i, &(l, rows, seed)) in calls.iter().enumerate() {
                 if i % 4 == 0 {
                     // Drop one expert of layer 3 that lives only in RAM, then route to it.
@@ -17640,10 +17850,323 @@ mod tests {
                     failed += usize::from(res.is_err());
                 }
                 let got = moe_layer_bits(&mut model, &mut st, l, rows, seed).unwrap().0;
-                assert!(got == want[i], "copies_first={copies_first}: layer {l} after {failed} failures");
+                assert!(cpu || got == want[i], "copies_first={copies_first}: layer {l} after {failed} failures");
+                close.add_bits(&got, &want[i]);
             }
-            println!("copies_first={copies_first}: {failed} failed layers, every other layer exact");
-            assert!(failed >= 3);
+            let cpu_hits = model.moe.as_ref().unwrap().pool.stats.cpu_hits;
+            println!("copies_first={copies_first}: {failed} failed layers, {cpu_hits} experts on the CPU, others {close}");
+            assert!(failed >= 3 && (cpu_hits > 0) == cpu && close.rel_rms < 1e-3);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The CPU route with `set` as its only settings.
+    fn cpu_route(model: &Qwen35MoeModel, set: &[(&str, &str)]) -> Option<CpuMul1Route> {
+        let setting = |name: &str| set.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        CpuMul1Route::new(&model.ctx, &model.cfg, setting).unwrap()
+    }
+
+    /// The largest differences between outputs that should agree but for rounding.
+    #[derive(Debug, Clone, Copy)]
+    struct Closeness {
+        max_abs: f64,
+        rel_rms: f64,
+        min_cos: f64,
+    }
+
+    impl Default for Closeness {
+        fn default() -> Self {
+            Self { max_abs: 0.0, rel_rms: 0.0, min_cos: 1.0 }
+        }
+    }
+
+    impl std::fmt::Display for Closeness {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "max_abs {:.2e}, rel_rms {:.2e}, min_cos {:.9}", self.max_abs, self.rel_rms, self.min_cos)
+        }
+    }
+
+    impl Closeness {
+        fn add(&mut self, a: &[f32], b: &[f32]) {
+            let (mut aa, mut bb, mut ab, mut dd) = (0f64, 0f64, 0f64, 0f64);
+            for (&a, &b) in a.iter().zip(b) {
+                let (a, b) = (a as f64, b as f64);
+                self.max_abs = self.max_abs.max((a - b).abs());
+                (aa, bb, ab, dd) = (aa + a * a, bb + b * b, ab + a * b, dd + (a - b) * (a - b));
+            }
+            assert!(a.len() == b.len() && aa > 0.0 && bb > 0.0 && dd.is_finite());
+            self.rel_rms = self.rel_rms.max((dd / bb).sqrt());
+            self.min_cos = self.min_cos.min(ab / (aa * bb).sqrt());
+        }
+
+        fn add_bits(&mut self, a: &[u32], b: &[u32]) {
+            let floats = |v: &[u32]| -> Vec<f32> { v.iter().map(|&b| f32::from_bits(b)).collect() };
+            self.add(&floats(a), &floats(b));
+        }
+    }
+
+    /// Swapping experts over both PCIe directions at once moves the same bytes as one direction after
+    /// the other: every layer keeps the bits it has when all experts are in VRAM, while most layers
+    /// evict several. The uploads of mid-sized experts are long enough to still run when the next
+    /// layer starts.
+    #[test]
+    fn gpu_qwen35_duplex_swaps_keep_every_bit() {
+        let base = std::env::temp_dir().join(format!("m3tis_qwen35_duplex_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (ckpt, pack) = (base.join("ckpt"), base.join("experts.m3tis"));
+        fs::create_dir_all(&ckpt).unwrap();
+        let synth = SynthMoe { d: 1024, inter: 512, experts: 64, top_k: 8, mul1: true };
+        synth.write_ckpt(&ckpt);
+        synth.write_pack(&pack, |_| 3);
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let gib = |slots: usize| (slots * 3 * 1024 * 512 * 3 / 8) as f64 / (1u64 << 30) as f64;
+        let load = |slots: Option<(usize, usize)>| {
+            let mut opts = LoadOptions {
+                max_ctx: 128,
+                max_chunk_rows: 32,
+                pack_dense_q4: false,
+                pack_head_q4: false,
+                prefix_cache_slots: 0,
+                ..Default::default()
+            };
+            if let Some((vram, ram)) = slots {
+                (opts.vram_gib, opts.ram_gib) = (Some(gib(vram + 16)), gib(ram));
+            }
+            let (mut model, st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            (model.cpu_mul1, model.slot_combine) = (None, true);
+            (model, st)
+        };
+        let calls: Vec<(usize, usize, u64)> =
+            (0..480).map(|i| (i % SynthMoe::LAYERS, [5, 1, 8, 2, 5, 3, 1][i % 7], 1 + i as u64)).collect();
+        let run = |model: &mut Qwen35MoeModel, st: &mut Qwen35MoeState| -> Vec<(Vec<u32>, Split)> {
+            calls.iter().map(|&(l, rows, seed)| moe_layer_bits(model, st, l, rows, seed).unwrap()).collect()
+        };
+        let (mut model, mut st) = load(None);
+        // As above: the same kernels as the split path, with every expert a hit.
+        (model.all_experts_in_vram, model.all_experts_in_vram_plus_ram) = (false, true);
+        let want = run(&mut model, &mut st);
+        drop((model, st));
+        for (vram, ram) in [(80, 220), (160, 110)] {
+            let mut splits = Vec::new();
+            for duplex in [true, false] {
+                let (mut model, mut st) = load(Some((vram, ram)));
+                assert!(model.all_experts_in_vram_plus_ram && !model.all_experts_in_vram);
+                let pool = &mut model.moe.as_mut().unwrap().pool;
+                let off = |var: &str| std::env::var(var).as_deref() == Ok("0");
+                assert_eq!(pool.duplex_swap(), !off("M3TIS_DUPLEX_SWAP") && !off("M3TIS_Q35_DUPLEX_SWAP"));
+                pool.set_duplex_swap(duplex).unwrap();
+                assert_eq!(pool.duplex_swap(), duplex);
+                let got = run(&mut model, &mut st);
+                let diffs: usize =
+                    got.iter().zip(&want).map(|((a, _), (b, _))| a.iter().zip(b).filter(|(a, b)| a != b).count()).sum();
+                let promoted: usize = got.iter().map(|(_, s)| s.promoted).sum();
+                let several = got.iter().filter(|(_, s)| s.promoted > 1).count();
+                println!("{vram}+{ram} duplex={duplex}: {promoted} swaps, {several} of {} layers with several, {diffs} bit diffs", got.len());
+                assert_eq!(diffs, 0);
+                assert!(promoted > 400 && several > 100);
+                splits.push(got.iter().map(|(_, s)| *s).collect::<Vec<_>>());
+            }
+            // Spare slots shift evictions by a slot or two, not the hit rate.
+            let misses = |s: &[Split]| s.iter().map(Split::misses).sum::<usize>() as f64;
+            let ratio = misses(&splits[0]) / misses(&splits[1]);
+            println!("  misses with duplex swaps: {:.3}x", ratio);
+            assert!((0.95..1.05).contains(&ratio));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// P-cores run part of a verify layer's misses. Outputs stay within rounding of the GPU's, the
+    /// CPU's experts cost no PCIe traffic and count once, and every layer outside the gate keeps its
+    /// bits.
+    #[test]
+    fn gpu_qwen35_cpu_mul1_takes_a_share_of_verify_misses() {
+        let base = std::env::temp_dir().join(format!("m3tis_qwen35_hybrid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ckpt = base.join("ckpt");
+        fs::create_dir_all(&ckpt).unwrap();
+        let synth = SynthMoe { d: 1024, inter: 512, experts: 64, top_k: 8, mul1: true };
+        synth.write_ckpt(&ckpt);
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let calls: Vec<(usize, usize, u64)> =
+            (0..160).map(|i| (i % SynthMoe::LAYERS, [5, 1, 8, 2, 5, 3, 8, 1, 16][i % 9], 1 + i as u64)).collect();
+        // 4 bpw runs on the CPU too, but too slowly to be worth it.
+        for widths in [&[3u8][..], &[2, 3, 4]] {
+            let pack = base.join(format!("experts{}.m3tis", widths.len()));
+            synth.write_pack(&pack, |key| widths[key % widths.len()]);
+            let widest = *widths.iter().max().unwrap() as usize;
+            let gib = |slots: usize| (slots * 3 * 1024 * 512 * widest / 8) as f64 / (1u64 << 30) as f64;
+            let opts = LoadOptions {
+                max_ctx: 128,
+                max_chunk_rows: 32,
+                vram_gib: Some(gib(80 * widths.len().min(2) + 16)),
+                ram_gib: gib(400),
+                pack_dense_q4: false,
+                pack_head_q4: false,
+                prefix_cache_slots: 0,
+                ..Default::default()
+            };
+            let run = |setup: &dyn Fn(&mut Qwen35MoeModel)| {
+                let (mut model, mut st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
+                assert!(model.all_experts_in_vram_plus_ram && !model.all_experts_in_vram);
+                assert_eq!(model.cpu_mul1.is_some(), std::env::var("M3TIS_CPU_MUL1").as_deref() != Ok("0"));
+                (model.slot_combine, model.copies_first) = (true, true);
+                setup(&mut model);
+                let out: Vec<_> = calls
+                    .iter()
+                    .map(|&(l, rows, seed)| moe_layer_bits(&mut model, &mut st, l, rows, seed).unwrap())
+                    .collect();
+                (out, model.moe.as_ref().unwrap().pool.stats)
+            };
+            let (gpu, gpu_stats) = run(&|m| m.cpu_mul1 = None);
+            let (hybrid, stats) = run(&|m| m.cpu_mul1 = cpu_route(m, &[]));
+
+            let (mut close, mut layers, mut exact) = (Closeness::default(), 0, 0);
+            for (i, ((got, s), (want, g))) in hybrid.iter().zip(&gpu).enumerate() {
+                let rows = calls[i].1;
+                assert_eq!((s.hits, s.promoted, s.misses()), (g.hits, g.promoted, g.misses()), "the CPU changed the caching");
+                if s.cpu == 0 {
+                    assert!(got == want, "layer {i} did not use the CPU and must be exact");
+                    exact += 1;
+                } else {
+                    assert!(rows > 1 && s.misses() >= Policy::default().min_misses);
+                    close.add_bits(got, want);
+                    layers += 1;
+                }
+            }
+            let cpu: usize = hybrid.iter().map(|(_, s)| s.cpu).sum();
+            println!("{widths:?}: {cpu} experts of {layers} layers on the CPU, {close}; {exact} layers exact without it");
+            assert!(layers > 40 && close.rel_rms < 1e-3 && close.min_cos > 0.999_999);
+            // Each expert counts once, by where it ran.
+            assert_eq!(stats.cpu_hits as usize, cpu);
+            assert_eq!(stats.vram_hits, gpu_stats.vram_hits);
+            assert_eq!(stats.vram_misses + stats.cpu_hits, gpu_stats.vram_misses);
+            assert_eq!(stats.ram_hits + stats.cpu_hits, gpu_stats.ram_hits);
+            assert_eq!(gpu_stats.cpu_hits + stats.disk_misses, 0);
+            let saved = gpu_stats.ram_to_vram_bytes - stats.ram_to_vram_bytes;
+            assert!(saved > 0 && stats.htod_bytes + saved == gpu_stats.htod_bytes);
+            if widths.len() == 1 {
+                assert_eq!(saved, stats.cpu_hits * (3 * 1024 * 512 * 3 / 8));
+            }
+
+            // Whatever closes the gate restores the GPU's bits.
+            let same = |name: &str, setup: &dyn Fn(&mut Qwen35MoeModel)| {
+                let (out, stats) = run(setup);
+                assert_eq!(stats.cpu_hits, 0, "{name}");
+                assert!(out == gpu, "{name}");
+            };
+            same("switched off", &|m| m.cpu_mul1 = cpu_route(m, &[("M3TIS_CPU_MUL1", "0")]));
+            same("no share", &|m| m.cpu_mul1 = cpu_route(m, &[("M3TIS_CPU_MUL1_SHARE", "0")]));
+            same("too few misses", &|m| m.cpu_mul1 = cpu_route(m, &[("M3TIS_CPU_MUL1_MIN_MISSES", "65")]));
+            same("uploads last", &|m| (m.cpu_mul1, m.copies_first) = (cpu_route(m, &[]), false));
+            same("REAP trace", &|m| {
+                m.cpu_mul1 = cpu_route(m, &[]);
+                m.reap_profile = Some(m3tis_format::reap::ReapProfile::new(SynthMoe::LAYERS, 64).with_top_k(8));
+            });
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// What the CPU's rounding does to the logits of verify chunks through four whole layers, next to
+    /// what the order of summing the waves does (`M3TIS_Q35_SLOT_COMBINE=0`). In a few rows
+    /// rounding decides between two experts of equal weight at the end of the router's top 8, and
+    /// random experts have nothing in common, so those rows move visibly. All others hardly do.
+    #[test]
+    fn gpu_qwen35_cpu_mul1_keeps_the_logits() {
+        let base = std::env::temp_dir().join(format!("m3tis_qwen35_hybrid_fwd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (ckpt, pack) = (base.join("ckpt"), base.join("experts.m3tis"));
+        fs::create_dir_all(&ckpt).unwrap();
+        let synth = SynthMoe { d: 1024, inter: 512, experts: 64, top_k: 8, mul1: true };
+        synth.write_ckpt(&ckpt);
+        synth.write_pack(&pack, |_| 3);
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let gib = |slots: usize| (slots * 3 * 1024 * 512 * 3 / 8) as f64 / (1u64 << 30) as f64;
+        let opts = LoadOptions {
+            max_ctx: 512,
+            max_chunk_rows: 32,
+            vram_gib: Some(gib(96 + 16)),
+            ram_gib: gib(200),
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            prefix_cache_slots: 0,
+            ..Default::default()
+        };
+        let vocab = SynthMoe::VOCAB;
+        let token = |i: usize| ((i * 29 + i * i * 7 + 3) % 62) as i32;
+        // Sixty verify chunks. `fresh`: each after its own prompt, so nothing builds up between them.
+        // Otherwise they continue one sequence, and a difference in one lives on in the next. Prompts
+        // of up to 16 tokens run like verify chunks; longer ones sum their VRAM hits in random order.
+        let run = |fresh: bool, setup: &dyn Fn(&mut Qwen35MoeModel)| -> (Vec<Vec<f32>>, u64) {
+            let (mut model, mut st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            (model.slot_combine, model.copies_first) = (true, true);
+            setup(&mut model);
+            let mut rows = Vec::new();
+            for round in 0..60 {
+                if fresh || round == 0 {
+                    let prompt: Vec<i32> = (0..12).map(|i| token(50 * round + i)).collect();
+                    st.reset(&model.compute_stream).unwrap();
+                    model.prefill_cached(&mut st, &prompt, &[]).unwrap();
+                }
+                let (m, accept) = ([5, 8, 5, 3][round % 4], 1 + round % 5);
+                let (pos, draft): (usize, Vec<i32>) = (st.pos, (0..m).map(|r| token(1000 + 10 * round + r)).collect());
+                model.forward_chunk(&mut st, &draft, pos, false, m, false, false, ForwardOpts::default()).unwrap();
+                model.compute_stream.synchronize().unwrap();
+                rows.extend(st.h_logits.as_f32_mut()[..m * vocab].chunks_exact(vocab).map(<[f32]>::to_vec));
+                model.commit_verify(&mut st, &draft[..accept.min(m)]).unwrap();
+            }
+            (rows, model.moe.as_ref().unwrap().pool.stats.cpu_hits)
+        };
+        let softmax = |z: &[f32]| -> Vec<f64> {
+            let top = z.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+            let e: Vec<f64> = z.iter().map(|&v| (v as f64 - top).exp()).collect();
+            let sum: f64 = e.iter().sum();
+            e.iter().map(|v| v / sum).collect()
+        };
+        let argmax = |z: &[f32]| z.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        for fresh in [true, false] {
+            let (want, none) = run(fresh, &|m| m.cpu_mul1 = None);
+            assert_eq!(none, 0);
+            let compare = |name: &str, got: &[Vec<f32>]| {
+                let mut close = Closeness::default();
+                // By how much the reference preferred its own token over the one that won.
+                let (mut kl, mut flips) = (Vec::new(), Vec::new());
+                for (g, w) in got.iter().zip(&want) {
+                    close.add(g, w);
+                    let (p, q) = (softmax(w), softmax(g));
+                    kl.push(p.iter().zip(&q).map(|(p, q)| p * (p / q).ln()).sum::<f64>());
+                    if argmax(g) != argmax(w) {
+                        flips.push(w[argmax(w)] - w[argmax(g)]);
+                    }
+                }
+                kl.sort_by(f64::total_cmp);
+                let same = kl.len() - flips.len();
+                let widest = flips.iter().fold(0f32, |a, &b| a.max(b));
+                let mean = kl.iter().sum::<f64>() / kl.len() as f64;
+                println!("  {name}: {close}, KL mean {mean:.1e} median {:.1e} p90 {:.1e} max {:.1e}, argmax {same}/{} (flips within {widest:.1e})",
+                    kl[kl.len() / 2], kl[kl.len() * 9 / 10], kl[kl.len() - 1], kl.len());
+                (mean, kl[kl.len() / 2], kl[kl.len() * 9 / 10], same as f64 / kl.len() as f64, widest)
+            };
+            let mut lead: Vec<f32> = want
+                .iter()
+                .map(|w| {
+                    let mut w = w.clone();
+                    w.sort_by(|a, b| b.total_cmp(a));
+                    w[0] - w[1]
+                })
+                .collect();
+            lead.sort_by(f32::total_cmp);
+            println!("fresh={fresh}: logits against the GPU's, whose first token leads by {:.1e} in the median", lead[lead.len() / 2]);
+            assert!(run(fresh, &|m| m.cpu_mul1 = None).0 == want, "the GPU path must repeat its own bits");
+            compare("GPU, summed wave by wave", &run(fresh, &|m| (m.cpu_mul1, m.slot_combine) = (None, false)).0);
+            for share in ["0.45", "1"] {
+                let on = |m: &mut Qwen35MoeModel| m.cpu_mul1 = cpu_route(m, &[("M3TIS_CPU_MUL1_SHARE", share)]);
+                let (got, experts) = run(fresh, &on);
+                let (mean, median, p90, same, widest) = compare(&format!("CPU share {share}, {experts} experts"), &got);
+                assert!(experts > 200 && mean < 1e-3 && median < 1e-4 && p90 < 1e-3 && same > 0.95, "share {share}");
+                assert!(widest <= lead[lead.len() / 2], "a clear winner lost");
+                // Nothing may depend on which side is faster.
+                assert!(run(fresh, &on).0 == got, "the hybrid must repeat its own bits");
+            }
         }
         let _ = fs::remove_dir_all(&base);
     }
@@ -17720,6 +18243,132 @@ mod tests {
                     );
                 }
             }
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Layer and whole-pass time with Ornith's expert size, by rows and VRAM misses: swaps one way at
+    /// a time, over both PCIe directions, and with P-cores taking a share of the misses. First with
+    /// hit counts that make every miss worth a VRAM slot, then with those of the random routes, which
+    /// after a while swap nothing.
+    /// `M3TIS_BENCH_CPU="share:workers,..."` picks other shares and worker counts.
+    #[test]
+    #[ignore = "GPU and CPU microbenchmark, writes a 0.9 GB pack to the temp dir"]
+    fn gpu_qwen35_duplex_and_cpu_bench() {
+        let base = std::env::temp_dir().join(format!("m3tis_qwen35_hybrid_bench_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (ckpt, pack) = (base.join("ckpt"), base.join("experts.m3tis"));
+        fs::create_dir_all(&ckpt).unwrap();
+        let synth = SynthMoe { d: 3072, inter: 1024, experts: 64, top_k: 8, mul1: true };
+        synth.write_ckpt(&ckpt);
+        synth.write_pack(&pack, |_| 3);
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let gib = |slots: usize| (slots * 3 * 3072 * 1024 * 3 / 8) as f64 / (1u64 << 30) as f64;
+        let opts = LoadOptions {
+            max_ctx: 4096,
+            max_chunk_rows: 32,
+            vram_gib: Some(gib(200 + 16)),
+            ram_gib: gib(258),
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            prefix_cache_slots: 0,
+            ..Default::default()
+        };
+        let mut modes = vec![("one way".to_owned(), false, None), ("duplex".to_owned(), true, None)];
+        let cpu = std::env::var("M3TIS_BENCH_CPU").unwrap_or(format!("{}:0", Policy::default().share));
+        for mode in cpu.split(',') {
+            let (share, workers) = mode.split_once(':').unwrap();
+            modes.push((format!("cpu {mode}"), true, Some((share.to_owned(), workers.to_owned()))));
+        }
+        const ROWS: [usize; 3] = [1, 5, 8];
+        let calls: Vec<(usize, usize, u64)> =
+            (0..1800).map(|i| (i % SynthMoe::LAYERS, ROWS[i / 4 % 3], 1 + i as u64)).collect();
+        // Per mode: microseconds by (all swap, rows, misses), CPU and swapped experts by the same, and
+        // whole passes by rows.
+        let median = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+        };
+        let mut table: Vec<BTreeMap<(bool, usize, usize), (Vec<f64>, usize, usize)>> = vec![BTreeMap::new(); modes.len()];
+        let mut passes: Vec<BTreeMap<usize, (Vec<f64>, u64, usize)>> = vec![BTreeMap::new(); modes.len()];
+        for _ in 0..2 {
+            for (m, (_, duplex, cpu)) in modes.iter().enumerate() {
+                let (mut model, mut st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
+                assert!(model.all_experts_in_vram_plus_ram);
+                model.moe.as_mut().unwrap().pool.set_duplex_swap(*duplex).unwrap();
+                model.cpu_mul1 = cpu.as_ref().and_then(|(share, workers)| {
+                    cpu_route(&model, &[("M3TIS_CPU_MUL1_SHARE", share), ("M3TIS_CPU_MUL1_THREADS", workers)])
+                });
+                let mut rng = 1u64;
+                for (i, &(l, rows, seed)) in calls.iter().enumerate() {
+                    let swap = i < calls.len() / 2;
+                    let pool = &mut model.moe.as_mut().unwrap().pool;
+                    for k in 0..pool.expert_hits.len() {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        if swap {
+                            let resident = pool.vram_cache.peek(k).is_some();
+                            pool.expert_hits[k] = (rng >> 59) + if resident { 1 } else { 1000 };
+                        } else if i == calls.len() / 2 {
+                            pool.expert_hits[k] = 1;
+                        }
+                    }
+                    let (_, split, secs) = moe_layer_run(&mut model, &mut st, l, rows, seed).unwrap();
+                    if i % (calls.len() / 2) >= 50 {
+                        let cell = table[m].entry((swap, rows, split.misses())).or_default();
+                        cell.0.push(secs * 1e6);
+                        cell.1 += split.promoted;
+                        cell.2 += split.cpu;
+                    }
+                }
+                for round in 0..300 {
+                    let rows = ROWS[round % 3];
+                    let tokens: Vec<i32> = (0..rows).map(|r| ((round * 31 + r * 17 + round * round) % 62) as i32).collect();
+                    let (pos, before) = (st.pos, model.moe.as_ref().unwrap().pool.stats);
+                    let t = Instant::now();
+                    model.forward_chunk(&mut st, &tokens, pos, rows == 1, rows, false, false, ForwardOpts::default()).unwrap();
+                    model.compute_stream.synchronize().unwrap();
+                    let cell = passes[m].entry(rows).or_default();
+                    cell.0.push(t.elapsed().as_secs_f64() * 1e6 / SynthMoe::LAYERS as f64);
+                    let now = model.moe.as_ref().unwrap().pool.stats;
+                    cell.1 += now.vram_misses - before.vram_misses + now.cpu_hits - before.cpu_hits;
+                    cell.2 += SynthMoe::LAYERS;
+                    if rows == 1 {
+                        st.pos += 1;
+                        st.live_tokens.push(tokens[0]);
+                    } else {
+                        model.commit_verify(&mut st, &tokens[..rows / 2]).unwrap();
+                    }
+                }
+            }
+        }
+        let names: Vec<&str> = modes.iter().map(|m| m.0.as_str()).collect();
+        println!("MoE layer, median us (swapped, CPU experts per layer): rows misses layers | {}", names.join(" | "));
+        for swap in [true, false] {
+            println!("  {}", if swap { "every miss swaps" } else { "random routes" });
+            let cells = table[0].iter().filter(|(k, v)| k.0 == swap && v.0.len() >= 20);
+            for (rows, misses) in cells.map(|(k, _)| (k.1, k.2)).collect::<Vec<_>>() {
+                let cells: Vec<String> = table
+                    .iter_mut()
+                    .map(|t| {
+                        let (us, swapped, cpu) = t.entry((swap, rows, misses)).or_default();
+                        let per = |n: usize| n as f64 / us.len().max(1) as f64;
+                        let (swapped, cpu) = (per(*swapped), per(*cpu));
+                        format!("{:6.0} ({swapped:.1} {cpu:.1})", median(us))
+                    })
+                    .collect();
+                println!("  {rows} {misses:2} {:4} | {}", table[0][&(swap, rows, misses)].0.len(), cells.join(" | "));
+            }
+        }
+        println!("Whole pass, median us per layer (misses per layer): rows | {}", names.join(" | "));
+        for rows in ROWS {
+            let cells: Vec<String> = passes
+                .iter_mut()
+                .map(|p| {
+                    let (us, misses, layers) = p.get_mut(&rows).unwrap();
+                    format!("{:7.0} ({:.1})", median(us), *misses as f64 / *layers as f64)
+                })
+                .collect();
+            println!("  {rows} | {}", cells.join(" | "));
         }
         fs::remove_dir_all(&base).unwrap();
     }

@@ -8,7 +8,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     let cxx = env::var("CXX").unwrap_or_else(|_| "g++".to_string());
-    let build_unit = |rel_src: &str, obj_name: &str, lib_name: &str| {
+    let build_unit = |rel_src: &str, obj_name: &str, lib_name: &str, extra: &[&str]| {
         let src = root.join(rel_src);
         let obj = out_dir.join(obj_name);
         let lib = out_dir.join(format!("lib{lib_name}.a"));
@@ -26,6 +26,9 @@ fn main() {
                 "-fno-exceptions",
                 "-fno-rtti",
                 "-pthread",
+            ])
+            .args(extra)
+            .args([
                 "-c",
                 src.to_str().unwrap(),
                 "-o",
@@ -44,9 +47,11 @@ fn main() {
     };
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    build_unit("kernels/exl3_cpu.cpp", "exl3_cpu.o", "m3tis_exl3_cpu");
-    build_unit("kernels/mxfp4_cpu.cpp", "mxfp4_cpu.o", "m3tis_mxfp4_cpu");
-    build_unit("kernels/ddr5_kv_cpu.cpp", "ddr5_kv_cpu.o", "m3tis_ddr5_kv_cpu");
+    println!("cargo:rerun-if-changed={}", root.join("kernels/cpu_pool.h").display());
+    // The MUL1 decoder's round-to-binary16 steps must not be fused into other operations.
+    build_unit("kernels/exl3_cpu.cpp", "exl3_cpu.o", "m3tis_exl3_cpu", &["-ffp-contract=off"]);
+    build_unit("kernels/mxfp4_cpu.cpp", "mxfp4_cpu.o", "m3tis_mxfp4_cpu", &[]);
+    build_unit("kernels/ddr5_kv_cpu.cpp", "ddr5_kv_cpu.o", "m3tis_ddr5_kv_cpu", &[]);
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=pthread");
 }

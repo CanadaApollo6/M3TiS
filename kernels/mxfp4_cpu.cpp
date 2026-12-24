@@ -1,4 +1,5 @@
 // CPU-only M3TISPK4 GEMV. Each component has all packed rows followed by all scale rows.
+#include "cpu_pool.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -6,18 +7,17 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <immintrin.h>
 #include <memory>
 #include <mutex>
-#include <pthread.h>
-#include <sched.h>
 #include <thread>
 #include <type_traits>
 #include <vector>
 
 namespace {
+using m3tis_cpu::core_order, m3tis_cpu::Counter, m3tis_cpu::pin_to;
+
 struct Job {
     const uint8_t *first, *second, *down;
     uint32_t inter, rows;
@@ -164,35 +164,6 @@ void first_tile(const Job& j, const uint16_t* x, size_t lat, size_t start, float
     }
 }
 
-// One logical CPU per physical core before SMT siblings, respecting cpusets.
-std::vector<int> core_order(size_t& physical) {
-    cpu_set_t allowed;
-    std::vector<int> first, siblings;
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
-        for (int i = 0; i < CPU_SETSIZE; ++i) {
-            if (!CPU_ISSET(i, &allowed))
-                continue;
-            char path[128];
-            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list",
-                          i);
-            int lead = i;
-            if (auto* f = std::fopen(path, "r")) {
-                if (std::fscanf(f, "%d", &lead) != 1)
-                    lead = i;
-                std::fclose(f);
-            }
-            (lead != i && CPU_ISSET(lead, &allowed) ? siblings : first).push_back(i);
-        }
-    }
-    physical = std::max<size_t>(1, first.size());
-    first.insert(first.end(), siblings.begin(), siblings.end());
-    return first;
-}
-
-struct alignas(64) Counter {
-    std::atomic<size_t> value{0};
-};
-
 class Pool {
     std::vector<std::thread> workers;
     std::mutex lock;
@@ -277,12 +248,7 @@ class Pool {
     }
 
     void worker(int cpu) {
-        if (cpu >= 0) {
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(cpu, &set);
-            pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-        }
+        pin_to(cpu);
         for (;;) {
             auto left = available.value.load(std::memory_order_relaxed);
             if (!left) {

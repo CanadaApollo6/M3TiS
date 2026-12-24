@@ -196,8 +196,8 @@ impl Block<'_> {
         let result = self.run_waves(l, w, pool, io);
         if result.is_err() {
             // A partial DMA or launch can fail before its ring event is recorded.
-            // Drain both streams before releasing slots or reusing pinned storage.
-            let copy = pool.copy_stream.synchronize();
+            // Drain every stream before releasing slots or reusing pinned storage.
+            let copy = pool.drain_copies();
             let compute = self.s.synchronize();
             pool.vram_cache.release();
             copy?;

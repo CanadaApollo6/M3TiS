@@ -10,8 +10,13 @@
 //     * Phase 0: Fused Gate+Up (2-tile register-resident AVX2+F16C) + L1-resident FWHT128 + SwiGLU + FWHT128 -> `xd`.
 //     * Phase 1: Fused Down (2-tile register-resident AVX2+F16C) + L1-resident FWHT128 + weighted sum -> `out_f32`.
 // - Non-blocking `submit_async` returns in <2 us so the main thread immediately drives NVMe + GPU!
+//
+// `Mul1Pool` below runs MUL1 experts (Qwen3.5-MoE / Ornith) for hybrid verify waves. Compile this file with
+// `-ffp-contract=off`: its rounding steps are written out as separate operations.
 
+#include "cpu_pool.h"
 #include <immintrin.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -132,6 +137,37 @@ static inline __m256 decode8_mcg(__m256i s8) {
     return _mm256_add_ps(_mm256_cvtph_ps(lo16), _mm256_cvtph_ps(hi16));
 }
 
+// Eight MUL1 weights, bit for bit `decode2_mul1` of exl3_moe.cu: the four bytes of `s * 0x83DCD12D` sum to
+// `b`, and the weight is `(1024 + b) * K_INV + K_BIAS` rounded once to binary16.
+static inline __m256 decode8_mul1(__m256i s8) {
+    constexpr float K_INV = 0x1.bb8p-8f;   // binary16 0x1EEE
+    constexpr float K_BIAS = -0x1.4c4p+3f; // binary16 0xC931
+    const __m256i x = _mm256_mullo_epi32(s8, _mm256_set1_epi32((int)0x83DCD12Du));
+    const __m256i ones = _mm256_set1_epi8(1);
+    // The bits of 2^23 + 1024, so the sum lands in the mantissa of a float.
+    const __m256i base = _mm256_set1_epi32(0x4B000400);
+#ifdef __AVXVNNI__
+    const __m256i sum = _mm256_dpbusd_avx_epi32(base, x, ones);
+#else
+    const __m256i sum =
+        _mm256_add_epi32(base, _mm256_madd_epi16(_mm256_maddubs_epi16(x, ones), _mm256_set1_epi16(1)));
+#endif
+    const __m256 h = _mm256_sub_ps(_mm256_castsi256_ps(sum), _mm256_set1_ps(0x1p23f));
+    // Both products are exact, so `wide` is the exact weight times 2^13. Adding the weight itself drops its
+    // 13 low bits with ties to even, and the difference is the weight in binary16 precision.
+    const __m256 wide = _mm256_fmadd_ps(h, _mm256_set1_ps(8192.f * K_INV), _mm256_set1_ps(8192.f * K_BIAS));
+    const __m256 sum13 = _mm256_fmadd_ps(h, _mm256_set1_ps(8193.f * K_INV), _mm256_set1_ps(8193.f * K_BIAS));
+    return _mm256_sub_ps(sum13, wide);
+}
+
+enum Codebook { MCG = 1, MUL1 = 2 };
+
+template <Codebook CB>
+static inline __m256 decode8(__m256i s8) {
+    if constexpr (CB == MCG) return decode8_mcg(s8);
+    else return decode8_mul1(s8);
+}
+
 template <int POS>
 static inline __m256i extract_win16(__m256i hi32, __m256i lo32, __m256i mask16) {
     if constexpr (POS == 0) {
@@ -153,7 +189,7 @@ static inline __m256i extract_win16(__m256i hi32, __m256i lo32, __m256i mask16) 
     }
 }
 
-template <int M, int OFF, int STEP, int Q>
+template <Codebook CB, int M, int OFF, int STEP, int Q>
 static inline void accum_q_group(
     __m256i hi32,
     __m256i lo32,
@@ -167,40 +203,40 @@ static inline void accum_q_group(
     constexpr int R2 = 2 * Q + 8;
     constexpr int R3 = 2 * Q + 9;
     {
-        __m256 w = decode8_mcg(extract_win16<OFF + 0 * STEP>(hi32, lo32, mask16));
+        __m256 w = decode8<CB>(extract_win16<OFF + 0 * STEP>(hi32, lo32, mask16));
         for (int r = 0; r < M; ++r) acc0[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(xk[r] + R0), w, acc0[r]);
     }
     {
-        __m256 w = decode8_mcg(extract_win16<OFF + 1 * STEP>(hi32, lo32, mask16));
+        __m256 w = decode8<CB>(extract_win16<OFF + 1 * STEP>(hi32, lo32, mask16));
         for (int r = 0; r < M; ++r) acc0[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(xk[r] + R1), w, acc0[r]);
     }
     {
-        __m256 w = decode8_mcg(extract_win16<OFF + 2 * STEP>(hi32, lo32, mask16));
+        __m256 w = decode8<CB>(extract_win16<OFF + 2 * STEP>(hi32, lo32, mask16));
         for (int r = 0; r < M; ++r) acc0[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(xk[r] + R2), w, acc0[r]);
     }
     {
-        __m256 w = decode8_mcg(extract_win16<OFF + 3 * STEP>(hi32, lo32, mask16));
+        __m256 w = decode8<CB>(extract_win16<OFF + 3 * STEP>(hi32, lo32, mask16));
         for (int r = 0; r < M; ++r) acc0[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(xk[r] + R3), w, acc0[r]);
     }
     {
-        __m256 w = decode8_mcg(extract_win16<OFF + 4 * STEP>(hi32, lo32, mask16));
+        __m256 w = decode8<CB>(extract_win16<OFF + 4 * STEP>(hi32, lo32, mask16));
         for (int r = 0; r < M; ++r) acc1[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(xk[r] + R0), w, acc1[r]);
     }
     {
-        __m256 w = decode8_mcg(extract_win16<OFF + 5 * STEP>(hi32, lo32, mask16));
+        __m256 w = decode8<CB>(extract_win16<OFF + 5 * STEP>(hi32, lo32, mask16));
         for (int r = 0; r < M; ++r) acc1[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(xk[r] + R1), w, acc1[r]);
     }
     {
-        __m256 w = decode8_mcg(extract_win16<OFF + 6 * STEP>(hi32, lo32, mask16));
+        __m256 w = decode8<CB>(extract_win16<OFF + 6 * STEP>(hi32, lo32, mask16));
         for (int r = 0; r < M; ++r) acc1[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(xk[r] + R2), w, acc1[r]);
     }
     {
-        __m256 w = decode8_mcg(extract_win16<OFF + 7 * STEP>(hi32, lo32, mask16));
+        __m256 w = decode8<CB>(extract_win16<OFF + 7 * STEP>(hi32, lo32, mask16));
         for (int r = 0; r < M; ++r) acc1[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(xk[r] + R3), w, acc1[r]);
     }
 }
 
-template <int M>
+template <Codebook CB, int M>
 static inline void tile_k2_4(
     const uint32_t* t,
     const float* const (&xk)[M],
@@ -216,13 +252,13 @@ static inline void tile_k2_4(
     __m256i odds_r1 = _mm256_permutevar8x32_epi32(odds, _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6));
     __m256i evens_l1 = _mm256_permutevar8x32_epi32(evens, _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 0));
 
-    accum_q_group<M, 18, 2, 0>(odds_r1, evens, mask16, xk, acc0, acc1);
-    accum_q_group<M, 2, 2, 1>(evens, odds, mask16, xk, acc0, acc1);
-    accum_q_group<M, 18, 2, 2>(evens, odds, mask16, xk, acc0, acc1);
-    accum_q_group<M, 2, 2, 3>(odds, evens_l1, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 18, 2, 0>(odds_r1, evens, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 2, 2, 1>(evens, odds, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 18, 2, 2>(evens, odds, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 2, 2, 3>(odds, evens_l1, mask16, xk, acc0, acc1);
 }
 
-template <int M>
+template <Codebook CB, int M>
 static inline void tile_k2_6(
     const uint32_t* t,
     const float* const (&xk)[M],
@@ -263,12 +299,13 @@ static inline void tile_k2_6(
     );
     __m256i w2_r1 = _mm256_permutevar8x32_epi32(w2, _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6));
 
-    accum_q_group<M, 19, 3, 0>(w2_r1, w0, mask16, xk, acc0, acc1);
-    accum_q_group<M, 11, 3, 1>(w0, w1, mask16, xk, acc0, acc1);
-    accum_q_group<M, 3, 3, 2>(w1, w2, mask16, xk, acc0, acc1);
-    accum_q_group<M, 27, 3, 3>(w1, w2, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 19, 3, 0>(w2_r1, w0, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 11, 3, 1>(w0, w1, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 3, 3, 2>(w1, w2, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 27, 3, 3>(w1, w2, mask16, xk, acc0, acc1);
 }
 
+template <Codebook CB>
 static inline void tile_generic(
     const uint32_t* t,
     int k2,
@@ -290,11 +327,7 @@ static inline void tile_generic(
             int off = start & 31;
             uint64_t pair = (uint64_t(t[w0]) << 32) | uint64_t(t[(w0 + 1) % tw]);
             uint32_t st = (uint32_t)((pair >> (48 - off)) & 0xFFFFu);
-            uint32_t x = (st * 0xCBAC1FEDu & 0x8FFF8FFFu) ^ 0x3B603B60u;
-            __m128i lh = _mm_set_epi32(0, 0, 0, (int)x);
-            float tmp[4];
-            _mm_storeu_ps(tmp, _mm_cvtph_ps(lh));
-            float w = tmp[0] + tmp[1];
+            float w = _mm256_cvtss_f32(decode8<CB>(_mm256_set1_epi32((int)st)));
             int row = 2 * (lane & 3) + (j & 1) + 8 * ((j >> 1) & 1);
             int col = (lane >> 2) + 8 * (j >> 2);
             for (int r = 0; r < m; ++r) {
@@ -304,7 +337,7 @@ static inline void tile_generic(
     }
 }
 
-template <int K2, int M>
+template <Codebook CB, int K2, int M>
 static void matmul_chunk128_specialized(
     const uint32_t* T,
     int kt,
@@ -322,11 +355,10 @@ static void matmul_chunk128_specialized(
         const float* xk[M];
         for (int r = 0; r < M; ++r) xk[r] = x_rows[r] + ki * 16;
         const uint32_t* row_t = base + (size_t)ki * kstride;
-        if (ki + 2 < kt) {
-            const char* pf = reinterpret_cast<const char*>(base + (size_t)(ki + 2) * kstride);
-            _mm_prefetch(pf, _MM_HINT_T0);
-            _mm_prefetch(pf + 256, _MM_HINT_T0);
-            _mm_prefetch(pf + 512, _MM_HINT_T0);
+        // Rows lie kilobytes apart, so the hardware prefetcher does not follow them.
+        if (ki + 4 < kt) {
+            const char* pf = reinterpret_cast<const char*>(row_t + 4 * kstride);
+            for (size_t b = 0; b < 8 * TW * sizeof(uint32_t); b += 64) _mm_prefetch(pf + b, _MM_HINT_T0);
         }
         for (int ti = 0; ti < 8; ++ti) {
             __m256 a0[M], a1[M];
@@ -335,9 +367,9 @@ static void matmul_chunk128_specialized(
                 a1[r] = _mm256_load_ps(buf[ti][r] + 8);
             }
             if constexpr (K2 == 4) {
-                tile_k2_4<M>(row_t + ti * TW, xk, a0, a1);
+                tile_k2_4<CB, M>(row_t + ti * TW, xk, a0, a1);
             } else {
-                tile_k2_6<M>(row_t + ti * TW, xk, a0, a1);
+                tile_k2_6<CB, M>(row_t + ti * TW, xk, a0, a1);
             }
             for (int r = 0; r < M; ++r) {
                 _mm256_store_ps(buf[ti][r], a0[r]);
@@ -352,6 +384,14 @@ static void matmul_chunk128_specialized(
     }
 }
 
+template <Codebook CB, int K2, int M>
+static void matmul_rows(const uint32_t* T, int kt, int nt, int ni0, const float* const* x, float z_out[][128]) {
+    const float* xr[M];
+    for (int r = 0; r < M; ++r) xr[r] = x[r];
+    matmul_chunk128_specialized<CB, K2, M>(T, kt, nt, ni0, xr, *reinterpret_cast<float (*)[M][128]>(z_out));
+}
+
+template <Codebook CB>
 static void matmul_chunk128(
     const uint32_t* T,
     int k2,
@@ -362,67 +402,36 @@ static void matmul_chunk128(
     const float* const* x_rows,
     float z_out[][128]
 ) {
-    int r0 = 0;
-    while (r0 < num_rows) {
-        int rem = num_rows - r0;
-        if (k2 == 4) {
-            if (rem >= 4) {
-                const float* xr[4] = {x_rows[r0], x_rows[r0 + 1], x_rows[r0 + 2], x_rows[r0 + 3]};
-                float z4[4][128];
-                matmul_chunk128_specialized<4, 4>(T, kt, nt, ni0, xr, z4);
-                for (int i = 0; i < 4; ++i) std::memcpy(z_out[r0 + i], z4[i], 128 * sizeof(float));
-                r0 += 4;
-            } else if (rem >= 2) {
-                const float* xr[2] = {x_rows[r0], x_rows[r0 + 1]};
-                float z2[2][128];
-                matmul_chunk128_specialized<4, 2>(T, kt, nt, ni0, xr, z2);
-                for (int i = 0; i < 2; ++i) std::memcpy(z_out[r0 + i], z2[i], 128 * sizeof(float));
-                r0 += 2;
-            } else {
-                const float* xr[1] = {x_rows[r0]};
-                float z1[1][128];
-                matmul_chunk128_specialized<4, 1>(T, kt, nt, ni0, xr, z1);
-                std::memcpy(z_out[r0], z1[0], 128 * sizeof(float));
-                r0 += 1;
+    if (k2 == 4 || k2 == 6) {
+        // One decode serves every row of a pass.
+        for (int r0 = 0; r0 < num_rows;) {
+            const int m = std::min(num_rows - r0, 4);
+            const auto run = [&]<int M>() {
+                if (k2 == 4) matmul_rows<CB, 4, M>(T, kt, nt, ni0, x_rows + r0, z_out + r0);
+                else matmul_rows<CB, 6, M>(T, kt, nt, ni0, x_rows + r0, z_out + r0);
+            };
+            if (m == 4) run.template operator()<4>();
+            else if (m == 3) run.template operator()<3>();
+            else if (m == 2) run.template operator()<2>();
+            else run.template operator()<1>();
+            r0 += m;
+        }
+        return;
+    }
+    const int tw = 4 * k2;
+    const size_t kstride = (size_t)nt * (size_t)tw;
+    for (int r = 0; r < num_rows; ++r) std::memset(z_out[r], 0, 128 * sizeof(float));
+    const float* xk[MAX_JOB_ROWS];
+    for (int ki = 0; ki < kt; ++ki) {
+        for (int r = 0; r < num_rows; ++r) xk[r] = x_rows[r] + ki * 16;
+        const uint32_t* row_t = T + (size_t)ki * kstride + (size_t)ni0 * tw;
+        for (int ti = 0; ti < 8; ++ti) {
+            float acc[MAX_JOB_ROWS][16];
+            std::memset(acc, 0, sizeof(acc));
+            tile_generic<CB>(row_t + ti * tw, k2, num_rows, xk, acc);
+            for (int r = 0; r < num_rows; ++r) {
+                for (int c = 0; c < 16; ++c) z_out[r][ti * 16 + c] += acc[r][c];
             }
-        } else if (k2 == 6) {
-            if (rem >= 4) {
-                const float* xr[4] = {x_rows[r0], x_rows[r0 + 1], x_rows[r0 + 2], x_rows[r0 + 3]};
-                float z4[4][128];
-                matmul_chunk128_specialized<6, 4>(T, kt, nt, ni0, xr, z4);
-                for (int i = 0; i < 4; ++i) std::memcpy(z_out[r0 + i], z4[i], 128 * sizeof(float));
-                r0 += 4;
-            } else if (rem >= 2) {
-                const float* xr[2] = {x_rows[r0], x_rows[r0 + 1]};
-                float z2[2][128];
-                matmul_chunk128_specialized<6, 2>(T, kt, nt, ni0, xr, z2);
-                for (int i = 0; i < 2; ++i) std::memcpy(z_out[r0 + i], z2[i], 128 * sizeof(float));
-                r0 += 2;
-            } else {
-                const float* xr[1] = {x_rows[r0]};
-                float z1[1][128];
-                matmul_chunk128_specialized<6, 1>(T, kt, nt, ni0, xr, z1);
-                std::memcpy(z_out[r0], z1[0], 128 * sizeof(float));
-                r0 += 1;
-            }
-        } else {
-            int tw = 4 * k2;
-            size_t kstride = (size_t)nt * (size_t)tw;
-            for (int r = 0; r < rem; ++r) std::memset(z_out[r0 + r], 0, 128 * sizeof(float));
-            const float* xk[MAX_JOB_ROWS];
-            for (int ki = 0; ki < kt; ++ki) {
-                for (int r = 0; r < rem; ++r) xk[r] = x_rows[r0 + r] + ki * 16;
-                const uint32_t* row_t = T + (size_t)ki * kstride + (size_t)ni0 * tw;
-                for (int ti = 0; ti < 8; ++ti) {
-                    float acc[MAX_JOB_ROWS][16];
-                    std::memset(acc, 0, sizeof(acc));
-                    tile_generic(row_t + ti * tw, k2, rem, xk, acc);
-                    for (int r = 0; r < rem; ++r) {
-                        for (int c = 0; c < 16; ++c) z_out[r0 + r][ti * 16 + c] += acc[r][c];
-                    }
-                }
-            }
-            r0 += rem;
         }
     }
 }
@@ -621,8 +630,8 @@ private:
 
                 float zg[MAX_JOB_ROWS][128];
                 float zu[MAX_JOB_ROWS][128];
-                matmul_chunk128(job.gate_t, job.k2_g, kt, nt, ni0, m, xg_ptrs, zg);
-                matmul_chunk128(job.up_t, job.k2_u, kt, nt, ni0, m, xu_ptrs, zu);
+                matmul_chunk128<MCG>(job.gate_t, job.k2_g, kt, nt, ni0, m, xg_ptrs, zg);
+                matmul_chunk128<MCG>(job.up_t, job.k2_u, kt, nt, ni0, m, xu_ptrs, zu);
 
                 float* xd_base = xd_.data() + (size_t)j * MAX_JOB_ROWS * inter;
                 for (int r = 0; r < m; ++r) {
@@ -687,7 +696,7 @@ private:
                     float* xd_base = xd_.data() + (size_t)j * MAX_JOB_ROWS * inter;
                     for (int r = 0; r < m; ++r) xd_ptrs[r] = xd_base + (size_t)r * inter;
                     float zd[MAX_JOB_ROWS][128];
-                    matmul_chunk128(job.down_t, job.k2_d, kt, nt, ni0, m, xd_ptrs, zd);
+                    matmul_chunk128<MCG>(job.down_t, job.k2_d, kt, nt, ni0, m, xd_ptrs, zd);
                     for (int r = 0; r < m; ++r) {
                         fwht128_avx2(zd[r]);
                         int dst_row = job.row_idx[r];
@@ -742,6 +751,274 @@ private:
     std::vector<float> xd_;
 };
 
+// ================================================================================================
+// MUL1 experts for hybrid verify waves
+// ================================================================================================
+
+struct Mul1Job {
+    const uint32_t *gate, *up, *down;
+    const uint16_t *suh_g, *suh_u, *svh_g, *svh_u, *suh_d, *svh_d;
+    uint32_t k2[3], rows; // twice the bits per weight of gate, up and down
+    uint32_t row_idx[MAX_JOB_ROWS];
+    uint32_t out_slot[MAX_JOB_ROWS];
+};
+
+// Round to binary16 and widen again, as the GPU stores its GEMM inputs.
+static inline __m256 half8(__m256 x) {
+    return _mm256_cvtph_ps(_mm256_cvtps_ph(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+}
+
+static inline __m256 load_half8(const uint16_t* p) {
+    return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+}
+
+// Cephes `expf`, within about one ulp.
+static inline __m256 exp8(__m256 x) {
+    x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.f)), _mm256_set1_ps(88.f));
+    const __m256 n = _mm256_round_ps(
+        _mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC
+    );
+    __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
+    r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(_mm256_mul_ps(p, r), r, _mm256_add_ps(r, _mm256_set1_ps(1.f)));
+    const __m256i e = _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23);
+    return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), e));
+}
+
+// Workers claim tickets from one countdown. An expert is `inter / 128` tickets that turn its input into the
+// intermediate vector, then `dims / 128` tickets that write its output rows. All first-half tickets precede
+// all second-half ones, and a ticket only ever waits for earlier tickets, whose owners are running. So there
+// is no batch-wide barrier, and a worker that wakes late holds nobody up.
+class Mul1Pool {
+    std::vector<std::thread> workers;
+    std::mutex lock;
+    std::condition_variable wake;
+    Counter available, remaining, sleeping, done;
+    static constexpr size_t stop = SIZE_MAX;
+
+    struct alignas(64) Progress {
+        std::atomic<uint32_t> rotated{0}; // the expert's input vectors are ready
+        std::atomic<uint32_t> hidden{0};  // first-half tickets still running
+    };
+    Progress progress[MAX_JOBS];
+    Mul1Job jobs[MAX_JOBS];
+    size_t row0[MAX_JOBS]; // the expert's first row in the scratch buffers
+    const uint16_t* input = nullptr;
+    float* output = nullptr;
+    size_t dims = 0, inter = 0, num_jobs = 0, tickets = 0;
+    float limit = 0.f;
+    std::vector<float> rotated, hidden;
+
+    static void await(const std::atomic<uint32_t>& flag, uint32_t value) {
+        while (flag.load(std::memory_order_acquire) != value) _mm_pause();
+    }
+
+    float* input_of(size_t job, size_t row, size_t mat) {
+        return rotated.data() + (2 * (row0[job] + row) + mat) * dims;
+    }
+
+    void rotate_input(size_t job) {
+        const Mul1Job& j = jobs[job];
+        for (size_t r = 0; r < j.rows; ++r) {
+            const uint16_t* x = input + j.row_idx[r] * dims;
+            for (size_t mat = 0; mat < 2; ++mat) {
+                const uint16_t* suh = mat ? j.suh_u : j.suh_g;
+                float* out = input_of(job, r, mat);
+                for (size_t b = 0; b < dims; b += 128) {
+                    alignas(32) float v[128];
+                    for (size_t c = 0; c < 128; c += 8) {
+                        const __m128i bf = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + b + c));
+                        const __m256 xv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bf), 16));
+                        _mm256_store_ps(v + c, _mm256_mul_ps(xv, load_half8(suh + b + c)));
+                    }
+                    fwht128_avx2(v);
+                    for (size_t c = 0; c < 128; c += 8) _mm256_storeu_ps(out + b + c, half8(_mm256_load_ps(v + c)));
+                }
+            }
+        }
+    }
+
+    // Gate and up GEMMs of 128 columns, then the fp32 SwiGLU of `m3tis_exl3_gateup_epilogue` (act_mode 1).
+    void first_half(size_t job, size_t col0) {
+        const Mul1Job& j = jobs[job];
+        const int kt = int(dims / 16), nt = int(inter / 16), ni0 = int(col0 / 16);
+        const float *xg[MAX_JOB_ROWS], *xu[MAX_JOB_ROWS];
+        for (size_t r = 0; r < j.rows; ++r) {
+            xg[r] = input_of(job, r, 0);
+            xu[r] = input_of(job, r, 1);
+        }
+        alignas(32) float g[MAX_JOB_ROWS][128], u[MAX_JOB_ROWS][128], v[128];
+        matmul_chunk128<MUL1>(j.gate, int(j.k2[0]), kt, nt, ni0, int(j.rows), xg, g);
+        matmul_chunk128<MUL1>(j.up, int(j.k2[1]), kt, nt, ni0, int(j.rows), xu, u);
+        const __m256 one = _mm256_set1_ps(1.f), flip = _mm256_set1_ps(-0.f);
+        for (size_t r = 0; r < j.rows; ++r) {
+            fwht128_avx2(g[r]);
+            fwht128_avx2(u[r]);
+            for (size_t c = 0; c < 128; c += 8) {
+                __m256 gg = _mm256_mul_ps(_mm256_loadu_ps(g[r] + c), load_half8(j.svh_g + col0 + c));
+                __m256 uu = _mm256_mul_ps(_mm256_loadu_ps(u[r] + c), load_half8(j.svh_u + col0 + c));
+                if (limit > 0.f) {
+                    const __m256 lim = _mm256_set1_ps(limit);
+                    gg = _mm256_min_ps(gg, lim);
+                    uu = _mm256_max_ps(_mm256_min_ps(uu, lim), _mm256_xor_ps(lim, flip));
+                }
+                const __m256 silu = _mm256_div_ps(gg, _mm256_add_ps(one, exp8(_mm256_xor_ps(gg, flip))));
+                const __m256 act = _mm256_mul_ps(silu, uu);
+                _mm256_store_ps(v + c, _mm256_mul_ps(act, load_half8(j.suh_d + col0 + c)));
+            }
+            fwht128_avx2(v);
+            float* out = hidden.data() + (row0[job] + r) * inter + col0;
+            for (size_t c = 0; c < 128; c += 8) _mm256_storeu_ps(out + c, half8(_mm256_load_ps(v + c)));
+        }
+    }
+
+    void second_half(size_t job, size_t col0) {
+        const Mul1Job& j = jobs[job];
+        const float* x[MAX_JOB_ROWS];
+        for (size_t r = 0; r < j.rows; ++r) x[r] = hidden.data() + (row0[job] + r) * inter;
+        alignas(32) float z[MAX_JOB_ROWS][128];
+        matmul_chunk128<MUL1>(
+            j.down, int(j.k2[2]), int(inter / 16), int(dims / 16), int(col0 / 16), int(j.rows), x, z
+        );
+        for (size_t r = 0; r < j.rows; ++r) {
+            fwht128_avx2(z[r]);
+            float* out = output + j.out_slot[r] * dims + col0;
+            for (size_t c = 0; c < 128; c += 8) {
+                _mm256_storeu_ps(out + c, _mm256_mul_ps(_mm256_loadu_ps(z[r] + c), load_half8(j.svh_d + col0 + c)));
+            }
+        }
+    }
+
+    void run(size_t ticket) {
+        const size_t first = num_jobs * (inter / 128);
+        if (ticket < first) {
+            const size_t job = ticket % num_jobs, chunk = ticket / num_jobs;
+            Progress& p = progress[job];
+            if (chunk == 0) {
+                rotate_input(job);
+                p.rotated.store(1, std::memory_order_release);
+            } else {
+                await(p.rotated, 1);
+            }
+            first_half(job, chunk * 128);
+            p.hidden.fetch_sub(1, std::memory_order_acq_rel);
+        } else {
+            const size_t chunks = dims / 128;
+            const size_t job = (ticket - first) / chunks;
+            await(progress[job].hidden, 0);
+            second_half(job, (ticket - first) % chunks * 128);
+        }
+        if (remaining.value.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            done.value.store(1, std::memory_order_release);
+            done.value.notify_one();
+        }
+    }
+
+    void wake_all() {
+        std::lock_guard<std::mutex> guard(lock);
+        wake.notify_all();
+    }
+
+    void worker(int cpu) {
+        pin_to(cpu);
+        pthread_setname_np(pthread_self(), "m3tis-mul1");
+        for (;;) {
+            size_t left = available.value.load(std::memory_order_relaxed);
+            if (!left) {
+                for (int i = 0; i < 16000 && !available.value.load(std::memory_order_relaxed); ++i) _mm_pause();
+                if (available.value.load(std::memory_order_relaxed)) continue;
+                std::unique_lock<std::mutex> guard(lock);
+                sleeping.value.fetch_add(1);
+                wake.wait(guard, [&] { return available.value.load() != 0; });
+                sleeping.value.fetch_sub(1);
+                continue;
+            }
+            if (left == stop) return;
+            // No worker reads the batch before it owns one of its tickets.
+            if (!available.value.compare_exchange_weak(
+                    left, left - 1, std::memory_order_acquire, std::memory_order_relaxed
+                ))
+                continue;
+            const size_t ticket = tickets - left;
+            // The first worker up wakes the rest, so submitting costs at most one wake-up call.
+            if (ticket == 0 && sleeping.value.load()) wake_all();
+            run(ticket);
+        }
+    }
+
+  public:
+    explicit Mul1Pool(size_t requested) {
+        size_t cores;
+        const auto cpus = performance_cores(cores);
+        size_t n = requested ? requested : std::min(cores, DEFAULT_WORKERS);
+        // Past one worker per P-core the rest share cores with the first ones. E-cores stay out: they slow
+        // the pool down.
+        n = std::min(n, std::max<size_t>(1, cpus.size()));
+        done.value.store(1);
+        workers.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const int cpu = i < cpus.size() ? cpus[i] : -1;
+            workers.emplace_back([this, cpu] { worker(cpu); });
+        }
+    }
+
+    ~Mul1Pool() {
+        wait();
+        available.value.store(stop);
+        wake_all();
+        for (auto& w : workers) w.join();
+    }
+
+    static constexpr size_t DEFAULT_WORKERS = 6;
+
+    size_t threads() const { return workers.size(); }
+
+    void wait() {
+        for (int i = 0; i < 2000; ++i) {
+            if (done.value.load(std::memory_order_acquire)) return;
+            _mm_pause();
+        }
+        done.value.wait(0, std::memory_order_acquire);
+    }
+
+    void submit(
+        const uint16_t* x, size_t width, size_t mid, float clamp, const Mul1Job* list, size_t count, float* out
+    ) {
+        wait();
+        if (!count) return;
+        input = x;
+        output = out;
+        dims = width;
+        inter = mid;
+        limit = clamp;
+        num_jobs = count;
+        size_t rows = 0;
+        for (size_t i = 0; i < count; ++i) {
+            jobs[i] = list[i];
+            row0[i] = rows;
+            rows += list[i].rows;
+            progress[i].rotated.store(0, std::memory_order_relaxed);
+            progress[i].hidden.store(uint32_t(inter / 128), std::memory_order_relaxed);
+        }
+        if (rotated.size() < 2 * rows * dims) rotated.resize(2 * rows * dims);
+        if (hidden.size() < rows * inter) hidden.resize(rows * inter);
+        tickets = count * (inter / 128 + dims / 128);
+        remaining.value.store(tickets, std::memory_order_relaxed);
+        done.value.store(0, std::memory_order_relaxed);
+        available.value.store(tickets);
+        if (sleeping.value.load() == workers.size()) {
+            std::lock_guard<std::mutex> guard(lock);
+            wake.notify_one();
+        }
+    }
+};
+
 } // namespace m3tis_cpu
 
 extern "C" {
@@ -792,6 +1069,43 @@ void m3tis_cpu_exl3_run_batch(
     static_cast<m3tis_cpu::CpuExl3Pool*>(handle)->run_batch(
         x_bf16, total_rows, dims, inter, swiglu_limit, jobs, num_jobs, out_f32
     );
+}
+
+m3tis_cpu::Mul1Pool* m3tis_cpu_mul1_create(size_t threads) {
+    return new m3tis_cpu::Mul1Pool(threads);
+}
+
+void m3tis_cpu_mul1_destroy(m3tis_cpu::Mul1Pool* pool) {
+    delete pool;
+}
+
+size_t m3tis_cpu_mul1_threads(const m3tis_cpu::Mul1Pool* pool) {
+    return pool->threads();
+}
+
+void m3tis_cpu_mul1_submit(
+    m3tis_cpu::Mul1Pool* pool,
+    const uint16_t* x,
+    size_t dims,
+    size_t inter,
+    float limit,
+    const m3tis_cpu::Mul1Job* jobs,
+    size_t count,
+    float* out
+) {
+    pool->submit(x, dims, inter, limit, jobs, count, out);
+}
+
+void m3tis_cpu_mul1_wait(m3tis_cpu::Mul1Pool* pool) {
+    pool->wait();
+}
+
+// Decodes `8 * n` trellis states, for tests against the GPU's decoder.
+void m3tis_cpu_mul1_decode(const uint32_t* states, float* out, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(states + 8 * i));
+        _mm256_storeu_ps(out + 8 * i, m3tis_cpu::decode8<m3tis_cpu::MUL1>(s));
+    }
 }
 
 } // extern "C"
