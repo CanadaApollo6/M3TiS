@@ -37,6 +37,7 @@ pub(super) struct LayerHoldout {
     slice_err_sq: Option<f64>,
     experts_eval: usize,
     tokens_eval: usize,
+    expert_rels: Vec<f64>,
 }
 
 impl LayerHoldout {
@@ -49,6 +50,9 @@ impl LayerHoldout {
         if let Some(err) = slice_err_sq {
             *self.slice_err_sq.get_or_insert(0.) += err;
         }
+        if y_sq > 0. && y_sq.is_finite() && err_sq.is_finite() && err_sq >= 0. {
+            self.expert_rels.push((err_sq / y_sq).sqrt());
+        }
         self.experts_eval += 1;
         self.tokens_eval += rows;
     }
@@ -57,6 +61,56 @@ impl LayerHoldout {
         (self.y_sq > 0. && self.y_sq.is_finite() && self.err_sq.is_finite() && err.is_finite())
             .then(|| (err / self.y_sq).sqrt())
     }
+
+    fn median_expert_rel(&self) -> Option<f64> {
+        if self.expert_rels.is_empty() {
+            return None;
+        }
+        let mut v = self.expert_rels.clone();
+        v.sort_by(f64::total_cmp);
+        let n = v.len();
+        Some(if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            0.5 * (v[n / 2 - 1] + v[n / 2])
+        })
+    }
+}
+
+/// Winsorize per-expert output energies (`y_sq`) before summing a layer's relative-error
+/// denominator. A single super-expert spiking 10^4x above peers otherwise shrinks every
+/// other expert's normalized score in that layer by 10^4x, starving the whole layer down
+/// to minimum width while leaving the super-expert's own uncapped `err_del` unaffected.
+fn robust_layer_y_sq(expert_ysq: &[f64]) -> (f64, usize) {
+    let mut vals: Vec<f64> = expert_ysq
+        .iter()
+        .copied()
+        .filter(|&v| v > 0. && v.is_finite())
+        .collect();
+    if vals.is_empty() {
+        return (0., 0);
+    }
+    vals.sort_by(f64::total_cmp);
+    let n = vals.len();
+    let median = if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    };
+    let cap = 10.0 * median;
+    let mut capped = 0usize;
+    let sum = vals
+        .iter()
+        .map(|&v| {
+            if v > cap {
+                capped += 1;
+                cap
+            } else {
+                v
+            }
+        })
+        .sum();
+    (sum, capped)
 }
 
 #[derive(Default)]
@@ -130,9 +184,19 @@ impl HoldoutSummary {
             if let Some(err) = l.slice_err_sq {
                 write!(out, " rel_slice={}", number(l.relative(err))).unwrap();
             }
+            if let Some(med) = l.median_expert_rel() {
+                write!(out, " med_exp_rel={med:.6}").unwrap();
+            }
             out.push('\n');
         }
         let chol = self.metrics(|l| Some(l.err_sq));
+        let med_rels: Vec<f64> = self
+            .layers
+            .iter()
+            .filter_map(LayerHoldout::median_expert_rel)
+            .collect();
+        let avg_med = (!med_rels.is_empty())
+            .then(|| med_rels.iter().sum::<f64>() / med_rels.len() as f64);
         write!(
             out,
             "{label}: layers={} avg_rel_chol={} heart_band={} pooled={}",
@@ -142,6 +206,9 @@ impl HoldoutSummary {
             number(chol.map(|m| m.pooled))
         )
         .unwrap();
+        if let Some(m) = avg_med {
+            write!(out, " avg_med_exp_rel={m:.6}").unwrap();
+        }
         if self.layers.iter().any(|l| l.slice_err_sq.is_some()) {
             let slice = self.metrics(|l| l.slice_err_sq);
             write!(
@@ -1109,7 +1176,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         }
         let mut errors = Vec::with_capacity(experts);
         let mut grids = Vec::with_capacity(experts);
-        let mut scale = 0.;
+        let mut expert_ysq = Vec::with_capacity(experts);
+        let mut raw_scale = 0.;
         for e in 0..experts {
             let e_h = live[l * experts + e] as usize;
             let e_widths = expert_candidate_widths(&widths, min, e_h);
@@ -1126,20 +1194,37 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 in_mx8,
                 |input| input.score(&solver, &e_widths),
             )?;
-            scale += curve.y_sq;
+            raw_scale += curve.y_sq;
+            expert_ysq.push(curve.y_sq);
             errors.push(curve.err_del);
             grids.push(e_widths);
         }
-        println!("layer {l}: scored {experts} experts, y_sq={scale:.6e}");
+        let (robust_scale, capped) = robust_layer_y_sq(&expert_ysq);
+        if capped > 0 {
+            println!(
+                "layer {l}: scored {experts} experts, y_sq={raw_scale:.6e} (winsorized={robust_scale:.6e}, capped={capped})"
+            );
+        } else {
+            println!("layer {l}: scored {experts} experts, y_sq={raw_scale:.6e}");
+        }
         curves.push(errors);
         expert_grids.push(grids);
-        scales.push(if a.no_rel_norm { 1. } else { scale });
+        scales.push(if a.no_rel_norm { 1. } else { robust_scale });
     }
     let chosen = allocate_ragged_widths_per_expert(&curves, &scales, &expert_grids, target)?;
     let mean = chosen.iter().flatten().sum::<usize>() as f64 / active_count;
     println!(
         "REAP++: latent={lat}, H={h}, input mean={input_mean:.2}, output mean={mean:.2} (target {target:.2})"
     );
+    let layer_summary: Vec<String> = active
+        .iter()
+        .zip(&chosen)
+        .map(|(&l, row)| {
+            let m = row.iter().sum::<usize>() as f64 / row.len() as f64;
+            format!("L{l:02}={m:.0}")
+        })
+        .collect();
+    println!("REAP++ layer mean widths: {}", layer_summary.join(" "));
     let mut pack = dst
         .map(|dst| -> Result<_> {
             let tmp = OwnedTempPath::create_sibling(dst)?;
@@ -1316,6 +1401,39 @@ mod tests {
         ));
         assert!(report.contains("avg_rel_chol=2.000000 heart_band=1.500000 pooled="));
         assert!(report.contains("avg_rel_slice=4.000000 heart_band_slice=3.000000 pooled_slice="));
+        assert!(report.contains("med_exp_rel="));
+        assert!(report.contains("avg_med_exp_rel="));
+    }
+
+    #[test]
+    fn robust_layer_y_sq_prevents_super_expert_layer_starvation_cpu() -> Result<()> {
+        let grid = vec![128, 512, 2048];
+        let grids = vec![vec![grid.clone(); 16]; 2];
+        // Layer 0: 16 identical normal experts. Layer 1: 15 normal + 1 super-expert (10^6x y_sq).
+        let normal_curve = vec![50., 10., 0.];
+        let super_curve = vec![5e7, 1e7, 0.];
+        let mut l1_curves = vec![normal_curve.clone(); 16];
+        l1_curves[0] = super_curve;
+        let curves = vec![vec![normal_curve; 16], l1_curves];
+
+        let l0_ysq = vec![100.; 16];
+        let mut l1_ysq = vec![100.; 16];
+        l1_ysq[0] = 1e8;
+
+        // Raw sum(y_sq) starves every normal expert in Layer 1 down to min width 128.
+        let raw_scales = vec![l0_ysq.iter().sum(), l1_ysq.iter().sum()];
+        let starved = allocate_ragged_widths_per_expert(&curves, &raw_scales, &grids, 576.)?;
+        assert!(starved[1][1..].iter().all(|&w| w == 128));
+
+        // Winsorized y_sq preserves full width on the super-expert and balances the other 15.
+        let (s0, c0) = robust_layer_y_sq(&l0_ysq);
+        let (s1, c1) = robust_layer_y_sq(&l1_ysq);
+        assert_eq!((s0, c0), (1600., 0));
+        assert_eq!((s1, c1), (2500., 1));
+        let balanced = allocate_ragged_widths_per_expert(&curves, &[s0, s1], &grids, 576.)?;
+        assert_eq!(balanced[1][0], 2048);
+        assert!(balanced[1][1..].iter().all(|&w| w >= 512));
+        Ok(())
     }
 
     #[test]
