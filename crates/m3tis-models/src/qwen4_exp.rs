@@ -433,7 +433,7 @@ fn decode_settings(
     if split.is_some_and(|s| s.resident) {
         let graph = if paged_kv { "paged KV" } else { "zero-sync graph" };
         return format!(
-            "resident=on ({graph}) radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}{lora_desc}{ark_desc}",
+            "resident=on ({graph}) radix={}/{} (1 row/2-8 rows) hc={} {draft_desc}{lora_desc}{ark_desc}",
             on(one_row_radix()),
             on(multi_row_radix()),
             if hc_int8() { "int8" } else { "fp16" },
@@ -446,7 +446,7 @@ fn decode_settings(
     };
     let pregate = split.map_or(0, |s| s.pregate);
     format!(
-        "split={scope} pregate={} miss_branch={} radix={}/{} (1 row/2-4 rows) hc={} {draft_desc}{lora_desc}{ark_desc}",
+        "split={scope} pregate={} miss_branch={} radix={}/{} (1 row/2-8 rows) hc={} {draft_desc}{lora_desc}{ark_desc}",
         if pregate == 0 { "off".to_owned() } else { pregate.to_string() },
         on(split.is_some_and(|s| s.miss_branch)),
         on(one_row_radix()),

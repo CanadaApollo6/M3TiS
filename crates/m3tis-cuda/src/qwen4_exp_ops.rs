@@ -21,7 +21,7 @@ pub fn one_row_radix() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_INDEX_RADIX").map_or(true, |v| v != "0"))
 }
 
-/// Two- to four-row selects (MTP verify) run the same radix select, one block per row
+/// Two- to eight-row selects (MTP and DFlash2 verify) run the same radix select, one block per row
 /// (`M3TIS_QWEN4_INDEX_RADIX_ROWS=0`: the sorts).
 pub fn multi_row_radix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -536,6 +536,23 @@ impl Qwen4ExpOps {
     pub fn index_select_ctrl(
         &self,
         stream: &Stream,
+        queries: CuDevicePtr,
+        pooled: CuDevicePtr,
+        scores: CuDevicePtr,
+        ids: CuDevicePtr,
+        position: usize,
+        rows: usize,
+        control: CuDevicePtr,
+    ) -> Result<()> {
+        let radix = if rows == 1 { one_row_radix() } else { rows <= 8 && multi_row_radix() };
+        self.index_select_with(stream, queries, pooled, scores, ids, position, rows, control, radix)
+    }
+
+    /// `radix` picks between the radix and the sorting selects, which emit the same IDs.
+    #[allow(clippy::too_many_arguments)]
+    fn index_select_with(
+        &self,
+        stream: &Stream,
         mut queries: CuDevicePtr,
         mut pooled: CuDevicePtr,
         mut scores: CuDevicePtr,
@@ -543,6 +560,7 @@ impl Qwen4ExpOps {
         position: usize,
         rows: usize,
         mut control: CuDevicePtr,
+        radix: bool,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -576,7 +594,6 @@ impl Qwen4ExpOps {
             (&raw mut stride).cast(),
             (&raw mut control).cast(),
         ];
-        let radix = if rows == 1 { one_row_radix() } else { rows <= 4 && multi_row_radix() };
         let (kernel, threads) = match blocks {
             513..=1024 if radix => (&self.one_row_index[0], 512),
             1025..=2048 if radix => (&self.one_row_index[1], 512),

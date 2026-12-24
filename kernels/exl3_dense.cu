@@ -346,7 +346,7 @@ struct FusedIo {
     const half* suh;    // [K] fp16
     unsigned* counters; // [N / 128] zero; each segment's last block resets its counter
 };
-constexpr int FUSED_X = 1408; // largest chunk-aligned split range: 1280 + 128
+constexpr int FUSED_X = 1536; // largest chunk-aligned split range: 3072 / 2
 
 // Fused singleton (rows == 1): one launch replaces rot_in + m1 + reduce_svh with the same
 // arithmetic in the same order. Block (nblock, split) covers 32 columns and one K split:

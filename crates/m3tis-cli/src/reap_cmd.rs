@@ -99,6 +99,14 @@ fn hit_ranks(
     Ok(ranks)
 }
 
+/// Ranks for a pruned pack. They decide which experts prewarm in VRAM, so they follow routed
+/// traffic whatever saliency `metric` chose the live set (as `re-rank` and `prune-neurons` do).
+/// A profile without a hit on any live expert has no traffic to rank by and keeps `metric`.
+fn traffic_ranks(profile: &ReapProfile, live_mask: &[bool], metric: ReapMetric) -> Vec<u32> {
+    let visited = profile.stats.iter().zip(live_mask).any(|(s, &live)| live && s.count > 0);
+    profile.zipf_ranks(if visited { ReapMetric::Frequency } else { metric })
+}
+
 fn cmd_re_rank(args: &[String]) -> Result<(), Box<dyn Error>> {
     use m3tis_format::{PackVersion, SECTOR_BYTES};
     use std::os::{fd::AsRawFd, unix::fs::FileExt};
@@ -1057,7 +1065,7 @@ fn cmd_prune(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
 
     let plan = profile.build_plan(&plan_opts)?;
-    let zipf_ranks = profile.zipf_ranks(plan_opts.metric);
+    let zipf_ranks = traffic_ranks(&profile, &plan.live_mask, plan_opts.metric);
 
     let t0 = Instant::now();
     let tmp = OwnedTempPath::create_sibling(&out_path)?;
@@ -1238,6 +1246,53 @@ mod tests {
         PackCatalog::open(&pack)?;
         assert!(run(&args).unwrap_err().to_string().contains("indexed"));
         assert_eq!(fs::read(&pack)?, v1);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_ranks_follow_traffic_not_saliency() -> Result<(), Box<dyn Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = |name: &str| tmp.path().join(name).display().to_string();
+        let data = vec![0xa5; 4096];
+        let entries: Vec<_> = (0..4u32).map(|k| (k, [(&data[..], 3u8); 3])).collect();
+        PackCatalog::write_v2(Path::new(&path("in.m3tis")), 1, 4, &entries)?;
+        // Saliency order is 1, 2, 3, 0. Traffic order is 0, 3, 2, 1.
+        let mut profile = ReapProfile::new(1, 4);
+        profile.add_tokens(100);
+        for (key, (count, saliency)) in [(40, 0.5), (1, 8.0), (5, 4.0), (20, 2.0)].into_iter().enumerate() {
+            for _ in 0..count {
+                profile.observe(key, 1.0, saliency, saliency);
+            }
+        }
+        assert_eq!(profile.zipf_ranks(ReapMetric::Reap), [3, 0, 1, 2]);
+        profile.save(Path::new(&path("prof.reap")))?;
+
+        // REAP saliency still prunes expert 0, the busiest one. The survivors rank by hits.
+        run(&[
+            "prune".into(), path("in.m3tis"), path("prof.reap"), path("cut.m3tis"), "--ratio".into(), "0.25".into(),
+            "--metric".into(), "reap".into(), "--min-live".into(), "1".into(), "--no-preserve-super".into(),
+        ])?;
+        let cut: Vec<(bool, u32)> = PackCatalog::open(Path::new(&path("cut.m3tis")))?
+            .entries.iter().map(|e| (e.is_pruned(), e.zipf_rank)).collect();
+        assert_eq!(cut.iter().map(|e| e.0).collect::<Vec<_>>(), [true, false, false, false]);
+        assert!(cut[3].1 < cut[2].1 && cut[2].1 < cut[1].1, "{cut:?}");
+
+        // Hits only on experts the plan drops leave no traffic to rank the live ones by.
+        assert_eq!(
+            traffic_ranks(&ReapProfile::new(1, 4), &[true; 4], ReapMetric::Reap),
+            ReapProfile::new(1, 4).zipf_ranks(ReapMetric::Reap)
+        );
+        let mut dead = ReapProfile::new(1, 4);
+        dead.observe(0, 1.0, 1.0, 1.0);
+        dead.stats[3].weighted_ean_sum = 9.0;
+        assert_eq!(
+            traffic_ranks(&dead, &[false, true, true, true], ReapMetric::WeightedEanSum),
+            dead.zipf_ranks(ReapMetric::WeightedEanSum)
+        );
+        assert_eq!(
+            traffic_ranks(&dead, &[true; 4], ReapMetric::WeightedEanSum),
+            dead.zipf_ranks(ReapMetric::Frequency)
+        );
         Ok(())
     }
 

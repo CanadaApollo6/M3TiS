@@ -213,9 +213,25 @@ enum ExpertPath {
     Relu2 { logical_inter: usize },
 }
 
+/// Kernel switches that default to on; `NAME=0` turns one off.
+fn env_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v != "0")
+}
+
+/// Fewest expert groups in a wave whose `down` GEMM is folded. On a 3090 with Ornith's experts
+/// (3,072 x 1,024, 3 bpw) a folded wave of 2 to 8 rows takes 1 to 4 us longer at 2 to 4 experts,
+/// breaks even between 6 and 12, and saves 1 to 11 us at 16 and 10 to 19 us at 32 and more.
+const FOLD_MIN_GROUPS: usize = 16;
+
 pub struct Exl3MoeKernels {
     _module: CudaModule,
+    /// Fold the `down` GEMM of MUL1 verify waves with at least this many expert groups
+    /// (`M3TIS_EXL3_FOLD=0` turns folding off).
+    fold_groups: usize,
+    /// Group with match masks where they fit (`M3TIS_EXL3_GROUP_FAST=0` turns it off).
+    group_masks: bool,
     group: CudaFunction,
+    group_fast: CudaFunction,
     rot_in: CudaFunction,
     grouped_mcg_ahead_m1: CudaFunction,
     grouped_mcg_ahead_m8: CudaFunction,
@@ -224,6 +240,7 @@ pub struct Exl3MoeKernels {
     grouped_mul1_ahead_m1: CudaFunction,
     grouped_mul1_ahead_m8: CudaFunction,
     grouped_mul1_ahead: CudaFunction,
+    down_folded: CudaFunction,
     compact_mul1: CudaFunction,
     grouped_mul1_plain: CudaFunction,
     gateup_epilogue: CudaFunction,
@@ -248,7 +265,10 @@ impl Exl3MoeKernels {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = ctx.load_module(EXL3_MOE_CUBIN)?;
         Ok(Self {
+            fold_groups: if env_on("M3TIS_EXL3_FOLD") { FOLD_MIN_GROUPS } else { usize::MAX },
+            group_masks: env_on("M3TIS_EXL3_GROUP_FAST"),
             group: module.function("m3tis_exl3_group")?,
+            group_fast: module.function("m3tis_exl3_group_fast")?,
             rot_in: module.function("m3tis_exl3_rot_in")?,
             grouped_mcg_ahead_m1: module.function("m3tis_exl3_grouped_mcg_ahead_m1")?,
             grouped_mcg_ahead_m8: module.function("m3tis_exl3_grouped_mcg_ahead_m8")?,
@@ -257,6 +277,7 @@ impl Exl3MoeKernels {
             grouped_mul1_ahead_m1: module.function("m3tis_exl3_grouped_mul1_ahead_m1")?,
             grouped_mul1_ahead_m8: module.function("m3tis_exl3_grouped_mul1_ahead_m8")?,
             grouped_mul1_ahead: module.function("m3tis_exl3_grouped_mul1_ahead")?,
+            down_folded: module.function("m3tis_exl3_down_folded")?,
             compact_mul1: module.function("m3tis_exl3_compact_mul1")?,
             grouped_mul1_plain: module.function("m3tis_exl3_grouped_mul1_plain")?,
             gateup_epilogue: module.function("m3tis_exl3_gateup_epilogue")?,
@@ -640,7 +661,7 @@ impl Exl3MoeKernels {
     }
 
     /// `run_moe_ext_pregrouped` limited to one `part`. `Compute` then `Combine(sc.slot_y)`
-    /// with the same arguments launches exactly what `All` does.
+    /// with the same arguments writes exactly the bits `All` does (which may fold its `down`).
     #[allow(clippy::too_many_arguments)]
     pub fn run_moe_ext_part(
         &self, stream: &Stream, v: &Exl3ExpertsView, sc: &Exl3MoeScratch,
@@ -669,6 +690,14 @@ impl Exl3MoeKernels {
         assert!(rows >= 16 && tiles > 0 && tiles * 16 * 4 <= sc.members.len());
         self.run_moe_ext_inner(stream, v, sc, x, v.dims, InputDType::F32, mapped_picks,
             weights, out, rows, slots, true, tiles, false, true, 16, MoePart::All, ExpertPath::Gated)
+    }
+
+    /// Whether a wave of `rows` rows and up to `groups` experts runs its `down` GEMM with the
+    /// K-splits folded into one block. Folding trades four short blocks for a longer one, so it
+    /// needs enough experts to keep the GPU full: hit waves have them, small miss waves do not.
+    /// Splits in two (Flash-Next's 640) stay plain: folding them was 1 to 4 us slower at any size.
+    fn folds(&self, rows: usize, groups: usize, sk: usize) -> bool {
+        (2..=8).contains(&rows) && sk == 4 && groups >= self.fold_groups
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -724,9 +753,14 @@ impl Exl3MoeKernels {
                 &mut exp_i as *mut _ as *mut c_void,
                 &mut maxm_i as *mut _ as *mut c_void,
             ];
-            let shmem = (p * 4) as u32;
-            let block_x = if p <= 256 { 256u32 } else { 1024u32 };
-            unsafe { self.group.launch((1, 1, 1), (block_x, 1, 1), shmem, stream, &mut args)? };
+            // One row has at most 32 picks, which the plain scan groups as fast.
+            if self.group_masks && rows > 1 && p <= 256 && slots <= 32 {
+                unsafe { self.group_fast.launch((1, 1, 1), (256, 1, 1), 0, stream, &mut args)? };
+            } else {
+                let shmem = (p * 4) as u32;
+                let block_x = if p <= 256 { 256u32 } else { 1024u32 };
+                unsafe { self.group.launch((1, 1, 1), (block_x, 1, 1), shmem, stream, &mut args)? };
+            }
         }
 
         // 2. Matrix zero is the sole up projection for ReLU², or the gate
@@ -911,7 +945,29 @@ impl Exl3MoeKernels {
         // 5. Grouped down projection (one matrix).
         let sk_d = Self::pick_sk(v.inter, rows, nexp_max, sc.max_sk);
         assert!(sk_d * p * v.dims <= sc.z.len() / 4, "Exl3MoeScratch.z overflow (down)");
-        if compute {
+        // Only a wave that also combines may fold: `Combine` alone cannot tell how many planes
+        // `z` holds. For the same reason a ReLU² wave, which nemotron_h combines again, does not.
+        let folded = part == MoePart::All
+            && !single
+            && use_ahead
+            && v.codebook == Codebook::Mul1
+            && maxm == rows
+            && self.folds(rows, nexp_max, sk_d);
+        if folded {
+            let (mut x, mut tp, mut k2s) = (sc.xd.ptr(), v.dt_ptrs, v.k2_d);
+            let (mut uids, mut ucnt, mut mem, mut z) =
+                (sc.uids.ptr(), sc.ucount.ptr(), sc.members.ptr(), sc.z.ptr());
+            let (mut k, mut n, mut m, mut slots_i) =
+                (v.inter as i32, v.dims as i32, maxm as i32, slots as i32);
+            let mut args = [
+                (&raw mut x).cast(), (&raw mut tp).cast(), (&raw mut k2s).cast(), (&raw mut uids).cast(),
+                (&raw mut ucnt).cast(), (&raw mut mem).cast(), (&raw mut z).cast(), (&raw mut k).cast(),
+                (&raw mut n).cast(), (&raw mut m).cast(), (&raw mut slots_i).cast(),
+            ];
+            unsafe {
+                self.down_folded.launch((nexp_max as u32, (v.dims / 64) as u32, 1), (128, 1, 1), 0, stream, &mut args)?;
+            }
+        } else if compute {
             let mut x0 = sc.xd.ptr();
             let mut x1 = sc.xd.ptr();
             let mut tp0 = v.dt_ptrs;
@@ -967,7 +1023,7 @@ impl Exl3MoeKernels {
             let mut oa = out_ptr;
             let mut p_i = p as i32;
             let mut d_i = v.dims as i32;
-            let mut sk_i = sk_d as i32;
+            let mut sk_i = if folded { 1 } else { sk_d as i32 };
             let mut exp_i = v.experts as i32;
             let mut slots_i = slots as i32;
             let mut acc_i: i32 = if accum_out { 1 } else { 0 };
@@ -2116,6 +2172,241 @@ mod tests {
             println!("EXL3 ReLU2 rows={rows} k2={up:?} logical={logical:?} cos={cos:.9} rel_l2={rel:.8}");
             assert!(cos >= 0.99995 && rel < 0.005);
             timing(&s, &format!("EXL3 ReLU2 256x1920 rows={rows}"), 8, run);
+        }
+    }
+
+    /// Synthetic MUL1 experts whose tiles sit in one buffer, `k2s[e % len]` wide.
+    struct SynthMoe {
+        view: Exl3ExpertsView,
+        _bufs: Vec<DeviceBuf>,
+    }
+
+    fn synth_mul1(ctx: &Arc<CudaContext>, s: &Stream, experts: usize, dims: usize, inter: usize, k2s: &[usize]) -> SynthMoe {
+        use crate::nemotron_h_ops::test_device::upload;
+        let widths: Vec<i32> = (0..experts).map(|e| k2s[e % k2s.len()] as i32).collect();
+        let mut bufs = Vec::new();
+        let ptrs = |bufs: &mut Vec<DeviceBuf>, seed: u64, kt: usize, nt: usize| -> CuDevicePtr {
+            let tiles = |k2: usize| kt * nt * 16 * k2;
+            let mut offs = Vec::new();
+            let mut bytes = Vec::new();
+            for (e, &k2) in widths.iter().enumerate() {
+                offs.push(bytes.len() as u64);
+                bytes.extend(gen_trellis(seed + e as u64 * 41, kt, nt, k2 as usize));
+                assert_eq!(bytes.len() as u64 - offs[e], tiles(k2 as usize) as u64);
+            }
+            bufs.push(upload(ctx, s, &bytes));
+            let base = bufs.last().unwrap().ptr();
+            let table: Vec<u64> = offs.iter().map(|o| base + o).collect();
+            bufs.push(upload(ctx, s, &table));
+            bufs.last().unwrap().ptr()
+        };
+        let gt = ptrs(&mut bufs, 1_000, dims / 16, inter / 16);
+        let ut = ptrs(&mut bufs, 2_000, dims / 16, inter / 16);
+        let dt = ptrs(&mut bufs, 3_000, inter / 16, dims / 16);
+        let mut scales = |width: usize, phase: usize| -> CuDevicePtr {
+            let h: Vec<u16> = (0..experts * width).map(|i| make_f16_scale(i / 5 + phase)).collect();
+            bufs.push(upload(ctx, s, &h));
+            bufs.last().unwrap().ptr()
+        };
+        let (suh_g, suh_u, suh_d) = (scales(dims, 0), scales(dims, 1), scales(inter, 2));
+        let (svh_g, svh_u, svh_d) = (scales(inter, 1), scales(inter, 2), scales(dims, 0));
+        bufs.push(upload(ctx, s, &widths));
+        let k2 = bufs.last().unwrap().ptr();
+        let view = Exl3ExpertsView {
+            gt_ptrs: gt, ut_ptrs: ut, dt_ptrs: dt, k2_g: k2, k2_u: k2, k2_d: k2,
+            suh_g, suh_u, svh_g, svh_u, suh_d, svh_d, experts, dims, inter,
+            swiglu_limit: 0.0, up_limit: 0.0, act_mode: 0, codebook: Codebook::Mul1,
+        };
+        SynthMoe { view, _bufs: bufs }
+    }
+
+    fn xorshift(s: &mut u64) -> usize {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        (*s >> 11) as usize
+    }
+
+    /// `rows x slots` picks over exactly `unique` of `experts`, no expert twice in a row.
+    fn synth_picks(seed: &mut u64, rows: usize, slots: usize, experts: usize, unique: usize) -> Vec<i32> {
+        assert!(slots <= unique && unique <= experts.min(rows * slots));
+        let mut ids: Vec<i32> = (0..experts as i32).collect();
+        for i in (1..ids.len()).rev() {
+            ids.swap(i, xorshift(seed) % (i + 1));
+        }
+        (0..rows * slots).map(|p| ids[p % unique]).collect()
+    }
+
+    #[test]
+    fn gpu_exl3_fast_group_matches_plain_group() {
+        use crate::nemotron_h_ops::test_device::{read, upload};
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let s = ctx.stream().unwrap();
+        let kern = Exl3MoeKernels::load(&ctx).unwrap();
+        let mut seed = 0x6a09_e667_f3bc_c908u64;
+        let mut cases = 0;
+        for rows in (2..=8).chain([16, 25, 32]) {
+            for slots in [1, 4, 8, 10, 32] {
+                let p = rows * slots;
+                if p > 256 {
+                    continue;
+                }
+                let bufs: Vec<DeviceBuf> = [p, 1, p * rows, p, 1, p * rows].iter()
+                    .map(|n| ctx.alloc_device(n * 4).unwrap()).collect();
+                // Repeats inside a row, skipped picks, one shared expert, and nothing to group.
+                for (experts, spread) in [(6usize, 9usize), (40, 48), (300, 300), (1, 1), (4, 0)] {
+                    let picks: Vec<i32> = (0..p).map(|_| match spread {
+                        0 => if xorshift(&mut seed) % 2 == 0 { -1 } else { experts as i32 },
+                        _ => (xorshift(&mut seed) % (spread + 1)) as i32 - i32::from(spread > 1),
+                    }).collect();
+                    let d_picks = upload(&ctx, &s, &picks);
+                    for buf in &bufs {
+                        s.memset_d32_async(buf.ptr(), 0x5555_5555, buf.len() / 4).unwrap();
+                    }
+                    for (fast, out) in [(false, &bufs[..3]), (true, &bufs[3..])] {
+                        let (mut pk, mut u, mut c, mut m) = (d_picks.ptr(), out[0].ptr(), out[1].ptr(), out[2].ptr());
+                        let (mut r, mut k, mut e, mut mm) = (rows as i32, slots as i32, experts as i32, rows as i32);
+                        let mut args = [(&raw mut pk).cast(), (&raw mut u).cast(), (&raw mut c).cast(), (&raw mut m).cast(),
+                            (&raw mut r).cast(), (&raw mut k).cast(), (&raw mut e).cast(), (&raw mut mm).cast()];
+                        let (f, shmem) = if fast { (&kern.group_fast, 0) } else { (&kern.group, p as u32 * 4) };
+                        unsafe { f.launch((1, 1, 1), (256, 1, 1), shmem, &s, &mut args).unwrap() };
+                    }
+                    for i in 0..3 {
+                        assert_eq!(read::<i32>(&s, &bufs[i]), read::<i32>(&s, &bufs[i + 3]),
+                            "rows={rows} slots={slots} experts={experts} output {i}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        println!("fast group: {cases} cases identical");
+    }
+
+    /// The folded `down` and the fast grouping against the plain kernels: every compiled width,
+    /// several inner widths, 2 to 8 rows, waves with and without weights, eager and from a graph.
+    #[test]
+    fn gpu_exl3_folded_down_matches_plain_bitwise() {
+        use crate::nemotron_h_ops::test_device::{read, upload};
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let s = ctx.stream().unwrap();
+        let mut kern = Exl3MoeKernels::load(&ctx).unwrap();
+        const WIDTHS: [usize; 10] = [2, 4, 5, 6, 7, 8, 10, 12, 14, 16];
+        let (experts, slots) = (40, 8);
+        let mut seed = 0xbb67_ae85_84ca_a73bu64;
+        let (mut cases, mut folded) = (0, 0);
+        // Widths below 1,024 with a `down` that splits in four fold; 640 splits in two and must not.
+        for (dims, inter) in [(384, 256), (256, 768), (384, 1024), (256, 640)] {
+            let sk = Exl3MoeKernels::pick_sk(inter, 8, 1, 4);
+            let moe = synth_mul1(&ctx, &s, experts, dims, inter, &WIDTHS);
+            let sc = Exl3MoeScratch::alloc(&ctx, 8, slots, dims, inter, 4).unwrap();
+            for rows in 2..=8usize {
+                let p = rows * slots;
+                let x: Vec<f32> = (0..rows * dims).map(|_| (xorshift(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();
+                let w: Vec<f32> = (0..p).map(|i| if i % 11 == 3 { 0.0 } else { (xorshift(&mut seed) % 1000) as f32 / 4000.0 }).collect();
+                let mut picks = synth_picks(&mut seed, rows, slots, experts, (p * 3 / 4).clamp(slots, experts));
+                // Picks of another wave: read from `slot_y` with weights, left alone without.
+                for i in (5..p).step_by(9) {
+                    picks[i] = if i % 2 == 0 { -1 } else { experts as i32 + 3 };
+                }
+                let (d_x, d_w, d_picks) = (upload(&ctx, &s, &x), upload(&ctx, &s, &w), upload(&ctx, &s, &picks));
+                let base: Vec<f32> = (0..rows * dims).map(|i| i as f32 * 1e-3).collect();
+                let slot_y: Vec<f32> = (0..8 * slots * dims).map(|i| (i % 97) as f32 * 1e-2 - 0.4).collect();
+                for (weighted, accum) in [(true, false), (true, true), (false, false)] {
+                    let mut want: Option<(Vec<u32>, Vec<u32>)> = None;
+                    for (fold, graph) in [(false, false), (true, false), (true, true)] {
+                        (kern.fold_groups, kern.group_masks) = (if fold { FOLD_MIN_GROUPS } else { usize::MAX }, fold);
+                        let out = upload(&ctx, &s, &base);
+                        unsafe { s.htod_async(sc.slot_y.ptr(), slot_y.as_ptr().cast(), sc.slot_y.len()).unwrap() };
+                        // A plane the folded kernel leaves unwritten must not be read.
+                        s.memset_d32_async(sc.z.ptr(), 0x7fc0_0000, sc.z.len() / 4).unwrap();
+                        let run = || kern.run_moe_ext(&s, &moe.view, &sc, d_x.ptr(), dims, InputDType::F32, d_picks.ptr(),
+                            if weighted { d_w.ptr() } else { 0 }, out.ptr(), rows, slots, true, p, accum).unwrap();
+                        if graph {
+                            s.begin_capture().unwrap();
+                            run();
+                            s.end_capture_instantiate().unwrap().launch(&s).unwrap();
+                            s.synchronize().unwrap();
+                        } else {
+                            run();
+                        }
+                        let got = (read::<u32>(&s, &out), read::<u32>(&s, &sc.slot_y));
+                        match &want {
+                            None => want = Some(got),
+                            Some(want) => {
+                                let diffs = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+                                assert_eq!((diffs(&got.0, &want.0), diffs(&got.1, &want.1)), (0, 0),
+                                    "inter={inter} rows={rows} weighted={weighted} accum={accum} graph={graph}");
+                                cases += 1;
+                                folded += usize::from(kern.folds(rows, p.min(experts), sk));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("folded down: {cases} waves ({folded} folded), 0 bit diffs");
+        assert!(folded * 2 > cases, "most cases fell back to the plain kernel");
+    }
+
+    /// Whole-wave time with the plain and folded `down` over expert counts, for `FOLD_MIN_GROUPS`.
+    /// `eager` sizes the grid by the experts in the wave, `graph` by every pick, as a captured
+    /// wave must.
+    #[test]
+    #[ignore = "GPU microbenchmark of the folded down GEMM and the fast grouping"]
+    fn gpu_exl3_fold_bench() {
+        use crate::nemotron_h_ops::test_device::upload;
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let s = ctx.stream().unwrap();
+        let mut kern = Exl3MoeKernels::load(&ctx).unwrap();
+        let mut seed = 0x3c6e_f372_fe94_f82bu64;
+        for (label, dims, inter, k2, slots) in [("Ornith", 3072, 1024, 6, 8), ("Flash-Next", 2560, 640, 5, 10)] {
+            let experts = 64;
+            let moe = synth_mul1(&ctx, &s, experts, dims, inter, &[k2]);
+            let sc = Exl3MoeScratch::alloc(&ctx, 8, slots, dims, inter, 4).unwrap();
+            let x = upload(&ctx, &s, &vec![0.5f32; 8 * dims]);
+            let w = upload(&ctx, &s, &vec![0.1f32; 8 * slots]);
+            let out = ctx.alloc_device(8 * dims * 4).unwrap();
+            for rows in 2..=8usize {
+                let p = rows * slots;
+                for unique in [2, 4, 6, 8, 12, 16, 20, 24, 32, 48, 64] {
+                    if unique > p {
+                        continue;
+                    }
+                    // Below `slots` experts the rest of each row belongs to another wave.
+                    let mut picks = vec![-1; p];
+                    if unique >= slots {
+                        picks = synth_picks(&mut seed, rows, slots, experts, unique);
+                    } else {
+                        for (i, pick) in picks.iter_mut().enumerate().filter(|(i, _)| i % slots < unique) {
+                            *pick = (i % slots) as i32;
+                        }
+                    }
+                    let d_picks = upload(&ctx, &s, &picks);
+                    let mut time = |fold: bool, masks: bool, grid: usize| -> f64 {
+                        (kern.fold_groups, kern.group_masks) = (if fold { 1 } else { usize::MAX }, masks);
+                        let run = |n: usize| {
+                            for _ in 0..n {
+                                kern.run_moe_ext(&s, &moe.view, &sc, x.ptr(), dims, InputDType::F32, d_picks.ptr(), w.ptr(),
+                                    out.ptr(), rows, slots, true, grid, false).unwrap();
+                            }
+                            s.synchronize().unwrap();
+                        };
+                        run(20);
+                        let mut us: Vec<f64> = (0..7).map(|_| {
+                            let t = std::time::Instant::now();
+                            run(60);
+                            t.elapsed().as_secs_f64() * 1e6 / 60.0
+                        }).collect();
+                        us.sort_by(f64::total_cmp);
+                        us[3]
+                    };
+                    let plain = [time(false, false, unique), time(false, false, p)];
+                    let masks = [time(false, true, unique), time(false, true, p)];
+                    let fold = [time(true, true, unique), time(true, true, p)];
+                    println!("{label:10} rows={rows} experts={unique:2}: eager {:6.1} group {:6.1} +fold {:6.1} ({:+5.1}) | graph {:6.1} group {:6.1} +fold {:6.1} ({:+5.1})",
+                        plain[0], masks[0], fold[0], fold[0] - masks[0], plain[1], masks[1], fold[1], fold[1] - masks[1]);
+                }
+            }
         }
     }
 

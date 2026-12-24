@@ -1180,6 +1180,9 @@ const PREWARM_BATCH_SLOTS: usize = 16;
 pub const PF_WAVE_SLOTS: usize = 8;
 pub const PF_RING_BUFS: usize = 2;
 pub const PF_STAGE_SLOTS: usize = PF_WAVE_SLOTS * PF_RING_BUFS;
+/// Host width rows per stage buffer: a mixed-width pack can queue this many waves into one buffer
+/// before the host has to wait for a copy. Both buffers together cover 512 experts.
+const PF_K2_ROWS: usize = 32;
 
 fn classify_cold_experts(
     strides: impl Iterator<Item = [usize; 3]> + Clone,
@@ -2742,7 +2745,8 @@ pub struct TieredExpertPool {
     layer_writeback: Option<LayerWriteback>,
     pub layer_writeback_bytes: u64,
     pf_stage_ptrs: [DeviceBuf; 3],
-    pf_h_k2: [[PinnedHostBuf; 3]; PF_RING_BUFS],
+    pf_h_k2: [[PinnedHostBuf; 3]; PF_RING_BUFS], // [PF_K2_ROWS, PF_WAVE_SLOTS] i32 each
+    pf_k2_next: [usize; PF_RING_BUFS],           // first row no queued copy reads
     pf_d_k2: [DeviceBuf; 3],
     pf_copy_done: [Event; PF_RING_BUFS],
     pf_compute_done: [Event; PF_RING_BUFS],
@@ -3001,8 +3005,8 @@ impl TieredExpertPool {
                 }
             }
             pf_d_k2_v.push(d_k2_buf);
-            pf_h_k2_0.push(ctx.alloc_pinned(PF_WAVE_SLOTS * 4)?);
-            pf_h_k2_1.push(ctx.alloc_pinned(PF_WAVE_SLOTS * 4)?);
+            pf_h_k2_0.push(ctx.alloc_pinned(PF_K2_ROWS * PF_WAVE_SLOTS * 4)?);
+            pf_h_k2_1.push(ctx.alloc_pinned(PF_K2_ROWS * PF_WAVE_SLOTS * 4)?);
         }
         copy_stream.synchronize()?;
         let pf_stage_ptrs: [DeviceBuf; 3] = pf_stage_ptrs_v.try_into().ok().unwrap();
@@ -3078,6 +3082,7 @@ impl TieredExpertPool {
             layer_writeback_bytes: 0,
             pf_stage_ptrs,
             pf_h_k2,
+            pf_k2_next: [0; PF_RING_BUFS],
             pf_d_k2,
             pf_copy_done,
             pf_compute_done,
@@ -5057,11 +5062,22 @@ impl TieredExpertPool {
         from_tier2_ram: bool,
         scales: &scales::Exl3ScaleBank,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.pf_stage_htod_wave_inner(buf, keys, from_tier2_ram, Some(scales))?;
+        self.pf_copy_wave(buf, keys, from_tier2_ram, scales)?;
         if !keys.is_empty() {
             self.pf_wait_wave_copy(compute_stream, buf)?;
         }
         Ok(())
+    }
+
+    /// Copy half of [`Self::pf_stage_htod_wave`], see [`Self::pf_copy_wave_raw`].
+    pub fn pf_copy_wave(
+        &mut self,
+        buf: usize,
+        keys: &[usize],
+        from_tier2_ram: bool,
+        scales: &scales::Exl3ScaleBank,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.pf_stage_htod_wave_inner(buf, keys, from_tier2_ram, Some(scales))
     }
 
     /// Format-agnostic variant of [`Self::pf_stage_htod_wave`] for self-contained expert slabs
@@ -5116,13 +5132,22 @@ impl TieredExpertPool {
         if self.pf_compute_armed[buf] {
             self.copy_stream.wait(&self.pf_compute_done[buf])?;
         }
-        // Only sync previous `pf_copy_done[buf]` on host if we must overwrite `pf_h_k2[buf]` (mixed-bitwidth)
-        // or `pf_stage_ram[buf]` (NVMe prefill). Uniform Tier-2 RAM streaming is 100% async with ZERO host sync!
+        // Only sync previous `pf_copy_done[buf]` on host if we must overwrite `pf_stage_ram[buf]` (NVMe
+        // prefill) or a mixed-width pack ran out of `pf_h_k2[buf]` rows. Other Tier-2 RAM streaming is
+        // 100% async with ZERO host sync!
         let need_k2_upload = self.is_mixed || !from_tier2_ram;
         let origin = if from_tier2_ram { UploadSource::RamHit } else { UploadSource::ColdRead };
-        if need_k2_upload && self.pf_copy_armed[buf] {
+        let rows_full = self.is_mixed && self.pf_k2_next[buf] == PF_K2_ROWS;
+        if self.pf_copy_armed[buf] && (!from_tier2_ram || rows_full) {
             self.pf_copy_done[buf].synchronize()?;
             self.pf_copy_armed[buf] = false;
+        }
+        if !self.pf_copy_armed[buf] {
+            self.pf_k2_next[buf] = 0;
+        }
+        let k2_row = self.pf_k2_next[buf] * PF_WAVE_SLOTS;
+        if need_k2_upload {
+            self.pf_k2_next[buf] += 1;
         }
         let slot_base = buf * PF_WAVE_SLOTS;
         for (i, &key) in keys.iter().enumerate() {
@@ -5147,7 +5172,7 @@ impl TieredExpertPool {
                 }
                 self.stats.record_upload(origin, len);
                 if need_k2_upload {
-                    self.pf_h_k2[buf][p].as_i32_mut()[i] = entry.components[p].k2 as i32;
+                    self.pf_h_k2[buf][p].as_i32_mut()[k2_row + i] = entry.components[p].k2 as i32;
                 }
             }
             if let Some(sb) = scales {
@@ -5158,7 +5183,8 @@ impl TieredExpertPool {
             for p in 0..3 {
                 let dst = self.pf_d_k2[p].at(slot_base * 4);
                 unsafe {
-                    self.copy_stream.htod_async(dst, self.pf_h_k2[buf][p].as_ptr(), keys.len() * 4)?;
+                    let src = self.pf_h_k2[buf][p].as_ptr().add(k2_row * 4);
+                    self.copy_stream.htod_async(dst, src, keys.len() * 4)?;
                 }
             }
         }
@@ -5208,14 +5234,33 @@ impl TieredExpertPool {
         }
     }
 
-    /// Synchronize any in-flight `pf_copy_done` events and release all Layer-Ahead ring slots `< layer_end`.
-    pub fn pf_sync_copies_and_release_ahead(&mut self, layer_end: usize) -> Result<(), m3tis_cuda::CudaError> {
+    /// Synchronize any in-flight `pf_copy_done` events, which also frees their `pf_h_k2` rows. Costs
+    /// next to nothing once the compute stream has drained, because every wave waits for its copy.
+    pub fn pf_sync_copies(&mut self) -> Result<(), m3tis_cuda::CudaError> {
         for b in 0..PF_RING_BUFS {
             if self.pf_copy_armed[b] {
                 self.pf_copy_done[b].synchronize()?;
                 self.pf_copy_armed[b] = false;
             }
         }
+        Ok(())
+    }
+
+    /// Wait out every copy a failed layer left in flight, so no later call can meet half-written
+    /// slots or reuse a host buffer that is still being read. Poisons the pool if that fails.
+    pub fn drain_copies(&mut self) -> Result<(), m3tis_cuda::CudaError> {
+        if let Err(e) = self.copy_stream.synchronize() {
+            self.copy_stream_poisoned = true;
+            return Err(e);
+        }
+        self.bg_copy_pending = false;
+        self.pf_copy_armed = [false; PF_RING_BUFS];
+        Ok(())
+    }
+
+    /// Synchronize any in-flight `pf_copy_done` events and release all Layer-Ahead ring slots `< layer_end`.
+    pub fn pf_sync_copies_and_release_ahead(&mut self, layer_end: usize) -> Result<(), m3tis_cuda::CudaError> {
+        self.pf_sync_copies()?;
         if let Some(ref ah) = self.ahead {
             ah.release_up_to(layer_end);
         }
@@ -5289,6 +5334,7 @@ impl TieredExpertPool {
             self.pf_copy_done[buf].synchronize()?;
             self.pf_copy_armed[buf] = false;
         }
+        self.pf_k2_next[buf] = 1; // This wave fills row 0.
         let ah = self.ahead.as_ref().ok_or("LayerAheadStreamer not initialized")?;
         if let Some(rel) = release_tail_on_sync {
             ah.release_up_to(rel);
@@ -5735,7 +5781,28 @@ impl TieredExpertPool {
         min_hits: u64,
         scales: &mut scales::Exl3ScaleBank,
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
-        self.finish_exclusive_promote_inner(compute_stream, ram_misses, max_promote, min_hits, Some(scales))
+        self.finish_exclusive_promote_inner(Some(compute_stream), ram_misses, max_promote, min_hits, Some(scales))
+    }
+
+    /// [`Self::finish_exclusive_promote`] without its wait on the compute stream, so work queued
+    /// next (the hit wave) does not stall behind the copies. The caller must call
+    /// [`Self::fence_promoted`] before a wave reads a promoted slot. Until then the copies count as
+    /// a pending background promotion, which the next demand call fences too.
+    pub fn start_exclusive_promote(
+        &mut self,
+        ram_misses: &[usize],
+        max_promote: usize,
+        min_hits: u64,
+        scales: &mut scales::Exl3ScaleBank,
+    ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
+        self.finish_exclusive_promote_inner(None, ram_misses, max_promote, min_hits, Some(scales))
+    }
+
+    /// Make later work on `compute_stream` wait for [`Self::start_exclusive_promote`]'s copies.
+    pub fn fence_promoted(&mut self, compute_stream: &Stream) -> Result<(), m3tis_cuda::CudaError> {
+        self.wait_bg_promote(compute_stream)?;
+        self.bg_copy_pending = false;
+        Ok(())
     }
 
     /// Format-agnostic variant of [`Self::finish_exclusive_promote`] for self-contained expert slabs
@@ -5747,12 +5814,13 @@ impl TieredExpertPool {
         max_promote: usize,
         min_hits: u64,
     ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
-        self.finish_exclusive_promote_inner(compute_stream, ram_misses, max_promote, min_hits, None)
+        self.finish_exclusive_promote_inner(Some(compute_stream), ram_misses, max_promote, min_hits, None)
     }
 
+    /// `compute_stream: None` leaves the copies pending for [`Self::fence_promoted`].
     fn finish_exclusive_promote_inner(
         &mut self,
-        compute_stream: &Stream,
+        compute_stream: Option<&Stream>,
         ram_misses: &[usize],
         max_promote: usize,
         min_hits: u64,
@@ -5881,7 +5949,10 @@ impl TieredExpertPool {
                     )?;
                 }
                 self.copy_done.record(&self.copy_stream)?;
-                compute_stream.wait(&self.copy_done)?;
+                match compute_stream {
+                    Some(s) => s.wait(&self.copy_done)?,
+                    None => self.bg_copy_pending = true,
+                }
                 Ok(())
             })();
             if let Err(e) = finish_res {
@@ -7523,5 +7594,91 @@ mod tests {
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&dst);
+    }
+
+    /// Mixed-width waves queued far past `PF_K2_ROWS`, without the caller ever waiting, each reach
+    /// the GPU with their own widths and bytes. Then a promotion fenced late does too.
+    #[test]
+    fn mixed_width_waves_and_late_fenced_promotions_arrive_intact() {
+        const KEYS: usize = 64;
+        const LEN: usize = 192 << 10;
+        let path = std::env::temp_dir().join(format!("m3tis_cache_k2_rows_{}.m3tis", std::process::id()));
+        // Widths follow the key's bits, so neighbouring waves differ, and every matrix is one byte value.
+        let width = |key: usize, p: usize| 2 + ((key >> p) & 1) as u8;
+        let bytes: Vec<Vec<u8>> = (0..KEYS).map(|key| vec![1 + key as u8; LEN]).collect();
+        let payloads: Vec<_> = (0..KEYS)
+            .map(|key| (key as u32, std::array::from_fn(|p| (&bytes[key][..], width(key, p)))))
+            .collect();
+        PackCatalog::write_v2(&path, 2, KEYS / 2, &payloads).unwrap();
+        let ctx = CudaContext::new(0).expect("cuda ctx");
+        let compute = ctx.stream().expect("stream");
+        let gib = |slots: usize| (slots * 3 * LEN) as f64 / GIB as f64;
+        let mut pool =
+            TieredExpertPool::open(&ctx, &path, gib(48), gib(KEYS), EvictionPolicy::TwoQLfu, false).unwrap();
+        assert!(pool.is_mixed_bitwidth());
+        let mut scales = scales::Exl3ScaleBank::alloc(&ctx, KEYS, pool.vram_slots(), 128, 128).unwrap();
+        pool.prewarm_vram(&compute, &mut scales, true, true).unwrap();
+        compute.synchronize().unwrap();
+
+        // What the GPU sees of each wave: its widths and the first and last word of every matrix.
+        let ram: Vec<usize> = (0..KEYS).filter(|&k| pool.ram_cache.peek(k).is_some()).collect();
+        assert!(ram.len() >= PF_WAVE_SLOTS, "{} experts in RAM", ram.len());
+        let waves = 2 * PF_RING_BUFS * PF_K2_ROWS + 5;
+        let keys_of = |w: usize| -> Vec<usize> { (0..PF_WAVE_SLOTS).map(|i| ram[(w * 3 + i) % ram.len()]).collect() };
+        const WORDS: usize = 3 * PF_WAVE_SLOTS * 3;
+        let mut seen = ctx.alloc_pinned(waves * WORDS * 4).unwrap();
+        for w in 0..waves {
+            let buf = w % PF_RING_BUFS;
+            pool.pf_copy_wave(buf, &keys_of(w), true, &scales).unwrap();
+            pool.pf_wait_wave_copy(&compute, buf).unwrap();
+            for p in 0..3 {
+                for i in 0..PF_WAVE_SLOTS {
+                    let slot = buf * PF_WAVE_SLOTS + i;
+                    let at = pool.pf_stage_vram[p].at(slot * pool.hot_strides[p]);
+                    let from = [pool.pf_stage_k2_ptr(p) + (slot * 4) as u64, at, at + (LEN - 4) as u64];
+                    for (j, src) in from.into_iter().enumerate() {
+                        let word = ((w * 3 + p) * PF_WAVE_SLOTS + i) * 3 + j;
+                        unsafe { compute.dtoh_async(seen.as_mut_ptr().add(word * 4), src, 4).unwrap() };
+                    }
+                }
+            }
+            pool.pf_mark_wave_compute_done(&compute, buf).unwrap();
+        }
+        compute.synchronize().unwrap();
+        for w in 0..waves {
+            for p in 0..3 {
+                for (i, key) in keys_of(w).into_iter().enumerate() {
+                    let word = ((w * 3 + p) * PF_WAVE_SLOTS + i) * 3;
+                    let fill = i32::from_le_bytes([1 + key as u8; 4]);
+                    assert_eq!(
+                        seen.as_i32_mut()[word..word + 3],
+                        [2 * width(key, p) as i32, fill, fill],
+                        "wave {w} matrix {p} expert {key}"
+                    );
+                }
+            }
+        }
+
+        // Promote without a fence, queue unrelated work, then fence and read the new slots.
+        let layer: Vec<usize> = (0..KEYS / 2).collect();
+        let (hits, misses) = pool.prepare_exclusive_demand(&compute, &layer, &mut scales).unwrap();
+        pool.pf_sync_copies().unwrap();
+        let (promoted, streamed) = pool.start_exclusive_promote(&misses, 12, 1, &mut scales).unwrap();
+        assert_eq!(hits.len() + promoted.len() + streamed.len(), layer.len());
+        assert!(!promoted.is_empty() && pool.bg_copy_pending);
+        assert!(hits.iter().all(|&k| pool.vram_cache.peek(k).is_some()), "a promotion evicted a hit");
+        pool.fence_promoted(&compute).unwrap();
+        assert!(!pool.bg_copy_pending);
+        let mut got = ctx.alloc_pinned(promoted.len() * 4).unwrap();
+        for (i, &key) in promoted.iter().enumerate() {
+            let at = pool.vram_slot_byte_offset(1, pool.vram_cache.peek(key).unwrap());
+            let src = pool.vram_slabs[1].at(at + LEN - 4);
+            unsafe { compute.dtoh_async(got.as_mut_ptr().add(i * 4), src, 4).unwrap() };
+        }
+        compute.synchronize().unwrap();
+        for (i, &key) in promoted.iter().enumerate() {
+            assert_eq!(got.as_i32_mut()[i], i32::from_le_bytes([1 + key as u8; 4]), "promoted expert {key}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -14,7 +14,7 @@ const EXL3_DENSE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exl3_d
 /// Two planes of the widest singleton output (12,288 / 128 segments each).
 const FUSED_COUNTERS: usize = 2 * 96;
 /// `FUSED_X` in exl3_dense.cu: the largest chunk-aligned K range one split may rotate.
-const FUSED_X: usize = 1408;
+const FUSED_X: usize = 1536;
 
 /// Fused singleton launches are bit-identical to rot_in + m1 + reduce_svh;
 /// `M3TIS_DENSE_FUSED=0` restores the three-launch path for comparison.
@@ -35,7 +35,7 @@ fn fused_input(x: CuDevicePtr) -> bool {
 }
 
 /// `M1F_MAX_PROJ` in exl3_dense.cu.
-const M1F_MAX_PROJ: usize = 4;
+pub const M1F_MAX_PROJ: usize = 4;
 
 /// `M1fProj` in exl3_dense.cu.
 #[repr(C)]
@@ -277,6 +277,27 @@ impl Exl3DenseKernels {
             )
     }
 
+    /// Whether [`Self::linear_multi`] can put `w` in its fused launch (input alignment aside):
+    /// the [`Self::singleton`] shapes plus Ornith / Qwen3.5-122B (K = 3072, 8192 and 1024),
+    /// which keep the 128-column kernels when they do not fuse.
+    pub fn fuses(w: &Exl3Weight, scratch: &Exl3DenseScratch) -> bool {
+        let sk = Self::choose_split_k(w.n, w.k, scratch.max_z_elems);
+        let ornith = sk > 1
+            && w.cb == Codebook::Mul1
+            && matches!(w.k2, 12 | 14)
+            && matches!((w.k, w.n), (3072, 512 | 1024 | 8192 | 12288) | (1024 | 8192, 3072));
+        fused_singleton()
+            && (ornith || Self::singleton(w, scratch))
+            && fused_range(w.k, sk) <= FUSED_X
+            && w.n / 128 <= FUSED_COUNTERS
+    }
+
+    /// [`Self::fuses`] for a launch of one projection. Ornith's 8,192-wide `z` only gains from
+    /// sharing a launch: alone it takes 32.5 us fused against 30.6 us in three launches.
+    fn fuses_alone(w: &Exl3Weight, scratch: &Exl3DenseScratch) -> bool {
+        (w.k, w.n) != (3072, 8192) && Self::fuses(w, scratch)
+    }
+
     #[inline]
     fn kernel_idx(k2: i32, cb: Codebook) -> (usize, usize) {
         assert!(
@@ -436,14 +457,14 @@ impl Exl3DenseKernels {
         assert_eq!(weights.len(), outputs.len());
         let mut multi = M1fMulti { count: weights.len() as i32, ..Default::default() };
         let (mut partials, mut counters, mut blocks) = (0usize, 0usize, 0usize);
-        let mut fits = fused_singleton() && fused_input(x) && !weights.is_empty() && weights.len() <= M1F_MAX_PROJ;
+        let mut fits = fused_input(x) && !weights.is_empty() && weights.len() <= M1F_MAX_PROJ
+            && (weights.len() > 1 || Self::fuses_alone(weights[0], scratch));
         for (i, (w, &out)) in weights.iter().zip(outputs).enumerate() {
             if !fits {
                 break;
             }
             let sk = Self::choose_split_k(w.n, w.k, scratch.max_z_elems);
-            fits = w.k == weights[0].k && w.k2 == weights[0].k2
-                && Self::singleton(w, scratch) && fused_range(w.k, sk) <= FUSED_X;
+            fits = w.k == weights[0].k && w.k2 == weights[0].k2 && Self::fuses(w, scratch);
             multi.p[i] = M1fProj {
                 trellis: w.trellis.ptr(),
                 suh: w.suh.ptr(),
@@ -503,21 +524,19 @@ impl Exl3DenseKernels {
         rows: usize,
         output: InputDType,
     ) -> Result<()> {
-        if rows == 1 && fused_singleton() && fused_input(x_ptr) && Self::singleton(w, scratch) {
+        if rows == 1 && fused_input(x_ptr) && Self::fuses_alone(w, scratch) {
             let sk = Self::choose_split_k(w.n, w.k, scratch.max_z_elems);
-            if fused_range(w.k, sk) <= FUSED_X && w.n / 128 <= FUSED_COUNTERS {
-                let (mut x_dtype, mut suh, mut tr) = (dtype as i32, w.suh.ptr(), w.trellis.ptr());
-                let (mut svh, mut z, mut counters) = (w.svh.ptr(), scratch.z_part.ptr(), scratch.counters.ptr());
-                let (mut n, mut k, mut sk_i, mut out_dtype) = (w.n as i32, w.k as i32, sk as i32, output as i32);
-                let mut args = [(&raw mut x_ptr).cast(), (&raw mut x_dtype).cast(), (&raw mut suh).cast(),
-                    (&raw mut tr).cast(), (&raw mut svh).cast(), (&raw mut z).cast(), (&raw mut out_ptr).cast(),
-                    (&raw mut counters).cast(), (&raw mut n).cast(), (&raw mut k).cast(), (&raw mut sk_i).cast(),
-                    (&raw mut out_dtype).cast()];
-                let kernel = if w.k2 == 14 { &self.m1f_k14_mul1 } else { &self.m1f_k12_mul1 };
-                return unsafe {
-                    kernel.launch(((w.n / 32) as u32, sk as u32, 1), (128, 1, 1), 0, stream, &mut args)
-                };
-            }
+            let (mut x_dtype, mut suh, mut tr) = (dtype as i32, w.suh.ptr(), w.trellis.ptr());
+            let (mut svh, mut z, mut counters) = (w.svh.ptr(), scratch.z_part.ptr(), scratch.counters.ptr());
+            let (mut n, mut k, mut sk_i, mut out_dtype) = (w.n as i32, w.k as i32, sk as i32, output as i32);
+            let mut args = [(&raw mut x_ptr).cast(), (&raw mut x_dtype).cast(), (&raw mut suh).cast(),
+                (&raw mut tr).cast(), (&raw mut svh).cast(), (&raw mut z).cast(), (&raw mut out_ptr).cast(),
+                (&raw mut counters).cast(), (&raw mut n).cast(), (&raw mut k).cast(), (&raw mut sk_i).cast(),
+                (&raw mut out_dtype).cast()];
+            let kernel = if w.k2 == 14 { &self.m1f_k14_mul1 } else { &self.m1f_k12_mul1 };
+            return unsafe {
+                kernel.launch(((w.n / 32) as u32, sk as u32, 1), (128, 1, 1), 0, stream, &mut args)
+            };
         }
         let mut xs_i = x_stride as i32;
         let mut suh_ptr = w.suh.ptr();
@@ -1149,6 +1168,86 @@ mod tests {
         assert_eq!(read_bytes(&d_u_p), read_bytes(&d_u_s), "pair vs single up k2=14");
     }
 
+    /// Every fused shape and input/output type against the three-launch path, which an input off
+    /// the 16-byte grid takes: singles, shared launches, and both again from a CUDA graph.
+    #[test]
+    fn gpu_exl3_fused_shapes_match_unfused_bitwise_and_graph() {
+        use crate::nemotron_h_ops::test_device::{read, upload};
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let dense = Exl3DenseKernels::load(&ctx).unwrap();
+        let scratch = Exl3DenseScratch::alloc(&ctx, 16, 8192).unwrap();
+        let mut seed = 0x9e37_79b9_1536_0001u64;
+        let x: Vec<f32> = (0..8192)
+            .map(|_| ((next_rng(&mut seed) % 2049) as f32 / 1024.0) - 1.0)
+            .collect();
+        // Off-grid copies start 8 bytes into their buffer.
+        let off_grid = |bytes: Vec<u8>| -> [DeviceBuf; 2] {
+            [upload(&ctx, &stream, &bytes), upload(&ctx, &stream, &[vec![0; 8], bytes].concat())]
+        };
+        let inputs = [
+            (InputDType::F32, off_grid(x.iter().flat_map(|v| v.to_le_bytes()).collect())),
+            (InputDType::Bf16, off_grid(x.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect())),
+            (InputDType::F16, off_grid(x.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect())),
+        ];
+        const SPAN: usize = 12_288 * 4;
+        let outs: Vec<DeviceBuf> = (0..4).map(|_| ctx.alloc_device(3 * SPAN).unwrap()).collect();
+
+        let shapes: [(usize, &[usize]); 15] = [
+            (2560, &[12_288, 6144]), (2560, &[10_240, 512, 512]), (2560, &[640, 640]),
+            (640, &[2560]), (6144, &[2560]),
+            (2048, &[8192, 4096]), (2048, &[512, 512, 640]), (512, &[2048]), (4096, &[2048]),
+            (3072, &[12_288, 8192]), (3072, &[12_288, 512, 512]), (3072, &[1024, 1024]), (3072, &[8192]),
+            (1024, &[3072]), (8192, &[3072]),
+        ];
+        // The other widths have no fused kernel and must keep their ordinary path.
+        let narrow: &[(usize, &[usize])] = &[(3072, &[512, 512]), (1024, &[3072])];
+        let mut checked = 0;
+        for k2 in 2..=16 {
+            let fusible = matches!(k2, 12 | 14);
+            for &(k, widths) in if fusible { &shapes[..] } else { narrow } {
+                let weights: Vec<Exl3Weight> = widths.iter().enumerate()
+                    .map(|(i, &n)| make_synthetic_exl3_weight(&ctx, &stream, n, k, k2, Codebook::Mul1, 31 + i as u64))
+                    .collect();
+                let refs: Vec<&Exl3Weight> = weights.iter().collect();
+                assert!(refs.iter().all(|w| Exl3DenseKernels::fuses(w, &scratch) == (fusible && fused_singleton())),
+                    "K={k} N={widths:?} k2={k2}");
+                for (dtype, [aligned, shifted]) in &inputs {
+                    for output in [InputDType::Bf16, InputDType::F32] {
+                        for out in &outs {
+                            stream.memset_d32_async(out.ptr(), u32::MAX, out.len() / 4).unwrap();
+                        }
+                        let singles = |x: CuDevicePtr, out: &DeviceBuf| {
+                            for (i, w) in refs.iter().enumerate() {
+                                dense.linear_exl3_typed(&stream, &scratch, x, k, *dtype, w, out.at(i * SPAN), w.n, 1, output)
+                                    .unwrap();
+                            }
+                        };
+                        let multi = |out: &DeviceBuf| {
+                            let ptrs: Vec<CuDevicePtr> = (0..refs.len()).map(|i| out.at(i * SPAN)).collect();
+                            dense.linear_multi(&stream, &scratch, aligned.ptr(), *dtype, &refs, &ptrs, output, None).unwrap();
+                        };
+                        singles(shifted.at(8), &outs[0]);
+                        singles(aligned.ptr(), &outs[1]);
+                        multi(&outs[2]);
+                        stream.begin_capture().unwrap();
+                        multi(&outs[3]);
+                        let graph = stream.end_capture_instantiate().unwrap();
+                        graph.launch(&stream).unwrap();
+                        let want: Vec<u32> = read(&stream, &outs[0]);
+                        for (what, out) in [("single", &outs[1]), ("multi", &outs[2]), ("graph", &outs[3])] {
+                            let got: Vec<u32> = read(&stream, out);
+                            let diffs = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                            assert_eq!(diffs, 0, "{what} K={k} N={widths:?} k2={k2} in={} out={}", *dtype as i32, output as i32);
+                            checked += widths.len();
+                        }
+                    }
+                }
+            }
+        }
+        println!("fused dense: {checked} projections, 0 bit diffs");
+    }
+
     #[test]
     #[ignore = "generate real expert fixtures with tools/exl3_expert_reference.py"]
     fn gpu_exl3_qwen_expert_gemv_matches_cpu() {
@@ -1367,6 +1466,63 @@ mod tests {
             ("gate_proj 3b", 640, 2560, 6),
             ("gate_proj 2.5b", 640, 2560, 5),
         ]);
+    }
+
+    /// One-row fused launches of the Qwen4 shapes (K = 2560, 6144, 640) and the Ornith shapes
+    /// (K = 3072, 8192, 1024). Prints the median and best of 15 runs of 400 launches. Set
+    /// `M3TIS_DENSE_FUSED=0` for the three-launch path.
+    #[test]
+    #[ignore = "GPU microbenchmark of the fused singleton launches"]
+    fn gpu_exl3_fused_singleton_bench() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let dense = Exl3DenseKernels::load(&ctx).unwrap();
+        let scratch = Exl3DenseScratch::alloc(&ctx, 16, 8192).unwrap();
+        let x = ctx.alloc_device(8192 * 4).unwrap();
+        stream.memset_d32_async(x.ptr(), 0x3f00_0000, 8192).unwrap();
+        let out = ctx.alloc_device(4 * 12_288 * 4).unwrap();
+        // (label, K, widths): one width is a single projection, more are one `linear_multi`.
+        let shapes: [(&str, usize, &[usize]); 15] = [
+            ("qwen4 qkv", 2560, &[12_288]),
+            ("qwen4 qkv+z", 2560, &[12_288, 6144]),
+            ("qwen4 z", 2560, &[6144]),
+            ("qwen4 q", 2560, &[10_240]),
+            ("qwen4 k/v", 2560, &[512]),
+            ("qwen4 gate/up", 2560, &[640]),
+            ("qwen4 down", 640, &[2560]),
+            ("qwen4 out", 6144, &[2560]),
+            ("ornith qkv+z", 3072, &[12_288, 8192]),
+            ("ornith z", 3072, &[8192]),
+            ("ornith qkv", 3072, &[12_288]),
+            ("ornith k+v", 3072, &[512, 512]),
+            ("ornith gate+up", 3072, &[1024, 1024]),
+            ("ornith down", 1024, &[3072]),
+            ("ornith out", 8192, &[3072]),
+        ];
+        for k2 in [12, 14] {
+            for (label, k, widths) in shapes {
+                let weights: Vec<Exl3Weight> = widths.iter().enumerate()
+                    .map(|(i, &n)| make_synthetic_exl3_weight(&ctx, &stream, n, k, k2, Codebook::Mul1, 7 + i as u64))
+                    .collect();
+                let refs: Vec<&Exl3Weight> = weights.iter().collect();
+                let outs: Vec<CuDevicePtr> = (0..widths.len()).map(|i| out.at(i * 12_288 * 4)).collect();
+                let run = |n: usize| {
+                    for _ in 0..n {
+                        dense.linear_multi(&stream, &scratch, x.ptr(), InputDType::Bf16, &refs, &outs,
+                            InputDType::Bf16, None).unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                };
+                run(400);
+                let mut us: Vec<f64> = (0..15).map(|_| {
+                    let t = Instant::now();
+                    run(400);
+                    t.elapsed().as_secs_f64() * 1e6 / 400.0
+                }).collect();
+                us.sort_by(f64::total_cmp);
+                println!("fused k2={k2} {label:15} K={k:5} N={widths:?}: median {:.2} us, best {:.2} us", us[7], us[0]);
+            }
+        }
     }
 
     fn bench_dense_shapes(shapes: &[(&str, usize, usize, i32)]) {

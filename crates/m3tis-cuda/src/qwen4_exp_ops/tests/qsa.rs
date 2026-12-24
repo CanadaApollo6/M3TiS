@@ -462,9 +462,9 @@ fn index_select_preserves_stable_ties_at_dispatch_boundaries() {
     let stream = ctx.stream().unwrap();
     let ops = Qwen4ExpOps::load(&ctx).unwrap();
     // Rows straddle a four-token block boundary. Even rows tie every key, odd rows rank
-    // recurring positive scores, including a large cutoff tie. Two rows take the radix
-    // selects; six rows still take the compact and chunked sorts (prefill tiles).
-    for rows in [2usize, 6] {
+    // recurring positive scores, including a large cutoff tie. Two and eight rows take the
+    // radix selects; twelve rows still take the compact and chunked sorts (prefill tiles).
+    for rows in [2usize, 8, 12] {
         let mut queries = vec![0u16; rows * 512];
         for r in (1..rows).step_by(2) {
             queries[r * 512] = 0x3c00;
@@ -554,6 +554,97 @@ fn radix_select_matches_stable_order() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// One to eight rows: the radix selects against the sorting selects they replace, from the
+/// shortest sparse context to 32K, with the live position both captured and read from `control`.
+#[test]
+fn radix_select_matches_sorts_one_to_eight_rows() {
+    let Ok(ctx) = CudaContext::new(0) else { return };
+    let stream = ctx.stream().unwrap();
+    let ops = Qwen4ExpOps::load(&ctx).unwrap();
+    let control = ctx.alloc_device(4).unwrap();
+    // Rows alternate between nearly distinct scores and 31 recurring ones (large cutoff ties).
+    let queries: Vec<u16> = (0..8usize)
+        .flat_map(|r| (0..512).map(move |d| match (r % 2, d) {
+            (0, 0..128) => half_data(d + 5 + 131 * r),
+            (1, 0) => 0x3c00,
+            _ => 0,
+        }))
+        .collect();
+    let queries = upload(&ctx, &stream, &queries);
+    for capacity in [513usize, 1024, 1025, 1536, 2048, 2049, 3072, 4096, 4097, 6144, 8192] {
+        let mut keys = vec![0u16; capacity * 128];
+        for block in 0..capacity {
+            keys[block * 128] = 0x3800 + ((block * 11) % 31) as u16;
+            for d in 1..128 {
+                keys[block * 128 + d] = half_data(block * 7 % 997 * 128 + d);
+            }
+        }
+        let keys = upload(&ctx, &stream, &keys);
+        for rows in 1..=8usize {
+            let position = capacity * 4 - rows;
+            for live in [None, Some(position), Some((capacity * 3 / 4 + 1).max(513) * 4 - rows), Some(100)] {
+                let live_ptr = live.map_or(0, |p| {
+                    let p = p as i32;
+                    unsafe { stream.htod_async(control.ptr(), (&raw const p).cast(), 4).unwrap() };
+                    stream.synchronize().unwrap();
+                    control.ptr()
+                });
+                let select = |radix: bool| {
+                    let scores = ctx.alloc_device(rows * capacity * 4).unwrap();
+                    let ids = ctx.alloc_device(rows * 512 * 4).unwrap();
+                    stream.memset_d32_async(scores.ptr(), 0x7fc0_0000, rows * capacity).unwrap();
+                    stream.memset_d32_async(ids.ptr(), 0x5a5a_5a5a, rows * 512).unwrap();
+                    ops.index_select_with(&stream, queries.ptr(), keys.ptr(), scores.ptr(), ids.ptr(), position,
+                        rows, live_ptr, radix).unwrap();
+                    (read::<i32>(&stream, &ids), read::<u32>(&stream, &scores))
+                };
+                let ((ids, scores), (want_ids, want_scores)) = (select(true), select(false));
+                let diffs = ids.iter().zip(&want_ids).filter(|(a, b)| a != b).count()
+                    + scores.iter().zip(&want_scores).filter(|(a, b)| a != b).count();
+                assert_eq!(diffs, 0, "capacity {capacity}, rows {rows}, live {live:?}");
+            }
+        }
+    }
+}
+
+/// Eight-row select, sorts against radix, at the 6K, 12K, 24K and 32K contexts.
+#[test]
+#[ignore = "GPU microbenchmark of the index select"]
+fn index_select_rows_bench() {
+    let ctx = CudaContext::new(0).expect("CUDA device 0");
+    let stream = ctx.stream().unwrap();
+    let ops = Qwen4ExpOps::load(&ctx).unwrap();
+    for rows in [5usize, 8] {
+        let queries: Vec<u16> = (0..rows * 512).map(|d| half_data(d + 5)).collect();
+        let queries = upload(&ctx, &stream, &queries);
+        for capacity in [1536usize, 3072, 6144, 8192] {
+            let keys: Vec<u16> = (0..capacity * 128).map(|i| half_data(i * 3 + 1)).collect();
+            let keys = upload(&ctx, &stream, &keys);
+            let scores = ctx.alloc_device(rows * capacity * 4).unwrap();
+            let ids = ctx.alloc_device(rows * 512 * 4).unwrap();
+            let time = |radix: bool| {
+                let run = || {
+                    for _ in 0..200 {
+                        ops.index_select_with(&stream, queries.ptr(), keys.ptr(), scores.ptr(), ids.ptr(),
+                            capacity * 4 - rows, rows, 0, radix).unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                };
+                run();
+                let mut us: Vec<f64> = (0..9).map(|_| {
+                    let t = std::time::Instant::now();
+                    run();
+                    t.elapsed().as_secs_f64() * 1e6 / 200.0
+                }).collect();
+                us.sort_by(f64::total_cmp);
+                us[4]
+            };
+            println!("index select rows={rows} context={}: sorts {:.1} us, radix {:.1} us (scores kernel included)",
+                capacity * 4, time(false), time(true));
         }
     }
 }

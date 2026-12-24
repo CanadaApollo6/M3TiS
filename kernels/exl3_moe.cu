@@ -462,6 +462,75 @@ __device__ __forceinline__ void grouped_impl(
     }
 }
 
+// Tile loop of one K-split of the folded `down` GEMM: the four `per`-tile partials that four warps
+// of `grouped_impl` compute with `warp_tiles_swapped`, one after the other, added up in the same order.
+template <int K2, int NT>
+__device__ __forceinline__ void warp_split_tiles(
+    const uint32_t* __restrict__ T,
+    int ntiles,
+    int kt0,
+    int per,
+    int nt0,
+    const half* __restrict__ x0,
+    bool ok0,
+    int lane,
+    float (&sum)[NT][4]
+) {
+    constexpr int TW = tile_words<K2>();
+    constexpr int LW = lane_words<K2>();
+    const size_t kstride = (size_t)ntiles * (size_t)TW;
+    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
+    const int nkt = 4 * per;
+
+    uint32_t nx[NT][LW];
+    float acc[NT][4];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        ldg_lane_words<K2, SM86>(tb + j * TW, lane, nx[j]);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[j][c] = 0.0f;
+    }
+
+    int left = per;
+    for (int i = 0; i < nkt; ++i) {
+        uint32_t w[NT][LW];
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int l = 0; l < LW; ++l) w[j][l] = nx[j][l];
+        if (i + 1 < nkt) {
+            const uint32_t* tn = tb + (size_t)(i + 1) * kstride;
+#pragma unroll
+            for (int j = 0; j < NT; ++j) ldg_lane_words<K2, SM86>(tn + j * TW, lane, nx[j]);
+        }
+
+        const int k = (kt0 + i) * 16;
+        const uint32_t bx[2] = {
+            ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
+            ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
+        };
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            uint32_t b0[2], b1[2];
+            decode_lane<K2, 2>(w[j], lane, b0, b1);
+            const uint32_t aw[4] = {b0[0], b1[0], b0[1], b1[1]};
+            mma_m16n8k16_f16(acc[j], aw, bx);
+        }
+
+        if (--left == 0) {
+            left = per;
+            const bool first = i < per;
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    sum[j][c] = first ? acc[j][c] : sum[j][c] + acc[j][c];
+                    acc[j][c] = 0.0f;
+                }
+        }
+    }
+}
+
 template <int CB>
 __device__ __forceinline__ void pf_gemm_impl(
     const half* __restrict__ x0_all,
@@ -700,6 +769,74 @@ __global__ void __launch_bounds__(1024) m3tis_exl3_group(
     }
 }
 
+// `m3tis_exl3_group` for up to 256 picks and 32 slots, with the same `uids`, `ucount` and
+// `members`: each thread compares its pick with all others once, four at a time, and reads
+// both its rank and its member list from the 256-bit match mask.
+__global__ void __launch_bounds__(256) m3tis_exl3_group_fast(
+    const int32_t* __restrict__ pick,
+    int32_t* __restrict__ uids,
+    int32_t* __restrict__ ucount,
+    int32_t* __restrict__ members,
+    int32_t rows,
+    int32_t slots,
+    int32_t experts,
+    int32_t maxm
+) {
+    __shared__ __align__(16) int32_t sh_pick[256];
+    __shared__ int32_t warp_cnt[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int n = rows * slots;
+    sh_pick[tid] = tid < n ? pick[tid] : -1;
+    __syncthreads();
+
+    const int32_t e = sh_pick[tid];
+    const int nwords = (n + 31) >> 5;
+    unsigned match[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        unsigned bits = 0;
+        if (w < nwords) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int4 a = *reinterpret_cast<const int4*>(&sh_pick[w * 32 + i * 4]);
+                bits |= (unsigned)((a.x == e) | ((a.y == e) << 1) | ((a.z == e) << 2) | ((a.w == e) << 3)) << (4 * i);
+            }
+        }
+        match[w] = bits;
+    }
+
+    bool first = e >= 0 && e < experts;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) first &= match[w] == 0;
+        else if (w == warp) first &= (match[w] & ((1u << lane) - 1u)) == 0;
+    }
+    const unsigned firsts = __ballot_sync(0xffffffffu, first);
+    if (lane == 0) warp_cnt[warp] = __popc(firsts);
+    __syncthreads();
+
+    int off = 0, total = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) off += warp_cnt[w];
+        total += warp_cnt[w];
+    }
+    if (tid == 0) ucount[0] = total;
+    if (!first) return;
+    const int place = off + __popc(firsts & ((1u << lane) - 1u));
+    uids[place] = e;
+    int cnt = 0;
+    for (int w = warp; w < nwords; ++w) {
+        for (unsigned bits = match[w]; bits && cnt < maxm; bits &= bits - 1u) {
+            const int j = w * 32 + __ffs(bits) - 1;
+            members[place * maxm + cnt++] = (j / slots) * 32 + (j % slots);
+        }
+    }
+    for (; cnt < maxm; ++cnt) members[place * maxm + cnt] = -1;
+}
+
 // Hadamard input rotation: Xh = fp16(fwht128(x * suh) * HAD_SCALE) for gate (z=0) and up (z=1).
 // x_dtype: 0 = fp16, 1 = bf16, 2 = fp32.
 __global__ void m3tis_exl3_rot_in(
@@ -886,6 +1023,79 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_ahead_m8(
     m3tis_exl3::grouped_impl<4, 4, true, 8, 2>(
         x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
     );
+}
+
+// MUL1 `down` GEMM of a wave of up to 8 rows with its four K-splits folded into one block, a warp
+// each: a quarter of `m3tis_exl3_grouped_mul1_ahead_m8`'s blocks, and one z plane that already holds
+// the sum the down epilogue makes of the four, bit for bit.
+// Launch: grid(experts, N / 64), block(128). K must be a multiple of 256.
+__global__ void __launch_bounds__(128) m3tis_exl3_down_folded(
+    const half* __restrict__ x,
+    const uint64_t* __restrict__ tp,
+    const int32_t* __restrict__ k2s,
+    const int32_t* __restrict__ uids,
+    const int32_t* __restrict__ ucount,
+    const int32_t* __restrict__ members,
+    float* __restrict__ z,
+    int32_t K,
+    int32_t N,
+    int32_t maxm,
+    int32_t slots
+) {
+    constexpr int NT = 4, M = 8;
+    const int u = blockIdx.x;
+    if (u >= ucount[0]) return;
+    const int e = uids[u];
+
+    const int split = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    __shared__ int rows_sh[M];
+    if (threadIdx.x < M) {
+        const int code = (int)threadIdx.x < maxm ? members[u * maxm + threadIdx.x] : -1;
+        rows_sh[threadIdx.x] = code >= 0 ? (code >> 5) * slots + (code & 31) : -1;
+    }
+    __syncthreads();
+    if (rows_sh[0] < 0) return;
+
+    const int r0 = rows_sh[g];
+    const half* x0 = x + (size_t)(r0 < 0 ? 0 : r0) * (size_t)K + 2 * t;
+    const uint32_t* T = reinterpret_cast<const uint32_t*>(tp[e]);
+    const int per = K >> 8;
+    const int nt0 = blockIdx.y * NT;
+
+    float sum[NT][4];
+    switch (k2s[e]) {
+#define M3TIS_EXL3_K2_FOLD_CASE(K2_) \
+        case K2_: m3tis_exl3::warp_split_tiles<K2_, NT>(T, N >> 4, split * 4 * per, per, nt0, x0, r0 >= 0, lane, sum); break;
+        M3TIS_EACH_GROUPED_K2(M3TIS_EXL3_K2_FOLD_CASE)
+#undef M3TIS_EXL3_K2_FOLD_CASE
+        default:
+            __trap();
+    }
+
+    __shared__ __align__(16) float red[4][M][NT * 16];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        red[split][2 * t][i * 16 + g]         = sum[i][0];
+        red[split][2 * t + 1][i * 16 + g]     = sum[i][1];
+        red[split][2 * t][i * 16 + g + 8]     = sum[i][2];
+        red[split][2 * t + 1][i * 16 + g + 8] = sum[i][3];
+    }
+    __syncthreads();
+
+    for (int idx = threadIdx.x; idx < M * NT * 16; idx += 128) {
+        const int row = idx / (NT * 16);
+        const int col = idx % (NT * 16);
+        const int r = rows_sh[row];
+        if (r < 0) continue;
+        float v = 0.0f; // the epilogue adds the splits up from zero
+#pragma unroll
+        for (int s = 0; s < 4; ++s) v += red[s][row][col];
+        z[(size_t)r * (size_t)N + (size_t)nt0 * 16 + col] = v;
+    }
 }
 
 __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_ahead(

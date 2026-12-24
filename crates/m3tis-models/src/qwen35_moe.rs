@@ -38,14 +38,14 @@ use crate::weight_cache::{
     WeightCacheStore, WeightCacheWriter, WeightEntryKind,
 };
 use m3tis_cache::scales::{Exl3ScaleBank, PF_SCALE_SLOTS};
-use m3tis_cache::{PoolStats, TieredExpertPool};
+use m3tis_cache::{PoolStats, TieredExpertPool, PF_RING_BUFS, PF_WAVE_SLOTS};
 use m3tis_cuda::ark_gdn::{
     ArkGdnForceMode, ArkGdnLayerState, ArkGdnLayerWeights, ArkGdnOps, ArkGdnParams, ArkGdnScratch,
     ArkGdnVerifyBufs,
 };
 use m3tis_cuda::dice::{dice_sample_host_f32, DiceOpsKernels};
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType};
-use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight};
+use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, M1F_MAX_PROJ};
 use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
@@ -442,8 +442,27 @@ impl DenseWeight {
             DenseWeight::Stacked(parts) => {
                 let elem_bytes = if out_f32 { 4 } else { 2 };
                 let mut col_off = 0usize;
-                for p in parts {
-                    p.forward(
+                let mut i = 0usize;
+                while i < parts.len() {
+                    // One-row neighbours that share a width run as one fused launch
+                    // (GDN qkv + z, attention k + v, shared gate + up).
+                    let fused = match exl3_dense {
+                        Some((_, scratch)) if rows == 1 => Self::fused_run(&parts[i..], scratch),
+                        _ => Vec::new(),
+                    };
+                    if let (Some((kern, scratch)), true) = (exl3_dense, fused.len() > 1) {
+                        let mut outs = [0; M1F_MAX_PROJ];
+                        for (out, w) in outs.iter_mut().zip(&fused) {
+                            *out = out_ptr + (col_off * elem_bytes) as u64;
+                            col_off += w.n;
+                        }
+                        let output = if out_f32 { InputDType::F32 } else { InputDType::Bf16 };
+                        kern.linear_multi(stream, scratch, x_ptr, InputDType::Bf16, &fused,
+                            &outs[..fused.len()], output, None)?;
+                        i += fused.len();
+                        continue;
+                    }
+                    parts[i].forward(
                         lin,
                         exl3_dense,
                         stream,
@@ -454,11 +473,26 @@ impl DenseWeight {
                         rows,
                         out_f32,
                     )?;
-                    col_off += p.out_dim();
+                    col_off += parts[i].out_dim();
+                    i += 1;
                 }
             }
         }
         Ok(())
+    }
+
+    /// The leading EXL3 parts that `Exl3DenseKernels::linear_multi` can run in one launch.
+    fn fused_run<'a>(parts: &'a [DenseWeight], scratch: &Exl3DenseScratch) -> Vec<&'a Exl3Weight> {
+        let mut run: Vec<&Exl3Weight> = Vec::new();
+        for part in parts.iter().take(M1F_MAX_PROJ) {
+            match part {
+                DenseWeight::Exl3(w)
+                    if Exl3DenseKernels::fuses(w, scratch)
+                        && run.first().is_none_or(|first| first.k == w.k && first.k2 == w.k2) => run.push(w),
+                _ => break,
+            }
+        }
+        run
     }
 
     /// Stack multiple same-K `DenseWeight` matrices vertically into one `[sum(N_i), K]` matrix on GPU
@@ -1237,6 +1271,11 @@ fn solospec_litetree_enabled() -> bool {
     std::env::var("M3TIS_SOLOSPEC_LITETREE")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
+}
+
+/// Engine switches that default to on; `NAME=0` turns one off.
+fn env_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v != "0")
 }
 
 fn solospec_carry_enabled() -> bool {
@@ -3730,16 +3769,18 @@ struct MoeState {
     d_picks: DeviceBuf,              // [max_chunk, top_k] i32
     d_mapped: DeviceBuf,             // [max_chunk, top_k] i32
     d_wts: DeviceBuf,                // [max_chunk, top_k] f32
-    d_wts_tmp: DeviceBuf,            // [VERIFY_MAX_ROWS, top_k] f32 (split-wave Wave 1/2 weights)
+    d_wts_tmp: DeviceBuf,            // [VERIFY_MAX_ROWS, top_k] f32 (split-wave weights)
     h_picks: PinnedHostBuf,          // [max_chunk, top_k] i32
     h_wts: PinnedHostBuf,            // [max_chunk, top_k] f32
     h_w1_mapped: PinnedHostBuf,      // [VERIFY_MAX_ROWS, top_k] i32
     h_w2_mapped: PinnedHostBuf,      // [VERIFY_MAX_ROWS, top_k] i32
     h_w1_wts: PinnedHostBuf,         // [VERIFY_MAX_ROWS, top_k] f32
     h_w2_wts: PinnedHostBuf,         // [VERIFY_MAX_ROWS, top_k] f32
-    h_st_mapped: [PinnedHostBuf; 2], // [2][VERIFY_MAX_ROWS, top_k] i32 (ping-pong zero-evict RAM stream)
-    h_st_wts: [PinnedHostBuf; 2],    // [2][VERIFY_MAX_ROWS, top_k] f32
-    stage_buf: usize,
+    // One map and one weight table per streamed wave, for as many waves as a layer can have, so the
+    // host never waits mid-layer to reuse one. Every layer drains the compute stream before it
+    // writes them again (the route readback).
+    h_st_mapped: PinnedHostBuf,      // [waves][VERIFY_MAX_ROWS, top_k] i32
+    h_st_wts: PinnedHostBuf,         // [waves][VERIFY_MAX_ROWS, top_k] f32
     skipped_cold: Vec<usize>,
     sh_out_f32: DeviceBuf,           // [max_chunk, D] f32
     sh_gate_logit: DeviceBuf,        // [max_chunk] f32
@@ -3752,6 +3793,120 @@ struct MoeState {
     d_macro_wts: Option<DeviceBuf>,       // [pf_macro_batch, top_k] f32
     h_macro_picks: Option<PinnedHostBuf>, // [pf_macro_batch, top_k] i32
     h_macro_wts: Option<PinnedHostBuf>,   // [pf_macro_batch, top_k] f32
+}
+
+/// What one wave of a layer's routed experts does with its picks' outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaveOut {
+    /// Leave them in `slot_y`, one row per pick, for the layer's last wave.
+    Keep,
+    /// The last wave: sum every pick of the layer in pick order, its own from `z` and earlier waves'
+    /// from `slot_y`. That is the sum a single wave computes, so the split does not change a bit.
+    Combine,
+    /// Sum this wave's own picks, on top of the earlier waves when `onto` is set. The rounding then
+    /// depends on which experts share a wave (`M3TIS_Q35_SLOT_COMBINE=0`).
+    Add { onto: bool },
+}
+
+impl WaveOut {
+    fn new(slot_combine: bool, last: bool, onto: bool) -> Self {
+        match (slot_combine, last) {
+            (true, true) => WaveOut::Combine,
+            (true, false) => WaveOut::Keep,
+            (false, _) => WaveOut::Add { onto },
+        }
+    }
+}
+
+/// One layer's picks and weights, split into waves by where each expert lives.
+struct SplitPicks<'a> {
+    picks: &'a [i32],
+    wts: &'a [f32],
+    experts: usize,
+    /// Picks some wave has run so far. A pick no wave runs weighs zero.
+    ran: Vec<bool>,
+}
+
+impl<'a> SplitPicks<'a> {
+    fn new(picks: &'a [i32], wts: &'a [f32], experts: usize) -> Self {
+        Self { picks, wts, experts, ran: vec![false; picks.len()] }
+    }
+
+    /// Fill one wave's tables: `slot_of(expert)` for its own picks, `skip` for the others. A pick
+    /// an earlier wave ran is never this wave's.
+    fn fill(
+        &mut self,
+        out: WaveOut,
+        skip: i32,
+        map: &mut [i32],
+        wts: &mut [f32],
+        slot_of: impl Fn(usize) -> Option<usize>,
+    ) {
+        for i in 0..self.picks.len() {
+            let (pick, w) = (self.picks[i], self.wts[i]);
+            let valid = pick >= 0 && (pick as usize) < self.experts && w != 0.0;
+            let slot = if valid && !self.ran[i] { slot_of(pick as usize) } else { None };
+            self.ran[i] |= slot.is_some();
+            map[i] = slot.map_or(skip, |s| s as i32);
+            let weighed = if out == WaveOut::Combine { self.ran[i] } else { slot.is_some() };
+            wts[i] = if weighed { w } else { 0.0 };
+        }
+    }
+}
+
+/// Launches the waves of one layer: `rows` rows of `x`, `slots` picks each.
+struct WaveLauncher<'a> {
+    exl3: &'a Exl3MoeKernels,
+    stream: &'a Stream,
+    sc: &'a Exl3MoeScratch,
+    x: CuDevicePtr,
+    d_mapped: CuDevicePtr,
+    d_wts: CuDevicePtr,
+    d_out: CuDevicePtr,
+    rows: usize,
+    slots: usize,
+}
+
+impl WaveLauncher<'_> {
+    /// `map` and `wts` are the pinned tables [`SplitPicks::fill`] wrote; they must keep their
+    /// contents until the stream has drained.
+    fn run(
+        &self,
+        view: &Exl3ExpertsView,
+        map: *const u8,
+        wts: *const u8,
+        experts: usize,
+        out: WaveOut,
+    ) -> Result<(), m3tis_cuda::CudaError> {
+        let bytes = self.rows * self.slots * 4;
+        let (d_wts, onto) = match out {
+            WaveOut::Keep => (0, false),
+            WaveOut::Combine => (self.d_wts, false),
+            WaveOut::Add { onto } => (self.d_wts, onto),
+        };
+        unsafe {
+            self.stream.htod_async(self.d_mapped, map, bytes)?;
+            if d_wts != 0 {
+                self.stream.htod_async(d_wts, wts, bytes)?;
+            }
+        }
+        self.exl3.run_moe_ext(
+            self.stream,
+            view,
+            self.sc,
+            self.x,
+            view.dims,
+            InputDType::Bf16,
+            self.d_mapped,
+            d_wts,
+            self.d_out,
+            self.rows,
+            self.slots,
+            true,
+            experts,
+            onto,
+        )
+    }
 }
 
 /// SoloSpec execution mode for a single forward chunk.
@@ -4261,14 +4416,9 @@ impl Qwen35MoeState {
             let h_w2_mapped = ctx.alloc_pinned(moe_small_rows * top_k * 4)?;
             let h_w1_wts = ctx.alloc_pinned(moe_small_rows * top_k * 4)?;
             let h_w2_wts = ctx.alloc_pinned(moe_small_rows * top_k * 4)?;
-            let h_st_mapped = [
-                ctx.alloc_pinned(moe_small_rows * top_k * 4)?,
-                ctx.alloc_pinned(moe_small_rows * top_k * 4)?,
-            ];
-            let h_st_wts = [
-                ctx.alloc_pinned(moe_small_rows * top_k * 4)?,
-                ctx.alloc_pinned(moe_small_rows * top_k * 4)?,
-            ];
+            let st_waves = (moe_small_rows * top_k).min(cfg.num_experts).div_ceil(PF_WAVE_SLOTS);
+            let h_st_mapped = ctx.alloc_pinned(st_waves * moe_small_rows * top_k * 4)?;
+            let h_st_wts = ctx.alloc_pinned(st_waves * moe_small_rows * top_k * 4)?;
             let sh_out_f32 = alloc_d(mc * d * 4)?;
             let sh_gate_logit = alloc_d(mc * 4)?;
             let routed_out_f32 = alloc_d(mc * d * 4)?;
@@ -4310,7 +4460,6 @@ impl Qwen35MoeState {
                 h_w2_wts,
                 h_st_mapped,
                 h_st_wts,
-                stage_buf: 0,
                 skipped_cold: Vec::new(),
                 sh_out_f32,
                 sh_gate_logit,
@@ -4875,6 +5024,10 @@ pub struct Qwen35MoeModel {
     linear: LinearKernels,
     exl3_dense: Option<(Exl3DenseKernels, Exl3DenseScratch)>,
     exl3: Exl3MoeKernels,
+    /// Combine a layer's expert waves in pick order instead of wave by wave ([`WaveOut`]).
+    slot_combine: bool,
+    /// Queue a layer's expert uploads before its GPU work, so they overlap all of it.
+    copies_first: bool,
     ops: Qwen35Ops,
     tkv: TieredKvKernels,
     remap: RouterRemapKernels,
@@ -6161,6 +6314,8 @@ impl Qwen35MoeModel {
                 linear,
                 exl3_dense,
                 exl3,
+                slot_combine: env_on("M3TIS_Q35_SLOT_COMBINE"),
+                copies_first: env_on("M3TIS_Q35_COPIES_FIRST"),
                 ops,
                 tkv,
                 remap,
@@ -6512,6 +6667,148 @@ impl Qwen35MoeModel {
             &mut reap_l2,
             &mut reap_max,
         )?;
+        Ok(())
+    }
+
+    /// Shared MLP and routed experts of layer `l` when every expert is in VRAM or RAM (Fast Path B).
+    /// VRAM hits run in one wave, experts promoted from RAM into VRAM in the next, and the rest
+    /// stream through the stage ring, eight per wave, without evicting anything.
+    ///
+    /// With `copies_first` the promotions and the first two streamed waves are queued on the copy
+    /// stream before any GPU work, so PCIe runs under the shared MLP and the hit wave. The compute
+    /// stream waits for a copy only right before the wave that reads it. A layer whose hit wave
+    /// outlasts its copies keeps the other order: there the copies are done in time anyway, and
+    /// queueing them first only leaves the GPU idle. On an error the caller must drain both streams.
+    fn run_exclusive_waves(
+        &mut self,
+        st: &mut Qwen35MoeState,
+        l: usize,
+        m: usize,
+        vram_slots: usize,
+        active_keys: &[usize],
+    ) -> Result<(), Box<dyn Error>> {
+        const MAX_PROMOTE: usize = 12;
+        const MIN_HITS: u64 = 1;
+        // Uploading one expert takes as long as computing about this many at 8 rows (150 us over
+        // PCIe 4.0 against 6 us, at 3.5 MB each on a 3090). Both follow the expert's size.
+        const HITS_PER_COPY: usize = 24;
+        let d = self.cfg.hidden_size;
+        let e_cnt = self.cfg.num_experts;
+        let top_k = self.cfg.num_experts_per_tok;
+        let layer_base = l * e_cnt;
+        let p_cnt = m * top_k;
+
+        let mr = self.moe.as_mut().unwrap();
+        let (vram_hits, ram_misses) =
+            mr.pool.prepare_exclusive_demand(&self.compute_stream, active_keys, &mut mr.scales)?;
+        let copies_first =
+            self.copies_first && vram_hits.len() < HITS_PER_COPY * ram_misses.len();
+        let queued = if copies_first {
+            // The route readback drained the last layer, so its copies are done and this is free.
+            mr.pool.pf_sync_copies()?;
+            let (promoted, streamed) =
+                mr.pool.start_exclusive_promote(&ram_misses, MAX_PROMOTE, MIN_HITS, &mut mr.scales)?;
+            for (buf, keys) in streamed.chunks(PF_WAVE_SLOTS).take(PF_RING_BUFS).enumerate() {
+                mr.pool.pf_copy_wave(buf, keys, true, &mr.scales)?;
+            }
+            Some((promoted, streamed))
+        } else {
+            None
+        };
+
+        self.run_layer_shared_mlp(st, l, m)?;
+
+        let mr = self.moe.as_mut().unwrap();
+        let ms = st.moe.as_mut().unwrap();
+        let view = Self::vram_view_for(mr, &self.cfg);
+        let waves = WaveLauncher {
+            exl3: &self.exl3,
+            stream: &self.compute_stream,
+            sc: &ms.exl3_sc,
+            x: st.normed.ptr(),
+            d_mapped: ms.d_mapped.ptr(),
+            d_wts: ms.d_wts_tmp.ptr(),
+            d_out: ms.routed_out_f32.ptr(),
+            rows: m,
+            slots: top_k,
+        };
+        let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
+        let mut split = SplitPicks::new(picks, &ms.h_wts.as_f32_mut()[..p_cnt], e_cnt);
+        let skip_v = vram_slots as i32;
+        let mut has_run = false;
+        if !vram_hits.is_empty() {
+            let out = WaveOut::new(self.slot_combine, ram_misses.is_empty(), has_run);
+            // Promoted experts already have a slot, but their bytes may still be on the way.
+            let arriving = queued.as_ref().map_or(&[][..], |(promoted, _)| promoted);
+            let map = &mut ms.h_w1_mapped.as_i32_mut()[..p_cnt];
+            split.fill(out, skip_v, map, &mut ms.h_w1_wts.as_f32_mut()[..p_cnt], |e| {
+                let key = layer_base + e;
+                if arriving.contains(&key) { None } else { mr.pool.vram_cache.peek(key) }
+            });
+            waves.run(&view, ms.h_w1_mapped.as_ptr(), ms.h_w1_wts.as_ptr(), vram_hits.len(), out)?;
+            has_run = true;
+        }
+
+        let (promoted, streamed) = match queued {
+            Some(q) => {
+                mr.pool.fence_promoted(&self.compute_stream)?;
+                q
+            }
+            None => mr.pool.finish_exclusive_promote(
+                &self.compute_stream,
+                &ram_misses,
+                MAX_PROMOTE,
+                MIN_HITS,
+                &mut mr.scales,
+            )?,
+        };
+        if !promoted.is_empty() {
+            let out = WaveOut::new(self.slot_combine, streamed.is_empty(), has_run);
+            let map = &mut ms.h_w2_mapped.as_i32_mut()[..p_cnt];
+            split.fill(out, skip_v, map, &mut ms.h_w2_wts.as_f32_mut()[..p_cnt], |e| {
+                mr.pool.vram_cache.peek(layer_base + e)
+            });
+            waves.run(&view, ms.h_w2_mapped.as_ptr(), ms.h_w2_wts.as_ptr(), promoted.len(), out)?;
+            has_run = true;
+        }
+        mr.pool.mark_compute_done(&self.compute_stream)?;
+
+        let stage_view = Self::stage_view_for(mr, &self.cfg);
+        let mut chunks = streamed.chunks(PF_WAVE_SLOTS).enumerate().peekable();
+        while let Some((i, keys)) = chunks.next() {
+            let buf = i % PF_RING_BUFS;
+            if copies_first {
+                mr.pool.pf_wait_wave_copy(&self.compute_stream, buf)?;
+            } else {
+                // Retained in the copies_first=false arm for pre-6a mid-layer sync A/B baseline parity.
+                if i >= PF_RING_BUFS {
+                    self.compute_stream.synchronize()?;
+                }
+                mr.pool.pf_stage_htod_wave(&self.compute_stream, buf, keys, true, &mr.scales)?;
+            }
+            let out = WaveOut::new(self.slot_combine, chunks.peek().is_none(), has_run);
+            let table = i * p_cnt..(i + 1) * p_cnt;
+            let map = &mut ms.h_st_mapped.as_i32_mut()[table.clone()];
+            split.fill(out, PF_SCALE_SLOTS as i32, map, &mut ms.h_st_wts.as_f32_mut()[table.clone()], |e| {
+                let pos = keys.iter().position(|&k| k == layer_base + e)?;
+                Some(buf * PF_WAVE_SLOTS + pos)
+            });
+            let (map, wts) = unsafe {
+                (ms.h_st_mapped.as_ptr().add(table.start * 4), ms.h_st_wts.as_ptr().add(table.start * 4))
+            };
+            waves.run(&stage_view, map, wts, keys.len(), out)?;
+            mr.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
+            has_run = true;
+            if copies_first {
+                // This wave's buffer is the next free one, once the wave is done with it.
+                if let Some(next) = streamed.chunks(PF_WAVE_SLOTS).nth(i + PF_RING_BUFS) {
+                    mr.pool.pf_copy_wave(buf, next, true, &mr.scales)?;
+                }
+            }
+        }
+        if !has_run {
+            self.compute_stream.memset_d32_async(ms.routed_out_f32.ptr(), 0, m * d)?;
+        }
         Ok(())
     }
 
@@ -6916,200 +7213,12 @@ impl Qwen35MoeModel {
             // - Only genuinely repeated hot RAM experts (`hits >= 2`, up to 4/layer) promote via
             //   exclusive `DtoH(victim -> free_ram_slot) + HtoD(ram -> vram)` swap.
             // - Cold 1-hit tail experts stream straight through `pf_stage` (zero VRAM eviction & zero DtoH!).
-            let active_keys = small_active_keys;
-            let (vram_hits, ram_misses) = {
-                let mr = self.moe.as_mut().unwrap();
-                mr.pool.prepare_exclusive_demand(
-                    &self.compute_stream,
-                    &active_keys,
-                    &mut mr.scales,
-                )?
-            };
-
-            // Launch shared_expert MLP immediately (overlaps with PCIe!)
-            self.run_layer_shared_mlp(st, l, m)?;
-
-            let mr = self.moe.as_mut().unwrap();
-            let ms = st.moe.as_mut().unwrap();
-            let view = Self::vram_view_for(mr, &self.cfg);
-            let mut has_accum = false;
-            let skip_v = vram_slots as i32;
-            if !vram_hits.is_empty() {
-                {
-                    let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
-                    let wts = &ms.h_wts.as_f32_mut()[..p_cnt];
-                    let w1_p = &mut ms.h_w1_mapped.as_i32_mut()[..p_cnt];
-                    let w1_w = &mut ms.h_w1_wts.as_f32_mut()[..p_cnt];
-                    for idx_s in 0..p_cnt {
-                        let pe = picks[idx_s];
-                        let w = wts[idx_s];
-                        if pe >= 0 && (pe as usize) < e_cnt && w != 0.0 {
-                            let key = layer_base + pe as usize;
-                            if let Some(vslot) = mr.pool.vram_cache.peek(key) {
-                                w1_p[idx_s] = vslot as i32;
-                                w1_w[idx_s] = w;
-                            } else {
-                                w1_p[idx_s] = skip_v;
-                                w1_w[idx_s] = 0.0;
-                            }
-                        } else {
-                            w1_p[idx_s] = skip_v;
-                            w1_w[idx_s] = 0.0;
-                        }
-                    }
-                }
-                unsafe {
-                    self.compute_stream
-                        .htod_async(ms.d_mapped.ptr(), ms.h_w1_mapped.as_ptr(), p_cnt * 4)?;
-                    self.compute_stream
-                        .htod_async(ms.d_wts_tmp.ptr(), ms.h_w1_wts.as_ptr(), p_cnt * 4)?;
-                }
-                self.exl3.run_moe_ext(
-                    &self.compute_stream,
-                    &view,
-                    &ms.exl3_sc,
-                    st.normed.ptr(),
-                    d,
-                    InputDType::Bf16,
-                    ms.d_mapped.ptr(),
-                    ms.d_wts_tmp.ptr(),
-                    ms.routed_out_f32.ptr(),
-                    m,
-                    top_k,
-                    true,
-                    vram_hits.len(),
-                    false,
-                )?;
-                has_accum = true;
-            }
-
-            let (promoted, stream_keys) = mr.pool.finish_exclusive_promote(
-                &self.compute_stream,
-                &ram_misses,
-                12,
-                1,
-                &mut mr.scales,
-            )?;
-
-            if !promoted.is_empty() {
-                {
-                    let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
-                    let wts = &ms.h_wts.as_f32_mut()[..p_cnt];
-                    let w2_p = &mut ms.h_w2_mapped.as_i32_mut()[..p_cnt];
-                    let w2_w = &mut ms.h_w2_wts.as_f32_mut()[..p_cnt];
-                    for idx_s in 0..p_cnt {
-                        let pe = picks[idx_s];
-                        let w = wts[idx_s];
-                        if pe >= 0 && (pe as usize) < e_cnt && w != 0.0 {
-                            let key = layer_base + pe as usize;
-                            if promoted.contains(&key) {
-                                w2_p[idx_s] = mr.pool.vram_cache.peek(key).map(|s| s as i32).unwrap_or(skip_v);
-                                w2_w[idx_s] = w;
-                                continue;
-                            }
-                        }
-                        w2_p[idx_s] = skip_v;
-                        w2_w[idx_s] = 0.0;
-                    }
-                }
-                unsafe {
-                    self.compute_stream
-                        .htod_async(ms.d_mapped.ptr(), ms.h_w2_mapped.as_ptr(), p_cnt * 4)?;
-                    self.compute_stream
-                        .htod_async(ms.d_wts_tmp.ptr(), ms.h_w2_wts.as_ptr(), p_cnt * 4)?;
-                }
-                self.exl3.run_moe_ext(
-                    &self.compute_stream,
-                    &view,
-                    &ms.exl3_sc,
-                    st.normed.ptr(),
-                    d,
-                    InputDType::Bf16,
-                    ms.d_mapped.ptr(),
-                    ms.d_wts_tmp.ptr(),
-                    ms.routed_out_f32.ptr(),
-                    m,
-                    top_k,
-                    true,
-                    promoted.len(),
-                    has_accum,
-                )?;
-                has_accum = true;
-            }
-            mr.pool.mark_compute_done(&self.compute_stream)?;
-
-            if !stream_keys.is_empty() {
-                let stage_view = Self::stage_view_for(mr, &self.cfg);
-                let skip_s = PF_SCALE_SLOTS as i32;
-                for (chunk_idx, chunk) in stream_keys.chunks(8).enumerate() {
-                    if chunk_idx >= 2 {
-                        self.compute_stream.synchronize()?;
-                    }
-                    let buf = ms.stage_buf & 1;
-                    ms.stage_buf ^= 1;
-                    mr.pool.pf_stage_htod_wave(
-                        &self.compute_stream,
-                        buf,
-                        chunk,
-                        true,
-                        &mr.scales,
-                    )?;
-                    let slot_base = buf * 8;
-                    {
-                        let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
-                        let wts = &ms.h_wts.as_f32_mut()[..p_cnt];
-                        let sp = &mut ms.h_st_mapped[buf].as_i32_mut()[..p_cnt];
-                        let sw = &mut ms.h_st_wts[buf].as_f32_mut()[..p_cnt];
-                        for idx_s in 0..p_cnt {
-                            let pe = picks[idx_s];
-                            let w = wts[idx_s];
-                            if pe >= 0 && (pe as usize) < e_cnt && w != 0.0 {
-                                let key = layer_base + pe as usize;
-                                if let Some(pos) = chunk.iter().position(|&ck| ck == key) {
-                                    sp[idx_s] = (slot_base + pos) as i32;
-                                    sw[idx_s] = w;
-                                    continue;
-                                }
-                            }
-                            sp[idx_s] = skip_s;
-                            sw[idx_s] = 0.0;
-                        }
-                    }
-                    unsafe {
-                        self.compute_stream.htod_async(
-                            ms.d_mapped.ptr(),
-                            ms.h_st_mapped[buf].as_ptr(),
-                            p_cnt * 4,
-                        )?;
-                        self.compute_stream.htod_async(
-                            ms.d_wts_tmp.ptr(),
-                            ms.h_st_wts[buf].as_ptr(),
-                            p_cnt * 4,
-                        )?;
-                    }
-                    self.exl3.run_moe_ext(
-                        &self.compute_stream,
-                        &stage_view,
-                        &ms.exl3_sc,
-                        st.normed.ptr(),
-                        d,
-                        InputDType::Bf16,
-                        ms.d_mapped.ptr(),
-                        ms.d_wts_tmp.ptr(),
-                        ms.routed_out_f32.ptr(),
-                        m,
-                        top_k,
-                        true,
-                        chunk.len(),
-                        has_accum,
-                    )?;
-                    mr.pool.pf_mark_wave_compute_done(&self.compute_stream, buf)?;
-                    has_accum = true;
-                }
-            }
-            if !has_accum {
-                self.compute_stream
-                    .memset_d32_async(ms.routed_out_f32.ptr(), 0, m * d)?;
+            if let Err(e) = self.run_exclusive_waves(st, l, m, vram_slots, &small_active_keys) {
+                // Copies may still be landing in promoted or stage slots, and reading host tables.
+                let drained = self.compute_stream.synchronize();
+                self.moe.as_mut().unwrap().pool.drain_copies()?;
+                drained?;
+                return Err(e);
             }
             if let Some(t) = t_moe {
                 self.compute_stream.synchronize()?;
@@ -7144,99 +7253,35 @@ impl Qwen35MoeModel {
             let view = Self::vram_view_for(mr, &self.cfg);
             if hit_len > 0 && miss_len > 0 {
                 let skip_v = vram_slots as i32;
-                {
-                    let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
-                    let wts = &ms.h_wts.as_f32_mut()[..p_cnt];
-                    let w1_p = &mut ms.h_w1_mapped.as_i32_mut()[..p_cnt];
-                    let w1_w = &mut ms.h_w1_wts.as_f32_mut()[..p_cnt];
-                    let w2_w = &mut ms.h_w2_wts.as_f32_mut()[..p_cnt];
-                    for idx_s in 0..p_cnt {
-                        let pe = picks[idx_s];
-                        let w = wts[idx_s];
-                        if pe >= 0 && (pe as usize) < e_cnt && w != 0.0 {
-                            let key = layer_base + pe as usize;
-                            if let Some(vslot) = mr.pool.vram_cache.peek(key) {
-                                w1_p[idx_s] = vslot as i32;
-                                w1_w[idx_s] = w;
-                                w2_w[idx_s] = 0.0;
-                            } else {
-                                w1_p[idx_s] = skip_v;
-                                w1_w[idx_s] = 0.0;
-                                w2_w[idx_s] = w;
-                            }
-                        } else {
-                            w1_p[idx_s] = skip_v;
-                            w1_w[idx_s] = 0.0;
-                            w2_w[idx_s] = 0.0;
-                        }
-                    }
-                }
+                let waves = WaveLauncher {
+                    exl3: &self.exl3,
+                    stream: &self.compute_stream,
+                    sc: &ms.exl3_sc,
+                    x: st.normed.ptr(),
+                    d_mapped: ms.d_mapped.ptr(),
+                    d_wts: ms.d_wts_tmp.ptr(),
+                    d_out: ms.routed_out_f32.ptr(),
+                    rows: m,
+                    slots: top_k,
+                };
+                let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
+                let mut split = SplitPicks::new(picks, &ms.h_wts.as_f32_mut()[..p_cnt], e_cnt);
                 // Wave 1: Resident VRAM experts run IMMEDIATELY alongside PCIe HtoD!
-                unsafe {
-                    self.compute_stream
-                        .htod_async(ms.d_mapped.ptr(), ms.h_w1_mapped.as_ptr(), p_cnt * 4)?;
-                    self.compute_stream
-                        .htod_async(ms.d_wts_tmp.ptr(), ms.h_w1_wts.as_ptr(), p_cnt * 4)?;
-                }
-                self.exl3.run_moe_ext(
-                    &self.compute_stream,
-                    &view,
-                    &ms.exl3_sc,
-                    st.normed.ptr(),
-                    d,
-                    InputDType::Bf16,
-                    ms.d_mapped.ptr(),
-                    ms.d_wts_tmp.ptr(),
-                    ms.routed_out_f32.ptr(),
-                    m,
-                    top_k,
-                    true,
-                    hit_len,
-                    false,
-                )?;
+                let out = WaveOut::new(self.slot_combine, false, false);
+                let map = &mut ms.h_w1_mapped.as_i32_mut()[..p_cnt];
+                split.fill(out, skip_v, map, &mut ms.h_w1_wts.as_f32_mut()[..p_cnt], |e| {
+                    mr.pool.vram_cache.peek(layer_base + e)
+                });
+                waves.run(&view, ms.h_w1_mapped.as_ptr(), ms.h_w1_wts.as_ptr(), hit_len, out)?;
                 // Stream missing Tier-2 RAM / NVMe experts on copy_stream CONCURRENTLY with shared_mlp + Wave 1!
                 mr.pool.finish_split_demand(&self.compute_stream, &mut mr.scales)?;
-                // Wave 2: Accumulate newly arrived experts directly into routed_out_f32!
-                {
-                    let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
-                    let w2_w = &ms.h_w2_wts.as_f32_mut()[..p_cnt];
-                    let w2_p = &mut ms.h_w2_mapped.as_i32_mut()[..p_cnt];
-                    for idx_s in 0..p_cnt {
-                        if w2_w[idx_s] != 0.0 {
-                            let key = layer_base + picks[idx_s] as usize;
-                            w2_p[idx_s] = mr
-                                .pool
-                                .vram_cache
-                                .peek(key)
-                                .map(|s| s as i32)
-                                .unwrap_or(skip_v);
-                        } else {
-                            w2_p[idx_s] = skip_v;
-                        }
-                    }
-                }
-                unsafe {
-                    self.compute_stream
-                        .htod_async(ms.d_mapped.ptr(), ms.h_w2_mapped.as_ptr(), p_cnt * 4)?;
-                    self.compute_stream
-                        .htod_async(ms.d_wts_tmp.ptr(), ms.h_w2_wts.as_ptr(), p_cnt * 4)?;
-                }
-                self.exl3.run_moe_ext(
-                    &self.compute_stream,
-                    &view,
-                    &ms.exl3_sc,
-                    st.normed.ptr(),
-                    d,
-                    InputDType::Bf16,
-                    ms.d_mapped.ptr(),
-                    ms.d_wts_tmp.ptr(),
-                    ms.routed_out_f32.ptr(),
-                    m,
-                    top_k,
-                    true,
-                    miss_len,
-                    true,
-                )?;
+                // Wave 2: the newly arrived experts, then the layer's sum into routed_out_f32.
+                let out = WaveOut::new(self.slot_combine, true, true);
+                let map = &mut ms.h_w2_mapped.as_i32_mut()[..p_cnt];
+                split.fill(out, skip_v, map, &mut ms.h_w2_wts.as_f32_mut()[..p_cnt], |e| {
+                    mr.pool.vram_cache.peek(layer_base + e)
+                });
+                waves.run(&view, ms.h_w2_mapped.as_ptr(), ms.h_w2_wts.as_ptr(), miss_len, out)?;
             } else {
                 if miss_len > 0 {
                     // Shared MLP runs on compute_stream concurrently while misses stream in!
@@ -16855,81 +16900,219 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    struct StBuilder {
+        headers: Vec<(String, String, Vec<usize>, usize, usize)>,
+        data: Vec<u8>,
+        rng: u64,
+    }
+    impl StBuilder {
+        fn next_f32(&mut self) -> f32 {
+            self.rng = self
+                .rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32);
+            u * 2.0 - 1.0
+        }
+        fn add_bf16(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+            let n: usize = shape.iter().product();
+            let start = self.data.len();
+            for _ in 0..n {
+                let v = bias + self.next_f32() * scale;
+                self.data.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            let end = self.data.len();
+            self.headers.push((name, "BF16".to_owned(), shape, start, end));
+        }
+        fn add_f16_const(&mut self, name: String, shape: Vec<usize>, bits: u16) {
+            let n: usize = shape.iter().product();
+            let start = self.data.len();
+            let b = bits.to_le_bytes();
+            for _ in 0..n {
+                self.data.extend_from_slice(&b);
+            }
+            let end = self.data.len();
+            self.headers.push((name, "F16".to_owned(), shape, start, end));
+        }
+        fn add_f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
+            let n: usize = shape.iter().product();
+            assert_eq!(n, vals.len());
+            let start = self.data.len();
+            for v in vals {
+                self.data.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = self.data.len();
+            self.headers.push((name, "F32".to_owned(), shape, start, end));
+        }
+        fn add_f32_rand(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+            let n: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..n).map(|_| bias + self.next_f32() * scale).collect();
+            self.add_f32(name, shape, vals);
+        }
+        fn write_to(&self, path: &Path) {
+            let mut hdr = String::from("{");
+            for (i, (name, dtype, shape, s, e)) in self.headers.iter().enumerate() {
+                if i > 0 {
+                    hdr.push(',');
+                }
+                let sh: Vec<String> = shape.iter().map(|v| v.to_string()).collect();
+                hdr.push_str(&format!(
+                    "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{s},{e}]}}",
+                    sh.join(",")
+                ));
+            }
+            hdr.push('}');
+            let hbytes = hdr.as_bytes();
+            let mut out = Vec::with_capacity(8 + hbytes.len() + self.data.len());
+            out.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(hbytes);
+            out.extend_from_slice(&self.data);
+            fs::write(path, out).unwrap();
+        }
+    }
+
+    /// Four random MoE layers with a 256-wide shared expert. Everything but the routed experts is
+    /// tiny, so a test can load the model in several memory splits.
+    struct SynthMoe {
+        d: usize,
+        inter: usize,
+        experts: usize,
+        top_k: usize,
+        mul1: bool,
+    }
+
+    impl SynthMoe {
+        const LAYERS: usize = 4;
+        const VOCAB: usize = 64;
+        const C_DIM: usize = 768;
+        const VAL_DIM: usize = 256;
+
+        fn write_ckpt(&self, dir: &Path) {
+            let (n_layers, vocab, c_dim, val_dim, sh_inter) =
+                (Self::LAYERS, Self::VOCAB, Self::C_DIM, Self::VAL_DIM, 256usize);
+            let Self { d, inter, experts: num_experts, top_k, .. } = *self;
+            let cfg_json = format!(
+                r#"{{
+                    "model_type": "qwen3_5_moe",
+                    "text_config": {{
+                        "model_type": "qwen3_5_moe_text",
+                        "hidden_size": {d},
+                        "moe_intermediate_size": {inter},
+                        "shared_expert_intermediate_size": {sh_inter},
+                        "num_experts": {num_experts},
+                        "num_experts_per_tok": {top_k},
+                        "num_hidden_layers": {n_layers},
+                        "num_attention_heads": 2,
+                        "num_key_value_heads": 2,
+                        "head_dim": 256,
+                        "linear_num_key_heads": 2,
+                        "linear_num_value_heads": 2,
+                        "linear_key_head_dim": 128,
+                        "linear_value_head_dim": 128,
+                        "linear_conv_kernel_dim": 4,
+                        "rms_norm_eps": 1e-6,
+                        "vocab_size": {vocab},
+                        "rope_parameters": {{
+                            "rope_theta": 1000000.0,
+                            "partial_rotary_factor": 0.25,
+                            "mrope_section": [11, 11, 10]
+                        }},
+                        "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"],
+                        "eos_token_id": 63
+                    }}
+                }}"#
+            );
+            fs::write(dir.join("config.json"), cfg_json).unwrap();
+            fs::write(
+                dir.join("tokenizer_config.json"),
+                r#"{"added_tokens_decoder":{"62":{"content":"<|fim_pad|>"}}}"#,
+            )
+            .unwrap();
+
+            let pfx = "model.";
+            let mut st_b = StBuilder {
+                headers: Vec::new(),
+                data: Vec::new(),
+                rng: 0x0e0e_5010_0001u64,
+            };
+            st_b.add_bf16(format!("{pfx}embed_tokens.weight"), vec![vocab, d], 0.15, 0.0);
+            for l in 0..n_layers {
+                let lp = format!("{pfx}layers.{l}");
+                st_b.add_bf16(format!("{lp}.input_layernorm.weight"), vec![d], 0.02, 0.0);
+                st_b.add_bf16(format!("{lp}.post_attention_layernorm.weight"), vec![d], 0.02, 0.0);
+                if l % 2 == 0 {
+                    st_b.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![c_dim, d], 0.05, 0.0);
+                    st_b.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![val_dim, d], 0.05, 0.0);
+                    st_b.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![2, d], 0.05, 0.0);
+                    st_b.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![2, d], 0.05, 0.0);
+                    st_b.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![c_dim, 1, 4], 0.05, 0.0);
+                    st_b.add_f32(format!("{lp}.linear_attn.A_log"), vec![2], vec![-1.0, -1.2]);
+                    st_b.add_f32(format!("{lp}.linear_attn.dt_bias"), vec![2], vec![-2.0, -2.0]);
+                    st_b.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![128], 0.02, 1.0);
+                    st_b.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![d, val_dim], 0.05, 0.0);
+                } else {
+                    st_b.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![2 * 512, d], 0.05, 0.0);
+                    st_b.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
+                    st_b.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
+                    st_b.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![d, 2 * 256], 0.05, 0.0);
+                    st_b.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![256], 0.02, 0.0);
+                    st_b.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![256], 0.02, 0.0);
+                }
+                st_b.add_bf16(format!("{lp}.mlp.gate.weight"), vec![num_experts, d], 0.25, 0.0);
+                st_b.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![sh_inter, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![sh_inter, d], 0.05, 0.0);
+                st_b.add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![d, sh_inter], 0.05, 0.0);
+                for e in 0..num_experts {
+                    let ep = format!("{lp}.mlp.experts.{e}");
+                    if self.mul1 {
+                        st_b.add_f16_const(format!("{ep}.gate_proj.mul1"), vec![1], 0x3c00);
+                    }
+                    st_b.add_f16_const(format!("{ep}.gate_proj.suh"), vec![d], 0x3800); // 0.5
+                    st_b.add_f16_const(format!("{ep}.up_proj.suh"), vec![d], 0x3800);
+                    st_b.add_f16_const(format!("{ep}.gate_proj.svh"), vec![inter], 0x2c00); // 0.0625
+                    st_b.add_f16_const(format!("{ep}.up_proj.svh"), vec![inter], 0x2c00);
+                    st_b.add_f16_const(format!("{ep}.down_proj.suh"), vec![inter], 0x3800);
+                    st_b.add_f16_const(format!("{ep}.down_proj.svh"), vec![d], 0x2c00);
+                }
+            }
+            st_b.add_bf16(format!("{pfx}norm.weight"), vec![d], 0.02, 0.0);
+            st_b.add_bf16("lm_head.weight".to_owned(), vec![vocab, d], 0.08, 0.0);
+            st_b.write_to(&dir.join("model.safetensors"));
+        }
+
+        /// `width_of(key)` is the bit width of all three matrices of an expert.
+        fn write_pack(&self, path: &Path, width_of: impl Fn(usize) -> u8) {
+            let mut pseed = 0x55aa_1234_9876_fedcu64;
+            let trellises: Vec<[Vec<u8>; 3]> = (0..Self::LAYERS * self.experts)
+                .map(|key| {
+                    std::array::from_fn(|_| {
+                        // A 16x16 tile takes 32 bytes per bit of width.
+                        let n_u32 = (self.d / 16) * (self.inter / 16) * (8 * width_of(key) as usize);
+                        let mut buf = Vec::with_capacity(n_u32 * 4);
+                        for _ in 0..n_u32 {
+                            pseed ^= pseed << 13;
+                            pseed ^= pseed >> 7;
+                            pseed ^= pseed << 17;
+                            buf.extend_from_slice(&(pseed as u32).to_le_bytes());
+                        }
+                        buf
+                    })
+                })
+                .collect();
+            let payloads: Vec<_> = trellises
+                .iter()
+                .enumerate()
+                .map(|(k, comps)| (k as u32, comps.each_ref().map(|c| (c.as_slice(), width_of(k)))))
+                .collect();
+            PackCatalog::write_v2(path, Self::LAYERS, self.experts, &payloads).unwrap();
+        }
+    }
+
     #[test]
     fn gpu_qwen35_solospec_phase3_moe_block_shared_vram_only_parity() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
-
-        struct StBuilder {
-            headers: Vec<(String, String, Vec<usize>, usize, usize)>,
-            data: Vec<u8>,
-            rng: u64,
-        }
-        impl StBuilder {
-            fn next_f32(&mut self) -> f32 {
-                self.rng = self
-                    .rng
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                let u = ((self.rng >> 40) as f32) / ((1u32 << 24) as f32);
-                u * 2.0 - 1.0
-            }
-            fn add_bf16(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
-                let n: usize = shape.iter().product();
-                let start = self.data.len();
-                for _ in 0..n {
-                    let v = bias + self.next_f32() * scale;
-                    self.data.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
-                }
-                let end = self.data.len();
-                self.headers.push((name, "BF16".to_owned(), shape, start, end));
-            }
-            fn add_f16_const(&mut self, name: String, shape: Vec<usize>, bits: u16) {
-                let n: usize = shape.iter().product();
-                let start = self.data.len();
-                let b = bits.to_le_bytes();
-                for _ in 0..n {
-                    self.data.extend_from_slice(&b);
-                }
-                let end = self.data.len();
-                self.headers.push((name, "F16".to_owned(), shape, start, end));
-            }
-            fn add_f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
-                let n: usize = shape.iter().product();
-                assert_eq!(n, vals.len());
-                let start = self.data.len();
-                for v in vals {
-                    self.data.extend_from_slice(&v.to_le_bytes());
-                }
-                let end = self.data.len();
-                self.headers.push((name, "F32".to_owned(), shape, start, end));
-            }
-            fn add_f32_rand(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
-                let n: usize = shape.iter().product();
-                let vals: Vec<f32> = (0..n).map(|_| bias + self.next_f32() * scale).collect();
-                self.add_f32(name, shape, vals);
-            }
-            fn write_to(&self, path: &Path) {
-                let mut hdr = String::from("{");
-                for (i, (name, dtype, shape, s, e)) in self.headers.iter().enumerate() {
-                    if i > 0 {
-                        hdr.push(',');
-                    }
-                    let sh: Vec<String> = shape.iter().map(|v| v.to_string()).collect();
-                    hdr.push_str(&format!(
-                        "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{s},{e}]}}",
-                        sh.join(",")
-                    ));
-                }
-                hdr.push('}');
-                let hbytes = hdr.as_bytes();
-                let mut out = Vec::with_capacity(8 + hbytes.len() + self.data.len());
-                out.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
-                out.extend_from_slice(hbytes);
-                out.extend_from_slice(&self.data);
-                fs::write(path, out).unwrap();
-            }
-        }
 
         let base = std::env::temp_dir().join(format!(
             "m3tis_qwen35_solospec_moe_p3_{}_{}",
@@ -16943,125 +17126,12 @@ mod tests {
         fs::create_dir_all(&ckpt_dir).unwrap();
         fs::create_dir_all(&ss_dir).unwrap();
 
-        let n_layers = 4usize;
-        let d = 256usize;
-        let moe_inter = 256usize;
-        let sh_inter = 256usize;
-        let num_experts = 48usize;
-        let top_k = 4usize;
-        let vocab = 64usize;
-        let c_dim = 768usize;
-        let val_dim = 256usize;
-
-        let cfg_json = format!(
-            r#"{{
-                "model_type": "qwen3_5_moe",
-                "text_config": {{
-                    "model_type": "qwen3_5_moe_text",
-                    "hidden_size": {d},
-                    "moe_intermediate_size": {moe_inter},
-                    "shared_expert_intermediate_size": {sh_inter},
-                    "num_experts": {num_experts},
-                    "num_experts_per_tok": {top_k},
-                    "num_hidden_layers": {n_layers},
-                    "num_attention_heads": 2,
-                    "num_key_value_heads": 2,
-                    "head_dim": 256,
-                    "linear_num_key_heads": 2,
-                    "linear_num_value_heads": 2,
-                    "linear_key_head_dim": 128,
-                    "linear_value_head_dim": 128,
-                    "linear_conv_kernel_dim": 4,
-                    "rms_norm_eps": 1e-6,
-                    "vocab_size": {vocab},
-                    "rope_parameters": {{
-                        "rope_theta": 1000000.0,
-                        "partial_rotary_factor": 0.25,
-                        "mrope_section": [11, 11, 10]
-                    }},
-                    "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"],
-                    "eos_token_id": 63
-                }}
-            }}"#
-        );
-        fs::write(ckpt_dir.join("config.json"), cfg_json).unwrap();
-        fs::write(
-            ckpt_dir.join("tokenizer_config.json"),
-            r#"{"added_tokens_decoder":{"62":{"content":"<|fim_pad|>"}}}"#,
-        )
-        .unwrap();
-
-        let pfx = "model.";
-        let mut st_b = StBuilder {
-            headers: Vec::new(),
-            data: Vec::new(),
-            rng: 0x0e0e_5010_0001u64,
-        };
-        st_b.add_bf16(format!("{pfx}embed_tokens.weight"), vec![vocab, d], 0.15, 0.0);
-        for l in 0..n_layers {
-            let lp = format!("{pfx}layers.{l}");
-            st_b.add_bf16(format!("{lp}.input_layernorm.weight"), vec![d], 0.02, 0.0);
-            st_b.add_bf16(format!("{lp}.post_attention_layernorm.weight"), vec![d], 0.02, 0.0);
-            if l % 2 == 0 {
-                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![c_dim, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![val_dim, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![2, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![2, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![c_dim, 1, 4], 0.05, 0.0);
-                st_b.add_f32(format!("{lp}.linear_attn.A_log"), vec![2], vec![-1.0, -1.2]);
-                st_b.add_f32(format!("{lp}.linear_attn.dt_bias"), vec![2], vec![-2.0, -2.0]);
-                st_b.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![128], 0.02, 1.0);
-                st_b.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![d, val_dim], 0.05, 0.0);
-            } else {
-                st_b.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![2 * 512, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![d, 2 * 256], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![256], 0.02, 0.0);
-                st_b.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![256], 0.02, 0.0);
-            }
-            st_b.add_bf16(format!("{lp}.mlp.gate.weight"), vec![num_experts, d], 0.25, 0.0);
-            st_b.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, d], 0.05, 0.0);
-            st_b.add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![sh_inter, d], 0.05, 0.0);
-            st_b.add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![sh_inter, d], 0.05, 0.0);
-            st_b.add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![d, sh_inter], 0.05, 0.0);
-            for e in 0..num_experts {
-                let ep = format!("{lp}.mlp.experts.{e}");
-                st_b.add_f16_const(format!("{ep}.gate_proj.suh"), vec![d], 0x3800); // 0.5
-                st_b.add_f16_const(format!("{ep}.up_proj.suh"), vec![d], 0x3800);
-                st_b.add_f16_const(format!("{ep}.gate_proj.svh"), vec![moe_inter], 0x2c00); // 0.0625
-                st_b.add_f16_const(format!("{ep}.up_proj.svh"), vec![moe_inter], 0x2c00);
-                st_b.add_f16_const(format!("{ep}.down_proj.suh"), vec![moe_inter], 0x3800);
-                st_b.add_f16_const(format!("{ep}.down_proj.svh"), vec![d], 0x2c00);
-            }
-        }
-        st_b.add_bf16(format!("{pfx}norm.weight"), vec![d], 0.02, 0.0);
-        st_b.add_bf16("lm_head.weight".to_owned(), vec![vocab, d], 0.08, 0.0);
-        st_b.write_to(&ckpt_dir.join("model.safetensors"));
-
-        // Write valid 2-bit EXL3 pack (`4 * 48 = 192` experts; 256x256 @ 2b = 16 KiB/proj = 48 KiB/expert = 9.0 MiB total).
-        let mut pseed = 0x55aa_1234_9876_fedcu64;
-        let trellises: Vec<[Vec<u8>; 3]> = (0..n_layers * num_experts)
-            .map(|_| {
-                std::array::from_fn(|_| {
-                    let n_u32 = (d / 16) * (moe_inter / 16) * (2 * 8); // k2=4 (2b) -> 16 u32s (64 B) per 16x16 tile
-                    let mut buf = Vec::with_capacity(n_u32 * 4);
-                    for _ in 0..n_u32 {
-                        pseed ^= pseed << 13;
-                        pseed ^= pseed >> 7;
-                        pseed ^= pseed << 17;
-                        buf.extend_from_slice(&(pseed as u32).to_le_bytes());
-                    }
-                    buf
-                })
-            })
-            .collect();
-        let payloads: Vec<_> = trellises
-            .iter()
-            .enumerate()
-            .map(|(k, comps)| (k as u32, comps.each_ref().map(|c| (c.as_slice(), 2u8))))
-            .collect();
-        PackCatalog::write_v2(&pack_path, n_layers, num_experts, &payloads).unwrap();
+        let synth = SynthMoe { d: 256, inter: 256, experts: 48, top_k: 4, mul1: false };
+        let (n_layers, d, vocab, c_dim, val_dim) =
+            (SynthMoe::LAYERS, synth.d, SynthMoe::VOCAB, SynthMoe::C_DIM, SynthMoe::VAL_DIM);
+        synth.write_ckpt(&ckpt_dir);
+        // `4 * 48 = 192` experts; 256x256 @ 2b = 16 KiB/proj = 48 KiB/expert = 9.0 MiB total.
+        synth.write_pack(&pack_path, |_| 2);
 
         // Write multi-projection SoloSpec LoRA (`width=16`, two-pass MoE).
         let lora_cfg = r#"{
@@ -17274,5 +17344,383 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Where the experts of one routed layer ran.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Split {
+        hits: usize,
+        promoted: usize,
+        streamed: usize,
+    }
+
+    /// Run the MoE block of layer `l` on `rows` random rows. Returns the bits of the routed output,
+    /// the layer's split, and the seconds until the GPU was done.
+    fn moe_layer_run(
+        model: &mut Qwen35MoeModel,
+        st: &mut Qwen35MoeState,
+        l: usize,
+        rows: usize,
+        seed: u64,
+    ) -> Result<(Vec<u32>, Split, f64), Box<dyn Error>> {
+        let (d, experts) = (model.cfg.hidden_size, model.cfg.num_experts);
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let x: Vec<u16> = (0..rows * d)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                f32_to_bf16(((rng >> 40) as f32) / ((1u32 << 23) as f32) - 1.0)
+            })
+            .collect();
+        unsafe {
+            model.compute_stream.htod_async(st.normed.ptr(), x.as_ptr().cast(), x.len() * 2)?;
+        }
+        model.compute_stream.synchronize()?;
+        let resident = |m: &Qwen35MoeModel| -> Vec<bool> {
+            let cache = &m.moe.as_ref().unwrap().pool.vram_cache;
+            (0..experts).map(|e| cache.peek(l * experts + e).is_some()).collect()
+        };
+        let (before, stats) = (resident(model), model.moe.as_ref().unwrap().pool.stats);
+        let start = Instant::now();
+        model.run_layer_moe_block(st, l, rows, ForwardOpts::default(), SoloSpecPassMode::Normal)?;
+        model.compute_stream.synchronize()?;
+        let secs = start.elapsed().as_secs_f64();
+        let mut out = vec![0u32; rows * d];
+        let src = st.moe.as_ref().unwrap().routed_out_f32.ptr();
+        unsafe { model.compute_stream.dtoh_async(out.as_mut_ptr().cast(), src, out.len() * 4)? };
+        model.compute_stream.synchronize()?;
+        let now = model.moe.as_ref().unwrap().pool.stats;
+        let promoted = resident(model).iter().zip(&before).filter(|(now, was)| **now && !**was).count();
+        let split = Split {
+            hits: (now.vram_hits - stats.vram_hits) as usize,
+            promoted,
+            streamed: (now.vram_misses - stats.vram_misses) as usize - promoted,
+        };
+        Ok((out, split, secs))
+    }
+
+    fn moe_layer_bits(
+        model: &mut Qwen35MoeModel,
+        st: &mut Qwen35MoeState,
+        l: usize,
+        rows: usize,
+        seed: u64,
+    ) -> Result<(Vec<u32>, Split), Box<dyn Error>> {
+        moe_layer_run(model, st, l, rows, seed).map(|(bits, split, _)| (bits, split))
+    }
+
+    /// Whichever experts happen to sit in VRAM, a layer's routed output has the bits it has when all
+    /// of them do. Covers the exclusive path (VRAM + RAM hold everything) with
+    /// uploads before and after the GPU work, the tiered path (some experts only on disk), one to
+    /// sixteen rows, and one and several expert widths.
+    /// A `Stacked` weight writes the same bits as its parts one by one, whichever neighbours fuse.
+    #[test]
+    fn gpu_qwen35_stacked_dense_matches_separate_parts() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+        let kern = Exl3DenseKernels::load(&ctx).unwrap();
+        let scratch = Exl3DenseScratch::alloc(&ctx, 16, 3072).unwrap();
+        let mut rng = 0x5eed_0a11u32;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        let upload = |words: &[u32]| {
+            let buf = ctx.alloc_device(words.len() * 4).unwrap();
+            unsafe { stream.htod_async(buf.ptr(), words.as_ptr() as *const u8, buf.len()).unwrap() };
+            stream.synchronize().unwrap();
+            buf
+        };
+        const K: usize = 3072;
+        const ROWS: usize = 2;
+        // BF16 pairs of either sign in [0.25, 2).
+        let x: Vec<u32> = (0..ROWS * K / 2).map(|_| 0x3e80_3e80 + (next() & 0x817f_817f)).collect();
+        let x = upload(&x);
+
+        // (N, twice the bits) per part, and how many of the leading parts one launch takes.
+        let cases: [(&[(usize, i32)], usize); 6] = [
+            (&[(12_288, 12), (8192, 12)], 2),
+            (&[(1024, 14), (1024, 14)], 2),
+            (&[(8192, 12), (8192, 12)], 2),
+            (&[(12_288, 12), (8192, 14)], 1),
+            (&[(8192, 6), (1024, 12), (1024, 12)], 0),
+            (&[(1024, 12), (1024, 12), (8192, 14), (8192, 14)], 2),
+        ];
+        for (shapes, run) in cases {
+            let parts: Vec<DenseWeight> = shapes.iter().map(|&(n, k2)| {
+                let trellis: Vec<u32> = (0..K / 16 * (n / 16) * 4 * k2 as usize).map(|_| next()).collect();
+                // FP16 scales of either sign in [0.125, 0.25).
+                let mut scales = |n: usize| -> Vec<u32> { (0..n / 2).map(|_| 0x3000_3000 + (next() & 0x83ff_83ff)).collect() };
+                DenseWeight::Exl3(Exl3Weight {
+                    trellis: upload(&trellis), suh: upload(&scales(K)), svh: upload(&scales(n)),
+                    n, k: K, k2, cb: Codebook::Mul1,
+                })
+            }).collect();
+            if std::env::var("M3TIS_DENSE_FUSED").as_deref() != Ok("0") {
+                assert_eq!(DenseWeight::fused_run(&parts, &scratch).len(), run, "{shapes:?}");
+            }
+            let total: usize = shapes.iter().map(|&(n, _)| n).sum();
+            let stacked = DenseWeight::Stacked(parts);
+            let DenseWeight::Stacked(parts) = &stacked else { unreachable!() };
+            for rows in 1..=ROWS {
+                for out_f32 in [false, true] {
+                    let elem = if out_f32 { 4 } else { 2 };
+                    let bits = |run: &dyn Fn(CuDevicePtr)| -> Vec<u32> {
+                        let out = ctx.alloc_device(rows * total * elem).unwrap();
+                        stream.memset_d32_async(out.ptr(), u32::MAX, out.len() / 4).unwrap();
+                        run(out.ptr());
+                        let mut host = vec![0u32; out.len() / 4];
+                        unsafe { stream.dtoh_async(host.as_mut_ptr() as *mut u8, out.ptr(), out.len()).unwrap() };
+                        stream.synchronize().unwrap();
+                        host
+                    };
+                    let want = bits(&|out| {
+                        let mut col = 0;
+                        for part in parts {
+                            part.forward(&lin, Some((&kern, &scratch)), &stream, x.ptr(), K,
+                                out + (col * elem) as u64, total, rows, out_f32).unwrap();
+                            col += part.out_dim();
+                        }
+                    });
+                    let got = bits(&|out| stacked.forward(&lin, Some((&kern, &scratch)), &stream, x.ptr(), K,
+                        out, total, rows, out_f32).unwrap());
+                    let diffs = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+                    assert_eq!(diffs, 0, "{shapes:?} rows={rows} f32={out_f32}");
+                    assert!(want.iter().filter(|&&w| w == u32::MAX).count() < want.len() / 100, "output not written");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_qwen35_expert_split_keeps_every_bit() {
+        let base = std::env::temp_dir().join(format!("m3tis_qwen35_split_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ckpt = base.join("ckpt");
+        fs::create_dir_all(&ckpt).unwrap();
+        let synth = SynthMoe { d: 256, inter: 256, experts: 64, top_k: 8, mul1: true };
+        synth.write_ckpt(&ckpt);
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let calls: Vec<(usize, usize, u64)> = (0..48)
+            .map(|i| (i % SynthMoe::LAYERS, [16, 1, 8, 3, 12, 2, 5, 1, 16, 4, 6][i % 11], 1 + i as u64))
+            .collect();
+
+        for widths in [&[3u8][..], &[2, 3, 4]] {
+            let pack = base.join(format!("experts{}.m3tis", widths.len()));
+            synth.write_pack(&pack, |key| widths[key % widths.len()]);
+            let widest = *widths.iter().max().unwrap() as usize;
+            let slot_gib = (3 * 256 * 256 * widest / 8) as f64 / (1u64 << 30) as f64;
+            let load = |slots: Option<(usize, usize)>| {
+                let mut opts = LoadOptions {
+                    max_ctx: 128,
+                    max_chunk_rows: 32,
+                    pack_dense_q4: false,
+                    pack_head_q4: false,
+                    prefix_cache_slots: 0,
+                    ..Default::default()
+                };
+                if let Some((vram, ram)) = slots {
+                    opts.vram_gib = Some(vram as f64 * slot_gib);
+                    opts.ram_gib = ram as f64 * slot_gib;
+                }
+                Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap()
+            };
+            // Past `cap` distinct experts a layer runs as prefill, which sums in another order.
+            let fits = |rows: usize, cap: usize| (rows * synth.top_k).min(synth.experts) <= cap;
+            let run = |model: &mut Qwen35MoeModel, st: &mut Qwen35MoeState, cap: usize| -> Vec<(Vec<u32>, Split)> {
+                let calls = calls.iter().filter(|c| fits(c.1, cap));
+                calls.map(|&(l, rows, seed)| moe_layer_bits(model, st, l, rows, seed).unwrap()).collect()
+            };
+            let (mut model, mut st) = load(None);
+            assert!(model.all_experts_in_vram);
+            // The fully resident path routes with a fused kernel whose softmax adds in another
+            // order, so its weights can be one ulp off. Take the split path here too: every expert
+            // is a hit, and each layer is a single wave.
+            (model.all_experts_in_vram, model.all_experts_in_vram_plus_ram) = (false, true);
+            let all = run(&mut model, &mut st, synth.experts);
+            assert!(all.iter().all(|(_, split)| split.promoted + split.streamed == 0));
+            assert!(all.iter().all(|(bits, _)| bits.iter().any(|&b| f32::from_bits(b) != 0.0)));
+            assert!(all.iter().all(|(bits, _)| bits.iter().all(|&b| f32::from_bits(b).is_finite())));
+            drop((model, st));
+            let diffs = |got: &[(Vec<u32>, Split)], want: &[(Vec<u32>, Split)]| -> usize {
+                assert_eq!(got.len(), want.len());
+                got.iter().zip(want).map(|((a, _), (b, _))| a.iter().zip(b).filter(|(a, b)| a != b).count()).sum()
+            };
+
+            // A mixed pack splits its slots into two classes, and a layer must fit either one.
+            let vram = 80 * widths.len().min(2);
+            for ram in [400, 200, 100] {
+                let exclusive = ram > 100;
+                let mut summed = Vec::new();
+                for copies_first in [true, false] {
+                    // Summed wave by wave, the bits follow the split, so both upload orders must
+                    // agree with each other but not with the model that never splits.
+                    let (mut model, mut st) = load(Some((vram, ram)));
+                    assert!(!model.all_experts_in_vram);
+                    let pool = &model.moe.as_ref().unwrap().pool;
+                    let ((vh, vc), (rh, rc)) = (pool.vram_hot_cold_slots(), pool.ram_hot_cold_slots());
+                    println!("{widths:?}: {vh}+{vc} VRAM slots, {rh}+{rc} RAM slots");
+                    let cap = min_split_cache_partition_cap(vh, vc).min(min_split_cache_partition_cap(rh, rc));
+                    let want: Vec<_> =
+                        all.iter().zip(&calls).filter(|(_, c)| fits(c.1, cap)).map(|(w, _)| w.clone()).collect();
+                    assert_eq!(model.all_experts_in_vram_plus_ram, exclusive);
+                    for (on, var) in [(model.slot_combine, "M3TIS_Q35_SLOT_COMBINE"), (model.copies_first, "M3TIS_Q35_COPIES_FIRST")] {
+                        assert_eq!(on, std::env::var(var).as_deref() != Ok("0"), "{var}");
+                    }
+                    (model.slot_combine, model.copies_first) = (false, copies_first);
+                    let sums = run(&mut model, &mut st, cap);
+                    assert!(diffs(&sums, &want) > 0, "the wave-by-wave sum should depend on the split");
+                    summed.push(sums);
+                    model.slot_combine = true;
+                    let got = run(&mut model, &mut st, cap);
+                    assert_eq!(diffs(&got, &want), 0, "{widths:?} {vram}+{ram} copies_first={copies_first}");
+                    let split = |f: fn(&Split) -> bool| got.iter().filter(|(_, s)| f(s)).count();
+                    let mixed = split(|s| s.hits > 0 && s.promoted > 0);
+                    let long = split(|s| s.streamed > 16);
+                    println!("  copies_first={copies_first}: {} layers, {mixed} with hits and promotions, {long} streamed > 16", got.len());
+                    assert!(mixed > 0 && (!exclusive || long > 0));
+                }
+                assert_eq!(diffs(&summed[0], &summed[1]), 0);
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A streamed expert that cannot be copied fails the layer with uploads and waves in flight.
+    /// The layers after it must still be exact.
+    #[test]
+    fn gpu_qwen35_failed_stream_wave_leaves_later_layers_exact() {
+        let base = std::env::temp_dir().join(format!("m3tis_qwen35_split_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (ckpt, pack) = (base.join("ckpt"), base.join("experts.m3tis"));
+        fs::create_dir_all(&ckpt).unwrap();
+        let synth = SynthMoe { d: 256, inter: 256, experts: 64, top_k: 8, mul1: true };
+        synth.write_ckpt(&ckpt);
+        synth.write_pack(&pack, |key| 2 + (key % 2) as u8);
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let gib = |slots: usize| (slots * 3 * 256 * 256 * 3 / 8) as f64 / (1u64 << 30) as f64;
+        let load = || {
+            let opts = LoadOptions {
+                max_ctx: 128,
+                max_chunk_rows: 32,
+                vram_gib: Some(gib(160)),
+                ram_gib: gib(200),
+                pack_dense_q4: false,
+                pack_head_q4: false,
+                prefix_cache_slots: 0,
+                ..Default::default()
+            };
+            let (mut model, st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            model.slot_combine = true; // The failures change later splits, so the bits must not depend on them.
+            (model, st)
+        };
+        let (mut model, mut st) = load();
+        assert!(model.all_experts_in_vram_plus_ram);
+        let calls: Vec<(usize, usize, u64)> = (0..24).map(|i| (i % 3, 1 + i % 8, 100 + i as u64)).collect();
+        let want: Vec<_> =
+            calls.iter().map(|&(l, rows, seed)| moe_layer_bits(&mut model, &mut st, l, rows, seed).unwrap().0).collect();
+        drop((model, st));
+
+        for copies_first in [true, false] {
+            let (mut model, mut st) = load();
+            model.copies_first = copies_first;
+            let mut failed = 0;
+            for (i, &(l, rows, seed)) in calls.iter().enumerate() {
+                if i % 4 == 0 {
+                    // Drop one expert of layer 3 that lives only in RAM, then route to it.
+                    let pool = &mut model.moe.as_mut().unwrap().pool;
+                    pool.ram_cache.release();
+                    let key = (3 * synth.experts..4 * synth.experts)
+                        .rev()
+                        .find(|&k| pool.vram_cache.peek(k).is_none() && pool.ram_cache.peek(k).is_some());
+                    let _ = key.map(|k| pool.ram_cache.evict_key(k).expect("evictable"));
+                    let res = moe_layer_bits(&mut model, &mut st, 3, 8, seed);
+                    failed += usize::from(res.is_err());
+                }
+                let got = moe_layer_bits(&mut model, &mut st, l, rows, seed).unwrap().0;
+                assert!(got == want[i], "copies_first={copies_first}: layer {l} after {failed} failures");
+            }
+            println!("copies_first={copies_first}: {failed} failed layers, every other layer exact");
+            assert!(failed >= 3);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Layer time with experts the size of a 35B MoE's (3,072 x 1,024, 3 bpw), part of them in VRAM
+    /// and the rest in RAM, for both upload orders and both ways to combine the waves. Every mode
+    /// runs the same layers with the same splits, grouped here by how many experts missed VRAM.
+    #[test]
+    #[ignore = "GPU microbenchmark of the split-wave MoE layer, writes a 0.9 GB pack to the temp dir"]
+    fn gpu_qwen35_split_wave_bench() {
+        let base = std::env::temp_dir().join(format!("m3tis_qwen35_split_bench_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (ckpt, pack) = (base.join("ckpt"), base.join("experts.m3tis"));
+        fs::create_dir_all(&ckpt).unwrap();
+        let synth = SynthMoe { d: 3072, inter: 1024, experts: 64, top_k: 8, mul1: true };
+        synth.write_ckpt(&ckpt);
+        synth.write_pack(&pack, |_| 3);
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let gib = |slots: usize| (slots * 3 * 3072 * 1024 * 3 / 8) as f64 / (1u64 << 30) as f64;
+        let opts = |vram_slots: usize| LoadOptions {
+            max_ctx: 128,
+            max_chunk_rows: 32,
+            vram_gib: Some(gib(vram_slots + 16)),
+            ram_gib: gib(258),
+            pack_dense_q4: false,
+            pack_head_q4: false,
+            prefix_cache_slots: 0,
+            ..Default::default()
+        };
+        let calls: Vec<(usize, usize, u64)> =
+            (0..400).map(|i| (i % SynthMoe::LAYERS, if i % 3 == 0 { 8 } else { 1 }, 1 + i as u64)).collect();
+        // (slot_combine, copies_first); the last is the engine before either switch.
+        let modes = [(true, true), (true, false), (false, true), (false, false)];
+        println!("VRAM rows misses layers | both on | combine only | uploads first only | neither (median us)");
+        for vram in [160, 232] {
+            let mut best = [const { Vec::new() }; 4];
+            let mut splits = Vec::new();
+            for _ in 0..2 {
+                for (mode, best) in modes.iter().zip(&mut best) {
+                    let (mut model, mut st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts(vram)).unwrap();
+                    assert!(model.all_experts_in_vram_plus_ram);
+                    (model.slot_combine, model.copies_first) = *mode;
+                    let mut run = Vec::new();
+                    for &(l, rows, seed) in &calls {
+                        let (_, split, secs) = moe_layer_run(&mut model, &mut st, l, rows, seed).unwrap();
+                        run.push((split, secs * 1e6));
+                    }
+                    if best.is_empty() {
+                        *best = run.iter().map(|r| r.1).collect::<Vec<f64>>();
+                    } else {
+                        best.iter_mut().zip(&run).for_each(|(b, r)| *b = b.min(r.1));
+                    }
+                    let run: Vec<Split> = run.iter().map(|r| r.0).collect();
+                    assert!(splits.is_empty() || splits == run, "modes must see the same splits");
+                    splits = run;
+                }
+            }
+            for rows in [1, 8] {
+                for (lo, hi) in [(0, 0), (1, 1), (2, 2), (3, 4), (5, 8), (9, 12), (13, 16), (17, 64)] {
+                    let picked: Vec<usize> = (80..calls.len())
+                        .filter(|&i| calls[i].1 == rows && (lo..=hi).contains(&(splits[i].promoted + splits[i].streamed)))
+                        .collect();
+                    if picked.len() < 5 {
+                        continue;
+                    }
+                    let median = best.each_ref().map(|t| {
+                        let mut t: Vec<f64> = picked.iter().map(|&i| t[i]).collect();
+                        t.sort_by(f64::total_cmp);
+                        t[t.len() / 2]
+                    });
+                    println!(
+                        "{vram:4} {rows:4} {lo:3}-{hi:<2} {:6} | {:7.1} | {:7.1} | {:7.1} | {:7.1}",
+                        picked.len(), median[0], median[1], median[2], median[3]
+                    );
+                }
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 }
