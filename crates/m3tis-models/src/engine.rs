@@ -281,6 +281,7 @@ pub fn pool_stats_delta(end: PoolStats, start: PoolStats) -> PoolStats {
         spec_hits: end.spec_hits.saturating_sub(start.spec_hits),
         spec_ready_early: end.spec_ready_early.saturating_sub(start.spec_ready_early),
         htod_bytes: end.htod_bytes.saturating_sub(start.htod_bytes),
+        ram_to_vram_bytes: end.ram_to_vram_bytes.saturating_sub(start.ram_to_vram_bytes),
         disk_bytes: end.disk_bytes.saturating_sub(start.disk_bytes),
     }
 }
@@ -297,6 +298,7 @@ fn pool_stats_max(a: PoolStats, b: PoolStats) -> PoolStats {
         spec_hits: a.spec_hits.max(b.spec_hits),
         spec_ready_early: a.spec_ready_early.max(b.spec_ready_early),
         htod_bytes: a.htod_bytes.max(b.htod_bytes),
+        ram_to_vram_bytes: a.ram_to_vram_bytes.max(b.ram_to_vram_bytes),
         disk_bytes: a.disk_bytes.max(b.disk_bytes),
     }
 }
@@ -313,6 +315,7 @@ fn pool_stats_add(a: PoolStats, b: PoolStats) -> PoolStats {
         spec_hits: a.spec_hits.saturating_add(b.spec_hits),
         spec_ready_early: a.spec_ready_early.saturating_add(b.spec_ready_early),
         htod_bytes: a.htod_bytes.saturating_add(b.htod_bytes),
+        ram_to_vram_bytes: a.ram_to_vram_bytes.saturating_add(b.ram_to_vram_bytes),
         disk_bytes: a.disk_bytes.saturating_add(b.disk_bytes),
     }
 }

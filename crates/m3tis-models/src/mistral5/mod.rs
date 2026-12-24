@@ -1124,7 +1124,6 @@ impl Mistral5Engine {
                     eff_seed,
                 )?;
                 spec_stats.verify_secs += t_verify.elapsed().as_secs_f64();
-                decode_steps += 1;
 
                 // Match drafts sequentially against coupled target draws and emit tokens immediately,
                 // stopping cleanly on mismatch, EOS, max_tokens, or caller cancellation so trunk & MTP
@@ -1157,6 +1156,7 @@ impl Mistral5Engine {
                         break;
                     }
                 }
+                decode_steps += committed;
                 let accepted = committed - 1;
 
                 spec_stats.rounds += 1;
@@ -2597,6 +2597,8 @@ mod tests {
                 "{tag}: expected >= 1 lookup round to exercise S1 catch-up"
             );
             assert_eq!(out_lookup.generated_tokens, out_serial.generated_tokens);
+            assert_eq!(out_lookup.decode_steps, out_serial.decode_steps);
+            assert_eq!(out_lookup.decode_steps + 1, out_lookup.generated_tokens.len());
             assert_eq!(
                 dump_mtp_and_trunk(&eng_lookup),
                 state_serial,
@@ -2623,7 +2625,8 @@ mod tests {
             assert!(adaptive.spec_stats.rounds >= 2, "{tag}: no MTP warmup");
             if reflex_enabled(true) {
                 assert!(
-                    adaptive.spec_stats.rounds < adaptive.decode_steps - 1,
+                    adaptive.spec_stats.rounds + adaptive.spec_stats.total_accepted + 1
+                        < adaptive.decode_steps,
                     "{tag}: expected a serial step before the final token"
                 );
             }

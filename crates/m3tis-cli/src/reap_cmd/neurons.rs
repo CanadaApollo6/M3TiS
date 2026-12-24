@@ -606,6 +606,12 @@ impl<'a> Layer<'a> {
         })
     }
 
+    fn count_hits(&self, counts: &mut [u64]) {
+        for (count, routes) in counts.iter_mut().zip(&self.routes) {
+            *count = routes.len() as u64;
+        }
+    }
+
     fn samples(&self, e: usize, even_only: bool) -> (Vec<u16>, Vec<f32>) {
         let t = &self.trace;
         let routes = self.routes[e].iter().step_by(if even_only { 2 } else { 1 });
@@ -896,6 +902,7 @@ struct PackWriter {
     out: BufWriter<File>,
     offset: u64,
     toc: Vec<u8>,
+    disk_bytes: Vec<usize>,
     max: [usize; 3],
     version: PackVersion,
 }
@@ -907,11 +914,13 @@ impl PackWriter {
             out,
             offset: SECTOR_BYTES as u64,
             toc: Vec::new(),
+            disk_bytes: Vec::new(),
             max: [0; 3],
             version,
         })
     }
     fn push(&mut self, zipf_rank: u32, blobs: [Vec<u8>; 3]) -> Result<()> {
+        let start = self.offset;
         let mut rec = [0u8; 64];
         rec[48..52].copy_from_slice(&zipf_rank.to_le_bytes());
         for (p, data) in blobs.iter().enumerate() {
@@ -930,7 +939,21 @@ impl PackWriter {
             self.max[p] = self.max[p].max(stride);
             self.offset += stride as u64;
         }
+        self.disk_bytes.push((self.offset - start) as usize);
         self.toc.extend(rec);
+        Ok(())
+    }
+    // Pass 2 determines the actual aligned output sizes, including conversions.
+    fn rank_by_hits(&mut self, counts: &[u64]) -> Result<()> {
+        if counts.len() != self.disk_bytes.len() {
+            return Err("trace hit counts do not cover the output pack".into());
+        }
+        if counts.iter().any(|&n| n > 0) {
+            let ranks = super::hit_ranks(counts.iter().copied().zip(self.disk_bytes.iter().copied()))?;
+            for (rec, rank) in self.toc.chunks_exact_mut(64).zip(ranks) {
+                rec[48..52].copy_from_slice(&rank.to_le_bytes());
+            }
+        }
         Ok(())
     }
     fn finish(mut self, layers: usize, experts: usize) -> Result<()> {
@@ -1010,8 +1033,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         }
         if skip.contains(&l) {
             println!("layer {l}: skipped, {inactive}");
-        } else if !path.try_exists()? {
-            println!("layer {l}: missing {}, {inactive}", path.display());
+        } else if !path.try_exists()? || path.metadata()?.len() == 0 {
+            println!("layer {l}: missing or empty {}, {inactive}", path.display());
         } else {
             active.push(l);
         }
@@ -1068,9 +1091,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let mut curves = Vec::new();
     let mut expert_grids = Vec::new();
     let mut scales = Vec::new();
+    let mut hit_counts = vec![0; cat.total_experts()];
     let mut expected_rows: Option<usize> = None;
     for &l in &active {
         let layer = read_layer(l)?;
+        layer.count_hits(&mut hit_counts[l * experts..(l + 1) * experts]);
         let rows = layer.trace.tags.len() / topk;
         if let Some(want) = expected_rows {
             if rows != want {
@@ -1188,9 +1213,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             summary.report(&format!("REAP++ holdout Half-A -> Half-B ({widths})"))
         );
     }
-    let Some((dst, tmp, out)) = pack else {
+    let Some((dst, tmp, mut out)) = pack else {
         return Ok(());
     };
+    out.rank_by_hits(&hit_counts)?;
     out.finish(cat.layers, cat.experts_per_layer)?;
     let written = PackCatalog::open(tmp.path())?;
     if written.version != version || validate(&written)? != planned {
@@ -1597,6 +1623,60 @@ mod tests {
             r#""quant_method": "fp8""#,
             r#""quant_method": "modelopt", "quant_algo": "MXFP8""#,
         )
+    }
+
+    #[test]
+    fn prune_neurons_ranks_trace_hits_then_output_bytes_cpu() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut trace = File::create(dir.path().join("layer_00.bin"))?;
+        for tags in [[1, 2, 0, -1], [1, 1, 2, 0]] {
+            m3tis_format::reap::write_trace_frame(&mut trace, 0, 32, 1, &[0; 128], &tags, &[0.5; 4])?;
+        }
+        let layer = Layer::read(dir.path(), 0, 3, (32, 1), None)?;
+        let mut hits = [0; 6];
+        layer.count_hits(&mut hits[..3]);
+        assert_eq!(hits, [2, 3, 2, 0, 0, 0]);
+
+        let path = dir.path().join("out.m3tis");
+        for version in [PackVersion::V4Mxfp4, PackVersion::V5Mxfp8] {
+            let mut out = PackWriter::new(File::create(&path)?, version)?;
+            for (key, bytes) in [4096, 4096, 8192, 4096, 12288, 4096]
+                .into_iter()
+                .enumerate()
+            {
+                out.push(key as u32, std::array::from_fn(|_| vec![1; bytes]))?;
+            }
+            assert!(out.rank_by_hits(&hits[..3]).is_err());
+            out.rank_by_hits(&hits)?;
+            out.rank_by_hits(&[0; 6])?; // No traffic must leave existing ranks intact.
+            out.finish(2, 3)?;
+            let cat = PackCatalog::open(&path)?;
+            assert_eq!(
+                cat.entries.iter().map(|e| e.zipf_rank).collect::<Vec<_>>(),
+                [2, 0, 1, 4, 3, 5]
+            );
+
+            // Native writers put the TOC after the payload. Re-rank that layout too.
+            let mut profile = m3tis_format::reap::ReapProfile::new(3, 3);
+            profile.stats[5].count = 1;
+            profile.stats[7].count = 100;
+            let profile_path = dir.path().join("long.reap");
+            profile.save(&profile_path)?;
+            let before = fs::read(&path)?;
+            let toc = u64::from_le_bytes(before[16..24].try_into()?) as usize;
+            reap(&[
+                "re-rank".into(),
+                path.display().to_string(),
+                profile_path.display().to_string(),
+            ])?;
+            let cat = PackCatalog::open(&path)?;
+            assert_eq!(
+                cat.entries.iter().map(|e| e.zipf_rank).collect::<Vec<_>>(),
+                [3, 4, 2, 5, 1, 0]
+            );
+            assert_eq!(fs::read(&path)?[..toc], before[..toc]);
+        }
+        Ok(())
     }
 
     #[test]

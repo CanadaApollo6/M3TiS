@@ -4,6 +4,7 @@
 //! - `m3tis reap calibrate <model|dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>`
 //! - `m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.25> [opts]`
 //! - `m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0..1.0>`
+//! - `m3tis reap re-rank <pack.m3tis> <profile.reap> [--dry-run]`
 //! - `m3tis reap info <reap.bin> [--ratio <0.25> ...]`
 
 mod exl3_blocks;
@@ -40,6 +41,8 @@ usage: m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.0..1.0>
        [--protect-address-layers] [--dense-prefix 0]
        [--skip-layers <a,b..c>] [--global] [--allow-unvisited-layers] [--force]";
 
+const RE_RANK_USAGE: &str = "usage: m3tis reap re-rank <pack.m3tis> <profile.reap> [--dry-run]";
+
 const INFO_USAGE: &str = "\
 usage: m3tis reap info <reap.bin> [--ratio <0.0..1.0>]
        [--metric reap|weighted_ean|ean_mean|frequency] [--min-live 8]
@@ -54,6 +57,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         Some("prune-exl3") => exl3_blocks::run(&args[1..]),
         Some("prune-neurons") => neurons::run(&args[1..]),
         Some("prune") => cmd_prune(&args[1..]),
+        Some("re-rank") => cmd_re_rank(&args[1..]),
         Some("info") => cmd_info(&args[1..]),
         Some("--help" | "-h" | "help") | None => {
             eprintln!("REAP (Router-weighted Expert Activation Pruning) commands:");
@@ -62,17 +66,137 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             eprintln!("  {}", exl3_blocks::USAGE);
             eprintln!("  {}", neurons::USAGE);
             eprintln!("  {}", export_hf::USAGE);
+            eprintln!("  {RE_RANK_USAGE}");
             eprintln!("  {INFO_USAGE}");
             if args.is_empty() {
-                return Err("missing reap subcommand (expected calibrate, prune, prune-neurons, export-hf, or info)".into());
+                return Err("missing reap subcommand (expected calibrate, prune, prune-exl3, prune-neurons, re-rank, export-hf, or info)".into());
             }
             Ok(())
         }
         Some(other) => Err(format!(
-            "unknown reap subcommand '{other}' (expected calibrate, prune, prune-neurons, export-hf, or info)"
+            "unknown reap subcommand '{other}' (expected calibrate, prune, prune-exl3, prune-neurons, re-rank, export-hf, or info)"
         )
         .into()),
     }
+}
+
+/// A zero disk size marks a tombstone. Unvisited experts follow all positive counts.
+fn hit_ranks(
+    experts: impl ExactSizeIterator<Item = (u64, usize)>,
+) -> Result<Vec<u32>, Box<dyn Error>> {
+    use std::cmp::Reverse;
+    let mut ranks = vec![u32::MAX; experts.len()];
+    let mut live: Vec<_> = experts
+        .enumerate()
+        .filter(|&(_, (_, bytes))| bytes > 0)
+        .map(|(key, (count, bytes))| (Reverse(count), Reverse(bytes), key))
+        .collect();
+    u32::try_from(live.len())?;
+    live.sort_unstable();
+    for (rank, (_, _, key)) in live.into_iter().enumerate() {
+        ranks[key] = rank as u32;
+    }
+    Ok(ranks)
+}
+
+fn cmd_re_rank(args: &[String]) -> Result<(), Box<dyn Error>> {
+    use m3tis_format::{PackVersion, SECTOR_BYTES};
+    use std::os::{fd::AsRawFd, unix::fs::FileExt};
+
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        eprintln!("{RE_RANK_USAGE}");
+        return Ok(());
+    }
+    let (pack, profile, dry_run) = match args {
+        [pack, profile] => (pack, profile, false),
+        [pack, profile, flag] if flag == "--dry-run" => (pack, profile, true),
+        _ => return Err(RE_RANK_USAGE.into()),
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(!dry_run)
+        .open(pack)?;
+    if !dry_run {
+        file.try_lock()?;
+    }
+    // Validate the same inode we will patch, even if the pack path is replaced.
+    let cat = PackCatalog::open(Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())))?;
+    match cat.version {
+        PackVersion::V1Uniform => return Err("re-rank requires an indexed V2–V5 pack".into()),
+        PackVersion::V2MixedZipf
+        | PackVersion::V3HalfBit
+        | PackVersion::V4Mxfp4
+        | PackVersion::V5Mxfp8 => {}
+    }
+    let profile = ReapProfile::load(Path::new(profile))?;
+    if profile.experts_per_layer != cat.experts_per_layer {
+        return Err(format!(
+            "experts_per_layer mismatch: profile has {}, pack has {}",
+            profile.experts_per_layer, cat.experts_per_layer
+        )
+        .into());
+    }
+    if profile.layers != cat.layers {
+        eprintln!(
+            "warning: profile has {} layers, pack has {} layers (unmatched layers ranked last)",
+            profile.layers, cat.layers
+        );
+    }
+    let mut offset = [0; 8];
+    file.read_exact_at(&mut offset, 16)?;
+    let toc = u64::from_le_bytes(offset);
+    // parse_indexed checks TOC length and bounds for all versions, but only
+    // enforces disjoint header, TOC and payload ranges for native MX.
+    let end = toc + cat.total_experts() as u64 * 64;
+    if toc < SECTOR_BYTES as u64
+        || cat
+            .entries
+            .iter()
+            .flat_map(|e| &e.components)
+            .any(|c| c.offset < end && c.offset + c.aligned_len as u64 > toc)
+    {
+        return Err("indexed TOC overlaps header or expert payload".into());
+    }
+
+    let hits = |key: usize| profile.stats.get(key).map_or(0, |s| s.count);
+    let total_hits: u128 = cat
+        .entries
+        .iter()
+        .filter(|e| !e.is_pruned())
+        .map(|e| hits(e.key) as u128)
+        .sum();
+    if total_hits == 0 {
+        return Err("re-rank profile has 0 hits across all live experts; refusing to overwrite ranks".into());
+    }
+    let ranks = hit_ranks(
+        cat.entries
+            .iter()
+            .map(|e| (hits(e.key), e.total_disk_bytes())),
+    )?;
+    let live = cat.live_experts();
+    let top = live.div_ceil(10);
+    let mut top_hits = 0u128;
+    for (e, &rank) in cat.entries.iter().zip(&ranks) {
+        if !e.is_pruned() && (rank as usize) < top {
+            top_hits += hits(e.key) as u128;
+        }
+        if !dry_run && e.zipf_rank != rank {
+            file.write_all_at(&rank.to_le_bytes(), toc + e.key as u64 * 64 + 48)?;
+        }
+    }
+    if !dry_run {
+        file.sync_data()?;
+    }
+    let mode = if dry_run {
+        "dry-run, unchanged"
+    } else {
+        "updated in place"
+    };
+    println!(
+        "re-rank ({mode}): {live} live experts ranked, top 10% ({top}) hit share {:.2}%",
+        100.0 * top_hits as f64 / total_hits.max(1) as f64
+    );
+    Ok(())
 }
 
 fn next_val<'a>(
@@ -1022,6 +1146,99 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn re_rank_only_changes_indexed_rank_bytes() -> Result<(), Box<dyn Error>> {
+        use ring::digest::{SHA256, digest};
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src.m3tis");
+        let pack = tmp.path().join("pruned.m3tis");
+        let profile = tmp.path().join("profile.reap");
+        let data = vec![0xa5; 8192];
+        let entries: Vec<_> = (0..8)
+            .map(|k| {
+                let n = if matches!(k, 2 | 6 | 7) { 8192 } else { 4096 };
+                (k, [(&data[..n], 3); 3])
+            })
+            .collect();
+        PackCatalog::write_v2(&src, 2, 4, &entries)?;
+        PackCatalog::write_pruned_copy(
+            &src,
+            &pack,
+            &[true, false, true, true, true, true, true, true],
+            None,
+        )?;
+        let mut prof = ReapProfile::new(1, 4);
+        for (stat, count) in prof.stats.iter_mut().zip([7, 100, 7, 19]) {
+            stat.count = count;
+        }
+        prof.save(&profile)?;
+        let args = [
+            "re-rank".into(),
+            pack.display().to_string(),
+            profile.display().to_string(),
+        ];
+        let before = fs::read(&pack)?;
+        let mut dry = args.to_vec();
+        dry.push("--dry-run".into());
+        run(&dry)?;
+        assert_eq!(fs::read(&pack)?, before);
+        run(&args)?;
+        let after = fs::read(&pack)?;
+        let cat = PackCatalog::open(&pack)?;
+        let ranks = [2, u32::MAX, 1, 0, 5, 6, 3, 4];
+        assert_eq!(
+            cat.entries.iter().map(|e| e.zipf_rank).collect::<Vec<_>>(),
+            ranks
+        );
+        let payload = cat.entries[0].components[0].offset as usize;
+        assert_eq!(
+            digest(&SHA256, &before[payload..]).as_ref(),
+            digest(&SHA256, &after[payload..]).as_ref()
+        );
+        let toc = u64::from_le_bytes(before[16..24].try_into()?) as usize;
+        let mut expected = before;
+        for (key, rank) in ranks.into_iter().enumerate() {
+            let at = toc + key * 64 + 48;
+            expected[at..at + 4].copy_from_slice(&rank.to_le_bytes());
+        }
+        assert_eq!(after, expected);
+
+        ReapProfile::new(2, 3).save(&profile)?;
+        assert!(run(&args).is_err());
+        assert_eq!(fs::read(&pack)?, after);
+        // Same-size V3 profile, including counts that would tie if converted to f64.
+        let mut v3 = after.clone();
+        v3[..8].copy_from_slice(m3tis_format::MAGIC_V3);
+        fs::write(&pack, &v3)?;
+        let mut prof = ReapProfile::new(2, 4);
+        prof.stats[0].count = u64::MAX;
+        prof.stats[6].count = u64::MAX - 1;
+        prof.save(&profile)?;
+        run(&args)?;
+        let cat = PackCatalog::open(&pack)?;
+        assert_eq!(cat.entries[0].zipf_rank, 0);
+        assert_eq!(cat.entries[6].zipf_rank, 1);
+
+        // Older indexed parsers can read overlapping spans. Never patch payload.
+        v3[toc..toc + 8].copy_from_slice(&(toc as u64).to_le_bytes());
+        fs::write(&pack, &v3)?;
+        assert!(run(&args).unwrap_err().to_string().contains("overlaps"));
+        assert_eq!(fs::read(&pack)?, v3);
+
+        let mut v1 = vec![0; (1 + 8 * 3) * 4096];
+        v1[..8].copy_from_slice(m3tis_format::MAGIC_V1);
+        v1[8..12].copy_from_slice(&2u32.to_le_bytes());
+        v1[12..16].copy_from_slice(&4u32.to_le_bytes());
+        for stride in v1[16..64].chunks_exact_mut(8) {
+            stride.copy_from_slice(&4096u64.to_le_bytes());
+        }
+        fs::write(&pack, &v1)?;
+        PackCatalog::open(&pack)?;
+        assert!(run(&args).unwrap_err().to_string().contains("indexed"));
+        assert_eq!(fs::read(&pack)?, v1);
+        Ok(())
     }
 
     #[test]

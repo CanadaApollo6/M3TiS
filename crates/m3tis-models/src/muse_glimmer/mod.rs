@@ -1220,7 +1220,6 @@ impl MuseGlimmerEngine {
                 (acc, b, Some(row_slice))
             };
             spec_stats.verify_secs += t_verify.elapsed().as_secs_f64();
-            executed_steps += 1;
             spec_stats.rounds += 1;
             spec_stats.total_drafted += drafted;
             spec_stats.total_accepted += accepted;
@@ -1269,6 +1268,7 @@ impl MuseGlimmerEngine {
                 }
                 accepted + 1
             };
+            executed_steps += committed_rows;
 
             // Commit target KV position & ingest exact committed tap rows into DFlash-2!
             let t_commit = Instant::now();
@@ -2988,6 +2988,7 @@ mod tests {
             .generate_stream(&mk_req(&copy_prompt, 66, 31, 0.0), &mut |_| true)
             .expect("wide m32 full burst");
         assert_eq!(burst_full.generated_tokens, serial_full.generated_tokens);
+        assert_eq!(burst_full.decode_steps, 65);
         assert_eq!(
             dump_live_kv_bytes(&engine),
             serial_full_kv,
@@ -3032,6 +3033,7 @@ mod tests {
             "partial M=32 wide burst live KV bytes must match serial exactly"
         );
         assert!(burst_part.spec_stats.total_accepted >= 19);
+        assert_eq!(burst_part.decode_steps, serial_part.decode_steps);
 
         // 3. Disabled ngram control still matches serial greedy identically
         engine.use_ngram_lookup = false;

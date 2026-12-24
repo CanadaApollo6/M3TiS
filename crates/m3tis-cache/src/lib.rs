@@ -1152,7 +1152,25 @@ pub struct PoolStats {
     pub spec_hits: u64,
     pub spec_ready_early: u64,
     pub htod_bytes: u64,
+    /// Expert projection bytes uploaded from resident Tier-2 slots, excluding prewarm and disk staging.
+    pub ram_to_vram_bytes: u64,
     pub disk_bytes: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadSource {
+    RamHit,
+    ColdRead,
+    Prewarm,
+}
+
+impl PoolStats {
+    fn record_upload(&mut self, origin: UploadSource, bytes: usize) {
+        self.htod_bytes += bytes as u64;
+        if origin == UploadSource::RamHit {
+            self.ram_to_vram_bytes += bytes as u64;
+        }
+    }
 }
 
 const MAX_SPEC_INFLIGHT: usize = 8; // 8 experts * 3 projs = 24 SQEs
@@ -1207,66 +1225,56 @@ fn classify_cold_experts(
     (is_cold, cold_strides)
 }
 
-/// Optimal continuous-width cold-slab threshold selector for pruned `V4Mxfp4` packs.
-/// Picks the size threshold maximizing saved slot bytes across all compact live experts.
+struct MxSplit {
+    threshold: usize,
+    cold: [usize; 3],
+    count: usize,
+}
+
+/// A cutoff includes every expert of the same size. Its slot must fit each
+/// projection independently, even when their maxima come from different keys.
+fn mx_splits(strides: impl Iterator<Item = [usize; 3]>, hot: [usize; 3]) -> Vec<MxSplit> {
+    let mut sizes: Vec<_> = strides.filter(|w| w[0] > 0)
+        .map(|w| (w.iter().sum::<usize>(), w)).collect();
+    sizes.sort_unstable_by_key(|&(bytes, _)| bytes);
+    let mut splits = Vec::new();
+    let mut cold = [0; 3];
+    let mut count = 0;
+    for group in sizes.chunk_by(|a, b| a.0 == b.0) {
+        count += group.len();
+        if count == sizes.len() { break; }
+        for &(_, widths) in group {
+            cold = std::array::from_fn(|p| cold[p].max(widths[p]));
+        }
+        if cold == hot || (0..3).any(|p| cold[p] > hot[p]) { break; }
+        splits.push(MxSplit { threshold: group[0].0, cold, count });
+    }
+    splits
+}
+
+/// Without a traffic profile, maximize saved slot bytes over all live experts.
 fn classify_cold_experts_mxfp4(
-    strides: impl Iterator<Item = [usize; 3]>,
+    strides: impl Iterator<Item = [usize; 3]> + Clone,
     hot_strides: [usize; 3],
 ) -> (Vec<bool>, [usize; 3]) {
-    let all: Vec<[usize; 3]> = strides.collect();
     let hot_sum: usize = hot_strides.iter().sum();
-    let live_count = all.iter().filter(|w| w[0] > 0).count();
-    if live_count == 0 || hot_sum == 0 {
-        return (vec![false; all.len()], [0; 3]);
-    }
-    let mut distinct_sums: Vec<usize> = all
-        .iter()
-        .filter(|w| w[0] > 0)
-        .map(|w| w.iter().sum::<usize>())
-        .filter(|&s| s < hot_sum)
-        .collect();
-    distinct_sums.sort_unstable();
-    distinct_sums.dedup();
-    if distinct_sums.is_empty() {
-        return (vec![false; all.len()], [0; 3]);
-    }
-    let mut best_gain = 0u128;
-    let mut best_thresh = 0usize;
-    let mut best_cold = [0usize; 3];
-    for &thresh in &distinct_sums {
-        let mut count = 0usize;
-        let mut cmax = [0usize; 3];
-        for w in &all {
-            if w[0] > 0 && w.iter().sum::<usize>() <= thresh {
-                count += 1;
-                for p in 0..3 {
-                    cmax[p] = cmax[p].max(w[p]);
-                }
-            }
-        }
-        let csum: usize = cmax.iter().sum();
-        if count == 0
-            || count == live_count
-            || csum >= hot_sum
-            || (0..3).any(|p| cmax[p] > hot_strides[p])
-        {
-            continue;
-        }
-        let gain = (count as u128) * ((hot_sum - csum) as u128);
-        if gain > best_gain {
-            best_gain = gain;
-            best_thresh = thresh;
-            best_cold = cmax;
-        }
-    }
-    if best_gain == 0 {
-        return (vec![false; all.len()], [0; 3]);
-    }
-    let is_cold = all
-        .iter()
-        .map(|w| w[0] > 0 && w.iter().sum::<usize>() <= best_thresh)
-        .collect();
-    (is_cold, best_cold)
+    let best = mx_splits(strides.clone(), hot_strides).into_iter().max_by_key(|s| {
+        let saved = hot_sum - s.cold.iter().sum::<usize>();
+        (s.count as u128 * saved as u128, std::cmp::Reverse(s.threshold))
+    });
+    let threshold = best.as_ref().map_or(0, |s| s.threshold);
+    let mask = strides.map(|w| w[0] > 0 && w.iter().sum::<usize>() <= threshold).collect();
+    (mask, best.map_or([0; 3], |s| s.cold))
+}
+
+fn has_default_identity_ranks(catalog: &PackCatalog) -> bool {
+    catalog.entries.iter().enumerate().all(|(k, e)| {
+        e.is_pruned() || e.zipf_rank == 0 || e.zipf_rank == k as u32
+    })
+}
+
+fn is_native_mx(catalog: &PackCatalog) -> bool {
+    matches!(catalog.version, m3tis_format::PackVersion::V4Mxfp4 | m3tis_format::PackVersion::V5Mxfp8)
 }
 
 #[derive(Clone, Copy)]
@@ -1321,12 +1329,26 @@ fn ranked_experts(catalog: &PackCatalog, is_cold: &[bool], pin_first: bool) -> [
     // `m3tis pack` initializes `zipf_rank = key` (`0..N`) and synthetic fixtures use `0`.
     // Only treat `zipf_rank` as a real traffic ranking when it differs from both defaults;
     // otherwise pin the widest (highest-saliency REAP++) experts first to minimize RAM slab bytes.
-    let has_real_zipf = !catalog
-        .entries
-        .iter()
-        .enumerate()
-        .all(|(k, e)| e.zipf_rank == 0 || e.zipf_rank == k as u32);
+    let has_real_zipf = !has_default_identity_ranks(catalog);
     let mut groups = [Vec::new(), Vec::new()];
+    // Calibrated ranks are a dense permutation. Partition them in linear time
+    // while trying cutoffs. Older packs can have gaps or duplicate ranks.
+    if has_real_zipf && !pin_first {
+        let mut order = vec![usize::MAX; catalog.total_experts()];
+        let dense = catalog.entries.iter().enumerate().all(|(key, e)| {
+            if e.is_pruned() { return true; }
+            let Some(slot) = order.get_mut(e.zipf_rank as usize) else { return false };
+            if *slot != usize::MAX { return false; }
+            *slot = key;
+            true
+        });
+        if dense {
+            for key in order.into_iter().filter(|&k| k != usize::MAX) {
+                groups[usize::from(is_cold[key])].push(key);
+            }
+            return groups;
+        }
+    }
     for (k, entry) in catalog.entries.iter().enumerate() {
         if !entry.is_pruned() {
             groups[usize::from(is_cold[k])].push(k);
@@ -1430,6 +1452,29 @@ impl RamLayout {
         self.classes.iter().map(|c| c.cap * c.bytes()).sum()
     }
 
+    fn exact_classes(catalog: &PackCatalog, is_cold: &[bool]) -> Option<Self> {
+        let mut classes: Vec<RamClass> = Vec::new();
+        let mut bucket_of = vec![0; catalog.total_experts()];
+        for (key, e) in catalog.entries.iter().enumerate() {
+            if e.is_pruned() { continue; }
+            let strides = e.components.map(|c| c.aligned_len);
+            let cold = is_cold[key];
+            let index = classes.iter().position(|c| c.strides == strides && c.is_vram_cold == cold)
+                .unwrap_or(classes.len());
+            if index == MAX_RAM_BUCKETS { return None; }
+            if index == classes.len() {
+                classes.push(RamClass { strides, is_vram_cold: cold, live: 0, cap: 0 });
+            }
+            bucket_of[key] = index as u8;
+            classes[index].live += 1;
+            classes[index].cap += 1;
+        }
+        Some(Self {
+            classes, bucket_of, residency: RamResidency::Partial,
+            pruned: catalog.entries.iter().map(|e| e.is_pruned()).collect(),
+        })
+    }
+
     fn plan(
         catalog: &PackCatalog,
         is_cold: &[bool],
@@ -1438,7 +1483,7 @@ impl RamLayout {
         budget: usize,
         mode: SlotMode,
     ) -> io::Result<Self> {
-        let native = matches!(catalog.version, m3tis_format::PackVersion::V4Mxfp4 | m3tis_format::PackVersion::V5Mxfp8);
+        let native = is_native_mx(catalog);
         let mut distinct = Vec::new();
         if native {
             for e in catalog.entries.iter().filter(|e| !e.is_pruned()) {
@@ -1472,18 +1517,20 @@ impl RamLayout {
             });
         }
 
-        let mut limit = MAX_RAM_BUCKETS / 2;
-        let mut layout = classify_ram_buckets_dp(catalog, is_cold, limit);
-        if layout.slab_bytes() <= budget {
-            layout.residency = RamResidency::Resident { pins: [0, 0] };
-            return Ok(layout);
-        }
         let pins = [
             slots.vram.0.saturating_sub(32.max(PREWARM_BATCH_SLOTS)),
             slots.vram.1.saturating_sub(64.max(PREWARM_BATCH_SLOTS)),
         ];
-        if pins != [0, 0] && !matches!(mode, SlotMode::Bounded(_) | SlotMode::LayerLru(_)) {
-            let ranked = ranked_experts(catalog, is_cold, false);
+        let mut ranked = None;
+        let mut fits = |layout: &mut Self| {
+            if layout.slab_bytes() <= budget {
+                layout.residency = RamResidency::Resident { pins: [0, 0] };
+                return true;
+            }
+            if pins == [0, 0] || matches!(mode, SlotMode::Bounded(_) | SlotMode::LayerLru(_)) {
+                return false;
+            }
+            let ranked = ranked.get_or_insert_with(|| ranked_experts(catalog, is_cold, false));
             for (keys, count) in ranked.iter().zip(pins) {
                 for &key in &keys[..count] {
                     layout.classes[layout.bucket_of[key] as usize].cap -= 1;
@@ -1492,10 +1539,25 @@ impl RamLayout {
             for c in &mut layout.classes {
                 c.cap = c.cap.max(1); // One reusable upload slot even for a fully pinned class.
             }
-            if layout.slab_bytes() <= budget {
-                layout.residency = RamResidency::Resident { pins };
-                return Ok(layout);
+            if layout.slab_bytes() > budget {
+                return false;
             }
+            layout.residency = RamResidency::Resident { pins };
+            true
+        };
+
+        // A profiled cutoff may place almost every width on one side. Use spare
+        // buckets from the other side before accepting padding or disk misses.
+        if !has_default_identity_ranks(catalog)
+            && let Some(mut exact) = Self::exact_classes(catalog, is_cold)
+            && fits(&mut exact)
+        {
+            return Ok(exact);
+        }
+        let mut limit = MAX_RAM_BUCKETS / 2;
+        let mut layout = classify_ram_buckets_dp(catalog, is_cold, limit);
+        if fits(&mut layout) {
+            return Ok(layout);
         }
 
         // Tiny budgets can force fewer buckets. For non-bounded modes (`--ram-gib 0`),
@@ -2237,6 +2299,169 @@ fn budget_expert_slots(
     }
 }
 
+struct PoolLayout {
+    is_cold: Vec<bool>,
+    cold_strides: [usize; 3],
+    hot_by_layer: Vec<usize>,
+    cold_by_layer: Vec<usize>,
+    ahead_slots: usize,
+    slots: ExpertSlotBudget,
+    layout: RamLayout,
+}
+
+impl PoolLayout {
+    fn plan(catalog: &PackCatalog, vram: usize, ram: usize, mode: SlotMode) -> io::Result<Self> {
+        let strides = catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len));
+        let hot = catalog.max_strides;
+        if is_native_mx(catalog) && !has_default_identity_ranks(catalog) {
+            let hot_bytes = hot.iter().sum::<usize>();
+            let mut best = None;
+            for split in mx_splits(strides.clone(), hot) {
+                let mask = catalog.entries.iter()
+                    .map(|e| !e.is_pruned() && e.total_disk_bytes() <= split.threshold)
+                    .collect();
+                let Ok(plan) = Self::for_split(catalog, vram, ram, mode, mask, split.cold) else {
+                    continue;
+                };
+                let (vh, vc) = plan.slots.vram;
+                let vram_used = (vh + PF_STAGE_SLOTS) * hot_bytes
+                    + vc * split.cold.iter().sum::<usize>();
+                let slab = plan.layout.slab_bytes();
+                let ram_used = slab + (plan.ahead_slots + PF_STAGE_SLOTS) * hot_bytes;
+                if vram_used > vram || ram_used > ram { continue; }
+                let resident = matches!(plan.layout.residency, RamResidency::Resident { .. });
+                let score = (
+                    resident,
+                    plan.coverage(catalog),
+                    std::cmp::Reverse(slab),
+                    std::cmp::Reverse(vram_used),
+                );
+                if best.as_ref().is_none_or(|(old, _)| score > *old) {
+                    best = Some((score, plan));
+                }
+            }
+            if let Some((_, plan)) = best {
+                return Ok(plan);
+            }
+        }
+        // Preserve uniform layouts, default ranks and legacy minimum staging budgets.
+        let (is_cold, cold_strides) = if is_native_mx(catalog) {
+            classify_cold_experts_mxfp4(strides, hot)
+        } else {
+            classify_cold_experts(strides, hot)
+        };
+        Self::for_split(catalog, vram, ram, mode, is_cold, cold_strides)
+    }
+
+    fn coverage(&self, catalog: &PackCatalog) -> u128 {
+        // Score the actual permanent prefixes. Without permanent pins, use the
+        // prewarm prefixes (full host backing or a partial cache).
+        let counts = match self.layout.residency {
+            RamResidency::Resident { pins } if pins != [0, 0] => pins,
+            _ => [self.slots.vram.0, self.slots.vram.1],
+        };
+        let groups = ranked_experts(catalog, &self.is_cold, self.slots.pin_first);
+        groups.iter().zip(counts).flat_map(|(keys, n)| &keys[..n]).map(|&k| {
+            let e = &catalog.entries[k];
+            // Zipf alpha = 1, fixed point so identical sets always tie.
+            ((e.total_disk_bytes() as u128) << 64) / (u128::from(e.zipf_rank) + 1)
+        }).sum()
+    }
+
+    fn for_split(
+        catalog: &PackCatalog,
+        raw_vram_budget: usize,
+        raw_ram_budget: usize,
+        slot_mode: SlotMode,
+        is_cold: Vec<bool>,
+        cold_strides: [usize; 3],
+    ) -> io::Result<Self> {
+        let hot_strides = catalog.max_strides;
+        let hot_per_exp: usize = hot_strides.iter().sum();
+
+        let is_native_mx = is_native_mx(catalog);
+        let cold_per_exp = cold_strides.iter().sum();
+
+        let pf_stage_bytes = PF_STAGE_SLOTS * hot_per_exp;
+        let bounded = matches!(slot_mode, SlotMode::Bounded(_));
+        let vram_bytes_budget = if bounded {
+            bounded_slab_bytes(raw_vram_budget, hot_per_exp, cold_per_exp, "VRAM")?
+        } else if raw_vram_budget > pf_stage_bytes * 2 {
+            raw_vram_budget - pf_stage_bytes
+        } else {
+            raw_vram_budget
+        };
+        let ram_bytes_budget = if bounded {
+            bounded_slab_bytes(raw_ram_budget, hot_per_exp, cold_per_exp, "RAM")?
+        } else {
+            raw_ram_budget
+        };
+        let layer_lru = matches!(slot_mode, SlotMode::LayerLru(_));
+        let default_ahead_slots = if bounded || ram_bytes_budget < (4usize << 30) {
+            0
+        } else if layer_lru {
+            catalog.experts_per_layer
+        } else {
+            layer_stream::AHEAD_RING_SLOTS
+        };
+
+        let epl = catalog.experts_per_layer;
+        let mut cold_by_layer = vec![0usize; catalog.layers];
+        let mut hot_by_layer = vec![0usize; catalog.layers];
+        for (k, entry) in catalog.entries.iter().enumerate() {
+            if entry.is_pruned() {
+                continue;
+            }
+            let l = k / epl;
+            if is_cold[k] {
+                cold_by_layer[l] += 1;
+            } else {
+                hot_by_layer[l] += 1;
+            }
+        }
+        let budget_mode = if is_native_mx && matches!(slot_mode, SlotMode::LayerWide) {
+            SlotMode::ProportionalMxfp4
+        } else {
+            slot_mode
+        };
+        let plan_with = |ahead_slots: usize| -> io::Result<(ExpertSlotBudget, RamLayout)> {
+            // Layer LRU reserves one whole layer. Native MXFP4 also keeps its
+            // streaming buffers within the requested pinned host budget.
+            let staging_bytes = if is_native_mx {
+                ahead_slots * hot_per_exp + pf_stage_bytes
+            } else if layer_lru {
+                ahead_slots * hot_per_exp
+            } else {
+                0
+            };
+            let usable = ram_bytes_budget.saturating_sub(staging_bytes);
+            let slots = budget_expert_slots(
+                &hot_by_layer, &cold_by_layer, hot_per_exp, cold_per_exp,
+                vram_bytes_budget, usable, budget_mode,
+            );
+            let layout = RamLayout::plan(catalog, &is_cold, cold_strides, &slots, usable, budget_mode)?;
+            Ok((slots, layout))
+        };
+        // Skip allocating the 240-slot NVMe read-ahead ring when all native MX experts
+        // achieve persistent Resident VRAM+RAM coverage without it, reclaiming multi-GiB
+        // of pinned host RAM. Legacy layouts keep the streamer because ordinary demand
+        // can discard VRAM victims without writeback.
+        let (ahead_slots, slots, layout) = if is_native_mx && !bounded && !layer_lru && default_ahead_slots > 0 {
+            let (no_ahead_slots, no_ahead_layout) = plan_with(0)?;
+            if matches!(no_ahead_layout.residency, RamResidency::Resident { .. }) {
+                (0, no_ahead_slots, no_ahead_layout)
+            } else {
+                let (s, l) = plan_with(default_ahead_slots)?;
+                (default_ahead_slots, s, l)
+            }
+        } else {
+            let (s, l) = plan_with(default_ahead_slots)?;
+            (default_ahead_slots, s, l)
+        };
+        Ok(Self { is_cold, cold_strides, hot_by_layer, cold_by_layer, ahead_slots, slots, layout })
+    }
+}
+
 struct InflightSpec {
     tickets: [Option<Ticket>; MAX_SPEC_INFLIGHT],
     expected_lens: [usize; MAX_SPEC_INFLIGHT * 3],
@@ -2428,103 +2653,14 @@ impl TieredExpertPool {
 
         let total = catalog.total_experts();
         let hot_strides = catalog.max_strides;
-        let hot_per_exp: usize = hot_strides.iter().sum();
-
-        let is_native_mx = matches!(
-            catalog.version,
-            m3tis_format::PackVersion::V4Mxfp4 | m3tis_format::PackVersion::V5Mxfp8
-        );
-        let (is_cold, cold_strides) = if is_native_mx {
-            classify_cold_experts_mxfp4(
-                catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)),
-                hot_strides,
-            )
-        } else {
-            classify_cold_experts(
-                catalog.entries.iter().map(|e| e.components.map(|c| c.aligned_len)),
-                hot_strides,
-            )
-        };
-        let cold_per_exp = cold_strides.iter().sum();
-
-        let pf_stage_bytes = PF_STAGE_SLOTS * hot_per_exp;
-        let raw_vram_budget = (vram_gib * (1u64 << 30) as f64) as usize;
-        let raw_ram_budget = (ram_gib * (1u64 << 30) as f64) as usize;
-        let bounded = matches!(slot_mode, SlotMode::Bounded(_));
-        let vram_bytes_budget = if bounded {
-            bounded_slab_bytes(raw_vram_budget, hot_per_exp, cold_per_exp, "VRAM")?
-        } else if raw_vram_budget > pf_stage_bytes * 2 {
-            raw_vram_budget - pf_stage_bytes
-        } else {
-            raw_vram_budget
-        };
-        let ram_bytes_budget = if bounded {
-            bounded_slab_bytes(raw_ram_budget, hot_per_exp, cold_per_exp, "RAM")?
-        } else {
-            raw_ram_budget
-        };
-        let layer_lru = layer_decode_width.is_some();
-        let default_ahead_slots = if bounded || ram_bytes_budget < (4usize << 30) {
-            0
-        } else if layer_lru {
-            catalog.experts_per_layer
-        } else {
-            layer_stream::AHEAD_RING_SLOTS
-        };
-
         let epl = catalog.experts_per_layer;
-        let mut cold_by_layer = vec![0usize; catalog.layers];
-        let mut hot_by_layer = vec![0usize; catalog.layers];
-        for (k, entry) in catalog.entries.iter().enumerate() {
-            if entry.is_pruned() {
-                continue;
-            }
-            let l = k / epl;
-            if is_cold[k] {
-                cold_by_layer[l] += 1;
-            } else {
-                hot_by_layer[l] += 1;
-            }
-        }
-        let budget_mode = if is_native_mx && matches!(slot_mode, SlotMode::LayerWide) {
-            SlotMode::ProportionalMxfp4
-        } else {
-            slot_mode
-        };
-        let plan_with = |ahead_slots: usize| -> io::Result<(ExpertSlotBudget, RamLayout)> {
-            // Layer LRU reserves one whole layer. Native MXFP4 also keeps its
-            // streaming buffers within the requested pinned host budget.
-            let staging_bytes = if is_native_mx {
-                ahead_slots * hot_per_exp + pf_stage_bytes
-            } else if layer_lru {
-                ahead_slots * hot_per_exp
-            } else {
-                0
-            };
-            let usable = ram_bytes_budget.saturating_sub(staging_bytes);
-            let slots = budget_expert_slots(
-                &hot_by_layer, &cold_by_layer, hot_per_exp, cold_per_exp,
-                vram_bytes_budget, usable, budget_mode,
-            );
-            let layout = RamLayout::plan(&catalog, &is_cold, cold_strides, &slots, usable, budget_mode)?;
-            Ok((slots, layout))
-        };
-        // Skip allocating the 240-slot NVMe read-ahead ring when all native MX experts
-        // achieve persistent Resident VRAM+RAM coverage without it, reclaiming multi-GiB
-        // of pinned host RAM. Legacy layouts keep the streamer because ordinary demand
-        // can discard VRAM victims without writeback.
-        let (ahead_slots, slots, layout) = if is_native_mx && !bounded && !layer_lru && default_ahead_slots > 0 {
-            let (no_ahead_slots, no_ahead_layout) = plan_with(0)?;
-            if matches!(no_ahead_layout.residency, RamResidency::Resident { .. }) {
-                (0, no_ahead_slots, no_ahead_layout)
-            } else {
-                let (s, l) = plan_with(default_ahead_slots)?;
-                (default_ahead_slots, s, l)
-            }
-        } else {
-            let (s, l) = plan_with(default_ahead_slots)?;
-            (default_ahead_slots, s, l)
-        };
+        let layer_lru = layer_decode_width.is_some();
+        let PoolLayout {
+            is_cold, cold_strides, hot_by_layer, cold_by_layer, ahead_slots, slots, layout,
+        } = PoolLayout::plan(
+            &catalog, (vram_gib * (1u64 << 30) as f64) as usize,
+            (ram_gib * (1u64 << 30) as f64) as usize, slot_mode,
+        )?;
         let (vram_hot_slots, vram_cold_slots) = slots.vram;
         let pin_first = slots.pin_first;
         let keep_hot_in_ram = slots.keep_hot_in_ram && layout.residency == RamResidency::Legacy;
@@ -2891,7 +3027,7 @@ impl TieredExpertPool {
                     self.vram_cache.abort(target)?;
                     return Err(error);
                 }
-                self.record_htod(key, target.slot);
+                self.record_batch_htod(key, target.slot, UploadSource::RamHit);
                 promoted += 1;
             }
             if promoted > 0 {
@@ -3043,7 +3179,10 @@ impl TieredExpertPool {
             .filter(|&k| !self.catalog.entries[k].is_pruned())
             .collect();
         let loaded = keys.len();
-        self.demand_with_scales(stream, 0, n, &keys, scales)?;
+        let before = self.stats.ram_to_vram_bytes;
+        let upload = self.demand_with_scales(stream, 0, n, &keys, scales);
+        self.stats.ram_to_vram_bytes = before;
+        upload?;
         stream.synchronize()?;
         Ok(loaded)
     }
@@ -3830,7 +3969,7 @@ impl TieredExpertPool {
             if let Some(ram_slot) = self.ram_cache.peek(key) {
                 ready_hits += 1;
                 if let Some(vticket) = self.vram_cache.reserve(key, false)? {
-                    self.enqueue_htod(key, ram_slot, vticket.slot)?;
+                    self.enqueue_htod(key, ram_slot, vticket.slot, UploadSource::RamHit)?;
                     scales.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
                     self.vram_cache.publish(vticket)?;
                 }
@@ -3878,7 +4017,7 @@ impl TieredExpertPool {
             let key = self.cold_buf[i];
             if let Some(vticket) = self.vram_cache.reserve(key, false)? {
                 let ram_slot = self.ram_cache.peek(key).ok_or("expert not ready in RAM")?;
-                self.enqueue_htod(key, ram_slot, vticket.slot)?;
+                self.enqueue_htod(key, ram_slot, vticket.slot, UploadSource::ColdRead)?;
                 scales.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
                 self.vram_cache.publish(vticket)?;
             }
@@ -4021,14 +4160,17 @@ impl TieredExpertPool {
         self.demand_inner(compute_stream, layer_base, layer_experts, keys, Some(scales), &[])
     }
 
-    fn promote_demand(&mut self, source: usize, target: Ticket, scales: Option<&mut scales::Exl3ScaleBank>)
-        -> Result<(), Box<dyn std::error::Error>> {
+    fn promote_demand(
+        &mut self, source: usize, target: Ticket, scales: Option<&mut scales::Exl3ScaleBank>,
+        origin: UploadSource,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let key = target.key;
         let upload = if let Some(bank) = scales.filter(|_| self.vram_cache.hot.layer_lru.is_some()) {
             let copies = std::array::from_fn(|p| self.trellis_copy(key, source, target.slot, p));
-            bank.stage_expert(&self.copy_stream, key, target.slot, copies).map(|()| self.record_htod(key, target.slot))
+            bank.stage_expert(&self.copy_stream, key, target.slot, copies)
+                .map(|()| self.record_batch_htod(key, target.slot, origin))
         } else {
-            self.enqueue_htod(key, source, target.slot)
+            self.enqueue_htod(key, source, target.slot, origin)
         };
         // Reserving the target may have displaced an old map entry even if a
         // later upload fails. Rebuild the map before the next graph uses it.
@@ -4121,7 +4263,7 @@ impl TieredExpertPool {
                 if let Some(ram_slot) = self.ram_cache.peek(key) {
                     ready_hits += 1;
                     if let Some((vticket, _)) = self.ram_cache.reserve_upload(&mut self.vram_cache, key, false)? {
-                        self.promote_demand(ram_slot, vticket, scales.as_deref_mut())?;
+                        self.promote_demand(ram_slot, vticket, scales.as_deref_mut(), UploadSource::RamHit)?;
                     }
                 } else {
                     self.cold_buf.push(key);
@@ -4171,7 +4313,7 @@ impl TieredExpertPool {
                 let key = self.cold_buf[i];
                 if let Some((vticket, _)) = self.ram_cache.reserve_upload(&mut self.vram_cache, key, false)? {
                     let ram_slot = self.ram_cache.peek(key).ok_or("expert not ready in RAM")?;
-                    self.promote_demand(ram_slot, vticket, scales.as_deref_mut())?;
+                    self.promote_demand(ram_slot, vticket, scales.as_deref_mut(), UploadSource::ColdRead)?;
                 }
             }
 
@@ -4347,7 +4489,7 @@ impl TieredExpertPool {
         for &key in &cands[..n_cands] {
             if let Some(rslot) = self.ram_cache.peek(key) {
                 if let Some((vticket, _)) = self.ram_cache.reserve_upload(&mut self.vram_cache, key, true)? {
-                    self.enqueue_htod(key, rslot, vticket.slot)?;
+                    self.enqueue_htod(key, rslot, vticket.slot, UploadSource::RamHit)?;
                     if let Some(sb) = scales.as_deref_mut() {
                         sb.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
                     }
@@ -4394,7 +4536,7 @@ impl TieredExpertPool {
                 waited = true;
             }
             let Some(ticket) = self.vram_cache.reserve(key, true)? else { continue };
-            self.promote_demand(ram_slot, ticket, Some(&mut *scales))?;
+            self.promote_demand(ram_slot, ticket, Some(&mut *scales), UploadSource::RamHit)?;
             staged.push(key);
         }
         Ok(staged.len())
@@ -4730,6 +4872,7 @@ impl TieredExpertPool {
         // Only sync previous `pf_copy_done[buf]` on host if we must overwrite `pf_h_k2[buf]` (mixed-bitwidth)
         // or `pf_stage_ram[buf]` (NVMe prefill). Uniform Tier-2 RAM streaming is 100% async with ZERO host sync!
         let need_k2_upload = self.is_mixed || !from_tier2_ram;
+        let origin = if from_tier2_ram { UploadSource::RamHit } else { UploadSource::ColdRead };
         if need_k2_upload && self.pf_copy_armed[buf] {
             self.pf_copy_done[buf].synchronize()?;
             self.pf_copy_armed[buf] = false;
@@ -4755,7 +4898,7 @@ impl TieredExpertPool {
                 unsafe {
                     self.copy_stream.htod_async(dst, src, len)?;
                 }
-                self.stats.htod_bytes += len as u64;
+                self.stats.record_upload(origin, len);
                 if need_k2_upload {
                     self.pf_h_k2[buf][p].as_i32_mut()[i] = entry.components[p].k2 as i32;
                 }
@@ -4915,7 +5058,7 @@ impl TieredExpertPool {
                 unsafe {
                     self.copy_stream.htod_async(dst, src, len)?;
                 }
-                self.stats.htod_bytes += len as u64;
+                self.stats.record_upload(UploadSource::ColdRead, len);
                 self.pf_h_k2[buf][p].as_i32_mut()[i] = entry.components[p].k2 as i32;
             }
             if let Some(sb) = scales {
@@ -4989,7 +5132,7 @@ impl TieredExpertPool {
             if self.vram_cache.peek(key).is_some() { continue; }
             let source = self.ram_cache.peek(key).ok_or("missing RAM prewarm source")?;
             if let Some(t) = self.vram_cache.reserve(key, false)? {
-                self.enqueue_htod(key, source, t.slot)?;
+                self.enqueue_htod(key, source, t.slot, UploadSource::Prewarm)?;
                 if let Some(sb) = scales.as_deref_mut() {
                     sb.sync_slot_async(&self.copy_stream, key, t.slot)?;
                 }
@@ -5181,7 +5324,7 @@ impl TieredExpertPool {
             for &key in &ram_ready {
                 if let Some(rslot) = self.ram_cache.peek(key) {
                     if let Some(vticket) = self.vram_cache.reserve(key, false)? {
-                        self.enqueue_htod(key, rslot, vticket.slot)?;
+                        self.enqueue_htod(key, rslot, vticket.slot, UploadSource::RamHit)?;
                         scales.sync_slot_async(&self.copy_stream, key, vticket.slot)?;
                         self.vram_cache.publish(vticket)?;
                         promoted += 1;
@@ -5426,7 +5569,7 @@ impl TieredExpertPool {
                         pending_rticket = None;
                     }
                 }
-                self.enqueue_htod(k_in, src_rslot, vticket.slot)?;
+                self.enqueue_htod(k_in, src_rslot, vticket.slot, UploadSource::RamHit)?;
                 if self.k2_dirty {
                     for p in 0..3 {
                         unsafe {
@@ -5514,10 +5657,17 @@ impl TieredExpertPool {
         (self.vram_slabs[p].at(voff), src, self.catalog.entries[key].components[p].len)
     }
 
-    fn record_htod(&mut self, key: usize, vram_slot: usize) {
-        let entry = &self.catalog.entries[key];
-        for p in 0..3 {
-            if self.is_mixed {
+    fn record_batch_htod(&mut self, key: usize, vram_slot: usize, origin: UploadSource) {
+        for component in &self.catalog.entries[key].components {
+            self.stats.record_upload(origin, component.len);
+        }
+        self.update_slot_k2(key, vram_slot);
+    }
+
+    fn update_slot_k2(&mut self, key: usize, vram_slot: usize) {
+        if self.is_mixed {
+            let entry = &self.catalog.entries[key];
+            for p in 0..3 {
                 let want_k2 = entry.components[p].k2 as i32;
                 let cur_k2 = &mut self.h_k2[p].as_i32_mut()[vram_slot];
                 if *cur_k2 != want_k2 {
@@ -5525,16 +5675,18 @@ impl TieredExpertPool {
                     self.k2_dirty = true;
                 }
             }
-            self.stats.htod_bytes += entry.components[p].len as u64;
         }
     }
 
-    fn enqueue_htod(&mut self, key: usize, ram_slot: usize, vram_slot: usize) -> Result<(), m3tis_cuda::CudaError> {
+    fn enqueue_htod(
+        &mut self, key: usize, ram_slot: usize, vram_slot: usize, origin: UploadSource,
+    ) -> Result<(), m3tis_cuda::CudaError> {
         for p in 0..3 {
             let (dst, src, len) = self.trellis_copy(key, ram_slot, vram_slot, p);
             unsafe { self.copy_stream.htod_async(dst, src, len)?; }
+            self.stats.record_upload(origin, len);
         }
-        self.record_htod(key, vram_slot);
+        self.update_slot_k2(key, vram_slot);
         Ok(())
     }
 
@@ -5593,6 +5745,124 @@ mod tests {
             layers: entries.len().div_ceil(epl), experts_per_layer: epl, max_strides,
             file_bytes: offset, entries, pruned_provenance: None,
         }
+    }
+
+    #[test]
+    fn profiled_mxfp8_prefers_resident_over_higher_coverage_partial() {
+        let mut catalog = synthetic_mx([1, 2, 4].into_iter()
+            .flat_map(|w| std::iter::repeat_n([w * 4096; 3], 100)), 10);
+        catalog.version = m3tis_format::PackVersion::V5Mxfp8;
+        for e in &mut catalog.entries {
+            for c in &mut e.components { c.k2 = 16; }
+            // Medium, narrow, wide in descending popularity.
+            e.zipf_rank = match e.key {
+                0..100 => e.key + 100,
+                100..200 => e.key - 100,
+                _ => e.key,
+            } as u32;
+        }
+        let vram = (500 + PF_STAGE_SLOTS * 4) * 3 * 4096;
+        let ram = (480 + PF_STAGE_SLOTS * 4) * 3 * 4096;
+        let partial = PoolLayout::for_split(
+            &catalog, vram, ram, SlotMode::LayerWide,
+            (0..300).map(|k| k < 100).collect(), [4096; 3],
+        ).unwrap();
+        let chosen = PoolLayout::plan(&catalog, vram, ram, SlotMode::LayerWide).unwrap();
+        assert_eq!(partial.layout.residency, RamResidency::Partial);
+        assert!(partial.coverage(&catalog) > chosen.coverage(&catalog));
+        assert_eq!(chosen.cold_strides, [8192; 3]);
+        assert!(matches!(chosen.layout.residency, RamResidency::Resident { .. }));
+    }
+
+    #[test]
+    fn flash_422b_calibrated_split_preserves_residency_and_cuts_pcie() {
+        // 74 layers × 256 experts, 256 channels per unit. The rare full-width
+        // experts are unprofiled. Traffic otherwise correlates with width.
+        let histogram = [
+            (1, 80), (2, 4800), (3, 300), (4, 7550), (6, 250),
+            (8, 3152), (12, 600), (16, 700), (20, 1400), (28, 112),
+        ];
+        let unit = 136 * 1024;
+        let mut widths: Vec<_> = histogram.into_iter().flat_map(|(w, n)| std::iter::repeat_n(w, n)).collect();
+        let mut seed = 42u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as usize
+        };
+        for i in (1..widths.len()).rev() {
+            widths.swap(i, random() % (i + 1));
+        }
+        let mut catalog = synthetic_mx(widths.iter().map(|&w| [w * unit; 3]), 256);
+        assert_eq!(catalog.total_experts(), 18_944);
+        let mut order: Vec<_> = widths.iter().enumerate().map(|(key, &w)| {
+            let traffic = match w {
+                28 => 0,
+                20 => 44,
+                16 => 31,
+                12 => 24,
+                _ => 10 + w,
+            };
+            (std::cmp::Reverse(random() * traffic), std::cmp::Reverse(w), key)
+        }).collect();
+        order.sort_unstable();
+        let mut ranks = vec![0; widths.len()];
+        for (rank, &(_, _, key)) in order.iter().enumerate() {
+            ranks[key] = rank as u32;
+        }
+        let vram = (11.2 * GIB as f64) as usize;
+        let ram = 37 * GIB;
+        let stage = PF_STAGE_SLOTS * 28 * 3 * unit;
+        let plan = |cat: &PackCatalog| PoolLayout::plan(cat, vram, ram, SlotMode::LayerWide).unwrap();
+        // Estimate bytes per routed expert using a flatter distribution than
+        // the planner. Give Partial the benefit of every prewarmed VRAM slot.
+        let measure = |cat: &PackCatalog, p: &PoolLayout| {
+            let (vh, vc) = p.slots.vram;
+            let pins = match p.layout.residency {
+                RamResidency::Resident { pins } => pins,
+                _ => [vh, vc],
+            };
+            let ranked = ranked_experts(cat, &p.is_cold, false);
+            let mut bytes = 0.;
+            let mut mass = 0.;
+            for (keys, n) in ranked.iter().zip(pins) {
+                for (i, &key) in keys.iter().enumerate() {
+                    let weight = (1.0 + ranks[key] as f64).powf(-0.8);
+                    let size = cat.entries[key].total_disk_bytes();
+                    mass += weight;
+                    if i >= n {
+                        bytes += weight * size as f64;
+                    }
+                }
+            }
+            let cold: usize = p.cold_strides.iter().sum();
+            let allocated = vh * 28 * 3 * unit + vc * cold + stage;
+            let slab = p.layout.slab_bytes();
+            let host = slab + stage + p.ahead_slots * 28 * 3 * unit;
+            assert!(allocated <= vram && host <= ram);
+            bytes / mass
+        };
+        for (key, e) in catalog.entries.iter_mut().enumerate() {
+            e.zipf_rank = key as u32;
+        }
+        let original = plan(&catalog);
+        assert_eq!(original.cold_strides, [8 * unit; 3]);
+        assert!(matches!(original.layout.residency, RamResidency::Resident { .. }));
+        let widest = measure(&catalog, &original);
+        for (e, &rank) in catalog.entries.iter_mut().zip(&ranks) {
+            e.zipf_rank = rank;
+        }
+        let fixed = PoolLayout::for_split(
+            &catalog, vram, ram, SlotMode::LayerWide, original.is_cold, original.cold_strides,
+        ).unwrap();
+        assert_eq!(fixed.layout.residency, RamResidency::Partial);
+        let naive = measure(&catalog, &fixed);
+        let chosen = plan(&catalog);
+        let optimized = measure(&catalog, &chosen);
+        assert_eq!(chosen.cold_strides, [20 * unit; 3]);
+        assert!(matches!(chosen.layout.residency, RamResidency::Resident { .. }));
+        assert_eq!(chosen.ahead_slots, 0);
+        assert!(chosen.layout.slab_bytes() + stage < ram - GIB / 4);
+        assert!(optimized < widest * 0.8 && optimized < naive * 0.8);
     }
 
     #[test]

@@ -273,6 +273,13 @@ struct InferDone {
     post_stats: PoolStats,
 }
 
+impl InferDone {
+    fn htod_mb(&self) -> f64 {
+        self.post_stats.ram_to_vram_bytes
+            .saturating_sub(self.pre_stats.ram_to_vram_bytes) as f64 / 1e6
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlannedImageSpan {
     pub image_idx: usize,
@@ -3468,7 +3475,7 @@ fn handle_chat_completions(
         };
 
         let resp = format!(
-            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":{},\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}},\"m3tis_stats\":{{\"prefill_secs\":{:.3},\"prefill_tps\":{:.2},\"decode_tps\":{:.2},\"vram_hit_pct\":{:.1},\"tok_per_round\":{:.2},\"prefix_cached_tokens\":{},\"prefix_from_disk\":{},\"batch_size\":{},\"native_batched\":{}}}}}",
+            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":{},\"usage\":{{\"prompt_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens\":{},\"total_tokens\":{}}},\"m3tis_stats\":{{\"prefill_secs\":{:.3},\"prefill_tps\":{:.2},\"decode_tps\":{:.2},\"vram_hit_pct\":{:.1},\"htod_mb\":{},\"tok_per_round\":{:.2},\"prefix_cached_tokens\":{},\"prefix_from_disk\":{},\"batch_size\":{},\"native_batched\":{}}}}}",
             json_quote(&req_id),
             created,
             json_quote(&req_model),
@@ -3481,6 +3488,7 @@ fn handle_chat_completions(
             pf_tps,
             dec_tps,
             vhit_pct,
+            done.htod_mb(),
             tok_rd,
             done.prefix_cached_tokens,
             done.prefix_from_disk,
@@ -3933,14 +3941,15 @@ fn log_request_stats(req_id: &str, streamed: bool, done: &InferDone) {
     });
     let disk_tag = if done.prefix_from_disk { " disk" } else { "" };
     println!(
-        "[serve {req_id} stream={streamed}] prompt={} (cached={}{disk_tag} in {:.3}s, {:.1} tok/s) | gen={} ({:.2} tok/s){spec_info} | vram_hit={:.1}% disk_miss={dm} ({dgb:.2} GB)",
+        "[serve {req_id} stream={streamed}] prompt={} (cached={}{disk_tag} in {:.3}s, {:.1} tok/s) | gen={} ({:.2} tok/s){spec_info} | vram_hit={:.1}% htod={:.1} MB disk_miss={dm} ({dgb:.2} GB)",
         done.prompt_tokens,
         done.prefix_cached_tokens,
         done.prefill_secs,
         pf_tps,
         gen_toks,
         dec_tps,
-        vhit_pct
+        vhit_pct,
+        done.htod_mb(),
     );
 }
 
@@ -4039,6 +4048,7 @@ mod tests {
                 assert_eq!(stats.get_f64("prefill_secs"), Some(3.0));
                 assert_eq!(stats.get_f64("decode_tps"), Some(2.0));
                 assert_eq!(stats.get_f64("tok_per_round"), Some(2.5));
+                assert_eq!(stats.get_f64("htod_mb"), Some(2.5));
                 assert_eq!(stats.get_i64("prefix_cached_tokens"), Some(1));
             }
         }
@@ -4332,7 +4342,10 @@ mod tests {
             false
         }
         fn pool_stats(&self) -> PoolStats {
-            PoolStats::default()
+            PoolStats {
+                ram_to_vram_bytes: 10_000_000 + self.requests.len() as u64 * 1_250_000,
+                ..PoolStats::default()
+            }
         }
         fn expert_hits(&self) -> &[u64] {
             &[]
@@ -4922,14 +4935,19 @@ mod tests {
     fn standalone_and_coalesced_mixed_batch_report_identical_metrics() {
         let mut pf_delta = PoolStats::default();
         pf_delta.vram_hits = 120;
+        pf_delta.ram_to_vram_bytes = 1_200_000;
         let mut s_native = PoolStats::default();
         s_native.vram_hits = 120;
+        s_native.ram_to_vram_bytes = 1_200_000;
         let mut e_native = PoolStats::default();
         e_native.vram_hits = 170;
+        e_native.ram_to_vram_bytes = 1_700_000;
         let mut s_scalar = PoolStats::default();
         s_scalar.vram_hits = 170;
+        s_scalar.ram_to_vram_bytes = 1_700_000;
         let mut e_scalar = PoolStats::default();
         e_scalar.vram_hits = 200;
+        e_scalar.ram_to_vram_bytes = 2_000_000;
 
         let native_choice = BatchSeqResult {
             generated_tokens: vec![1],
@@ -5073,6 +5091,7 @@ mod tests {
                 assert_eq!(d.prefix_cached_tokens, 0);
                 assert!(d.native_batched);
                 assert_eq!(d.post_stats.vram_hits - d.pre_stats.vram_hits, 200);
+                assert_eq!(d.htod_mb(), 2.0);
                 assert_eq!(d.spec_stats.rounds, 2);
                 assert_eq!(d.spec_stats.total_accepted, 5);
             }

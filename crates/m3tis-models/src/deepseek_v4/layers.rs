@@ -1006,11 +1006,8 @@ impl Block<'_> {
                 let entry = &pool.catalog.entries[key];
                 let slot = pool.vram_cache.peek(key);
                 let ram = pool.ram_expert_ptrs(key);
-                if slot.is_none() {
-                    pool.stats.htod_bytes +=
-                        entry.components.iter().map(|p| p.len as u64).sum::<u64>()
-                }
-                let copy = |p: usize, dst: u64| -> Result<()> {
+                let mut uploaded = 0u64;
+                let mut copy = |p: usize, dst: u64| -> Result<()> {
                     let len = entry.components[p].len;
                     if let Some(slot) = slot {
                         let hot = pool.vram_hot_slots();
@@ -1021,6 +1018,7 @@ impl Block<'_> {
                         let src = ram.ok_or("missing expert after demand")?.0[p];
                         // Pinned entry stays leased until this stream is drained, before a later demand.
                         unsafe { s.htod_async(dst, src.cast(), len)? }
+                        uploaded += len as u64;
                     }
                     Ok(())
                 };
@@ -1043,6 +1041,8 @@ impl Block<'_> {
                     slots.push(j as i32);
                     inters.push(self.expert_inters[key]);
                 }
+                pool.stats.htod_bytes += uploaded;
+                pool.stats.ram_to_vram_bytes += uploaded;
                 // An eviction must never race a staging copy, including reads from pinned RAM.
                 s.synchronize()?;
                 pool.mark_compute_done(s)?;
@@ -1072,7 +1072,7 @@ impl Block<'_> {
         w: &Layer,
         entry: &m3tis_format::ExpertEntry,
         tmp: &mut Exl3Weight,
-        copy: impl Fn(usize, u64) -> Result<()>,
+        mut copy: impl FnMut(usize, u64) -> Result<()>,
         x: u64,
         weights: F32<'_>,
         reap: Option<(&mut ReapProfile, &[f32])>,

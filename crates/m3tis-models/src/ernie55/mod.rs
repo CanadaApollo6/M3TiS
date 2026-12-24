@@ -659,7 +659,6 @@ impl Ernie55Engine {
 
             let t = Instant::now();
             let rows = self.forward_decode_rows(&verify, Some(&proposal.cumulative))?;
-            result.decode_steps += 1;
             let greedy = req.temperature <= 0.0;
             let logits = &self.scratch.logits;
             let picks = if greedy {
@@ -677,6 +676,7 @@ impl Ernie55Engine {
             };
             let mut accepted = 0;
             let mut stopped = false;
+            let mut stopped_on_pushed = false;
             let mut replacement = None;
             for (row, &token) in proposal.tokens.iter().take(rows - 1).enumerate() {
                 let (keep, sampled) = if greedy {
@@ -691,9 +691,11 @@ impl Ernie55Engine {
                 }
                 let emitted_before = result.generated_tokens.len();
                 let continue_generation = emit(token, result, on_token);
-                accepted += result.generated_tokens.len() - emitted_before;
+                let pushed = result.generated_tokens.len() - emitted_before;
+                accepted += pushed;
                 if !continue_generation || result.generated_tokens.len() == limit {
                     stopped = true;
+                    stopped_on_pushed = pushed > 0;
                     break;
                 }
             }
@@ -710,6 +712,7 @@ impl Ernie55Engine {
 
             let t = Instant::now();
             let committed = accepted + 1;
+            result.decode_steps += committed - usize::from(stopped_on_pushed);
             if committed < rows {
                 if !self.state.try_rewind(pos + committed) {
                     return Err("ERNIE-5.5 could not retain the verified prefix".into());

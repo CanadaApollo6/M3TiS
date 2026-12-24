@@ -498,6 +498,7 @@ impl DeepseekV4Engine {
             } else {
                 vec![]
             };
+            // The anchor is consumed in both paths. Count only drafts reached before cancellation.
             result.decode_steps += 1;
             if !drafts.is_empty() {
                 let mut batch = vec![token];
@@ -533,6 +534,9 @@ impl DeepseekV4Engine {
                         // A cancelled stream cannot retain unreported speculative tokens.
                         self.state.reset(&self.stream)?;
                         break 'decode;
+                    }
+                    if result.generated_tokens.len() < req.max_tokens {
+                        result.decode_steps += 1;
                     }
                 }
             } else {
