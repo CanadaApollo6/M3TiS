@@ -11,7 +11,7 @@ mod exl3_blocks;
 mod export_hf;
 mod neurons;
 
-use crate::{parse_dense_exl3_mode, parse_weight_cache_opts, registry};
+use crate::{fit_ram_gib, parse_dense_exl3_mode, parse_weight_cache_opts, registry};
 use m3tis_cache::EvictionPolicy;
 use m3tis_cuda::CudaContext;
 use m3tis_format::reap::{ReapMetric, ReapPlanOpts, ReapProfile};
@@ -745,7 +745,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
         weight_cache_dir,
         weight_cache_max_gib,
         vram_gib: parsed.vram_gib,
-        ram_gib: parsed.ram_gib,
+        ram_gib: fit_ram_gib(Some(arch), parsed.ram_gib),
         max_ctx,
         max_chunk_rows: parsed.chunk_tokens.min(256).max(64),
         prefill_batch,
