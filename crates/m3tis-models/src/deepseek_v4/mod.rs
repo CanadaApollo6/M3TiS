@@ -54,6 +54,7 @@ pub struct DeepseekV4Engine {
     pool: TieredExpertPool,
     expert_inters: Vec<i32>,
     scratch: Scratch,
+    wave: Option<layers::WaveIo>,
     chunk_rows: usize,
     prefill_batch: usize,
     #[cfg(test)]
@@ -289,6 +290,7 @@ impl DeepseekV4Engine {
             &pool,
             &expert_inters,
         )?;
+        let wave = layers::WaveIo::new(ctx, &cfg, chunk_rows)?;
         let prefix_cache = PrefixCache::new(
             opts,
             &raw,
@@ -339,6 +341,7 @@ impl DeepseekV4Engine {
             pool,
             expert_inters,
             scratch,
+            wave,
             chunk_rows,
             prefill_batch,
             #[cfg(test)]

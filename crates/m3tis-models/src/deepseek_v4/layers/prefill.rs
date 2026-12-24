@@ -484,24 +484,27 @@ impl Block<'_> {
                         // Use the same warp reduction as streamed/resident MX.
                         // The grouped MMA path rounds differently, and its REAP
                         // statistics are computed before the BF16 output cast.
+                        let slots = view(&b.slots)?;
+                        let inters = view(&b.inters)?;
+                        let x = view(&b.x)?;
+                        let grouped = |weights, out| MxBatch::Grouped {
+                            staged,
+                            slots,
+                            inters,
+                            x,
+                            weights,
+                            out,
+                        };
                         if let Some(profile) = reap.as_deref_mut() {
-                            block.mx(
-                                pool,
-                                MxBatch::Prefill {
-                                    staged,
-                                    weights: None,
-                                    out: view(&b.y)?,
-                                },
-                            )?;
+                            block.mx(pool, grouped(None, view(&b.y)?))?;
                             block.observe(profile, key, &b.y, &routes.weights[range])?;
                         }
                         block.mx(
                             pool,
-                            MxBatch::Prefill {
-                                staged,
-                                weights: Some(weights),
-                                out: Bf16::new(&bufs.routed)?.slice(offset, n * c.h)?,
-                            },
+                            grouped(
+                                Some(weights),
+                                Bf16::new(&bufs.routed)?.slice(offset, n * c.h)?,
+                            ),
                         )?;
                     }
                 }

@@ -1,4 +1,6 @@
 mod prefill;
+mod wave;
+pub(super) use wave::WaveIo;
 
 use super::{config::ExpertKind, state::PartialGroup, weights::*, *};
 use crate::nemotron_h::weights::upload_slice;
@@ -802,6 +804,9 @@ impl Block<'_> {
         Ok(())
     }
     fn finish(&self) -> Result<()> {
+        self.finish_with_order(self.b.slot_order.ptr())
+    }
+    fn finish_with_order(&self, order: u64) -> Result<()> {
         // The upstream MoE accumulates per-expert BF16 outputs and the shared
         // branch in FP32. Rounding the partial routed sum changes the next mix.
         let b = self.b;
@@ -813,7 +818,7 @@ impl Block<'_> {
         self.k.reduce.reduce_sorted_slots_bf16(
             self.s,
             b.combined.ptr(),
-            b.slot_order.ptr(),
+            order,
             b.y.ptr(),
             self.rows,
             self.c.topk + 1,
@@ -830,8 +835,11 @@ enum MxBatch<'a> {
         row: usize,
         pick: usize,
     },
-    Prefill {
+    Grouped {
         staged: bool,
+        slots: I32<'a>,
+        inters: I32<'a>,
+        x: Bf16<'a>,
         weights: Option<F32<'a>>,
         out: Bf16<'a>,
     },
@@ -846,10 +854,15 @@ impl Block<'_> {
             MxBatch::Resident => (0, self.rows, c.topk, 0),
             MxBatch::Staged(row) => (row, 1, c.topk, 0),
             MxBatch::Calibrate { row, pick } => (row, 1, 1, pick),
-            MxBatch::Prefill { .. } => (0, self.rows, 1, 0),
+            MxBatch::Grouped { .. } => (0, self.rows, 1, 0),
         };
-        let slots = I32::new(&b.slots)?.slice(start, rows * k)?;
-        let inters = I32::new(&b.inters)?.slice(start, rows * k)?;
+        let (slots, inters) = match batch {
+            MxBatch::Grouped { slots, inters, .. } => (slots, inters),
+            _ => (
+                I32::new(&b.slots)?.slice(start, rows * k)?,
+                I32::new(&b.inters)?.slice(start, rows * k)?,
+            ),
+        };
         let ops = &self.k.ops;
         let kind = if c.pack_kind(&pool.catalog) == ExpertKind::Mxfp4 {
             Mx::Mxfp4
@@ -860,14 +873,14 @@ impl Block<'_> {
         let matrix = |p: usize, n: usize, k: usize| {
             let (slab, split) = if matches!(
                 batch,
-                MxBatch::Resident | MxBatch::Prefill { staged: false, .. }
+                MxBatch::Resident | MxBatch::Grouped { staged: false, .. }
             ) {
                 let (hot, cold) = pool.vram_hot_cold_slots();
                 (
                     pool.vram_slab(p),
                     (cold != 0).then(|| (hot, pool.cold_stride(p))),
                 )
-            } else if matches!(batch, MxBatch::Prefill { .. }) {
+            } else if matches!(batch, MxBatch::Grouped { .. }) {
                 (pool.pf_stage_vram(p), None)
             } else {
                 (&b.stage[p], None)
@@ -885,16 +898,21 @@ impl Block<'_> {
         let gate = matrix(0, i, h)?;
         let up = matrix(1, i, h)?;
         let down = matrix(2, h, i)?;
-        let x = Bf16::new(&b.x)?.slice(row * h, rows * h)?;
         let mid = view(&b.mid)?;
-        let (weights, out) = if let MxBatch::Prefill { weights, out, .. } = batch {
-            (weights, out)
-        } else if matches!(batch, MxBatch::Calibrate { .. }) {
-            (None, view(&b.route)?)
-        } else {
-            let weights = F32::new(&b.weights)?.slice(row * k, rows * k)?;
-            let out = Bf16::new(&b.combined)?.slice(row * k * h, rows * k * h)?;
-            (Some(weights), out)
+        let (x, weights, out) = match batch {
+            MxBatch::Grouped {
+                x, weights, out, ..
+            } => (x, weights, out),
+            _ => {
+                let x = Bf16::new(&b.x)?.slice(row * h, rows * h)?;
+                if matches!(batch, MxBatch::Calibrate { .. }) {
+                    (x, None, view(&b.route)?)
+                } else {
+                    let weights = F32::new(&b.weights)?.slice(row * k, rows * k)?;
+                    let out = Bf16::new(&b.combined)?.slice(row * k * h, rows * k * h)?;
+                    (x, Some(weights), out)
+                }
+            }
         };
         let gate_op = if kind == Mx::Mxfp4 {
             DeepseekV4Ops::mxfp4_moe_gate_up_swiglu
@@ -971,6 +989,7 @@ impl Block<'_> {
         }
         Ok((ids, weights))
     }
+    #[allow(clippy::too_many_arguments)]
     fn streamed(
         &self,
         l: usize,
@@ -979,7 +998,11 @@ impl Block<'_> {
         mut exl: Option<&mut Exl3Weight>,
         mut reap: Option<&mut ReapProfile>,
         traces: Option<&mut TraceFiles>,
+        wave: Option<&mut WaveIo>,
     ) -> Result<()> {
+        if let Some(io) = wave {
+            return self.exclusive_wave(l, pool, io);
+        }
         let b = self.b;
         let s = self.s;
         let c = self.c;
@@ -1336,6 +1359,11 @@ impl DeepseekV4Engine {
         let tile = self.init_tile(chunk, self.state.pos, spans)?;
         let (s, b, c, n) = (&self.stream, &self.scratch, &self.cfg, chunk.len());
         let reap_active = self.reap_active();
+        // Coverage scans the whole pack. No wave evicts or promotes between layers.
+        let mut wave = self
+            .wave
+            .as_mut()
+            .filter(|_| !self.all_resident && !reap_active && self.pool.all_experts_resident());
         let block = Block {
             expert_inters: &self.expert_inters,
             s,
@@ -1370,6 +1398,7 @@ impl DeepseekV4Engine {
                     tmp.as_deref_mut(),
                     self.reap_profile.as_mut(),
                     self.reap_traces.as_mut(),
+                    wave.as_deref_mut(),
                 )?
             } else {
                 for id in download::<i32>(s, &b.ids, n * c.topk)? {
@@ -1490,6 +1519,10 @@ impl dspark::Dspark {
         let h = c.h;
         let mut tmp = self.scratch.exl.take();
         let b = &self.scratch;
+        let mut wave = self
+            .wave
+            .as_mut()
+            .filter(|_| !self.resident && self.pool.all_experts_resident());
         let mut run = || -> Result<Vec<u16>> {
             let repeated: Vec<u16> = embed
                 .chunks_exact(h)
@@ -1537,7 +1570,15 @@ impl dspark::Dspark {
                 if self.resident && b.maps[l].is_some() {
                     block.resident(l, &self.pool)?;
                 } else {
-                    block.streamed(l, w, &mut self.pool, tmp.as_mut(), None, None)?;
+                    block.streamed(
+                        l,
+                        w,
+                        &mut self.pool,
+                        tmp.as_mut(),
+                        None,
+                        None,
+                        wave.as_deref_mut(),
+                    )?;
                 }
             }
             k.ops.mhc_pre_norm(

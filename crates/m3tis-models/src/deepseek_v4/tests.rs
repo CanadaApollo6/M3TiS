@@ -1364,6 +1364,116 @@ fn compare_calibration(
 
 #[test]
 #[ignore = "requires CUDA"]
+fn gpu_exclusive_wave_ragged_decode_and_verify() -> Result<()> {
+    let ctx = CudaContext::new(0)?;
+    let opts = LoadOptions {
+        max_chunk_rows: 4,
+        prefill_batch: 4,
+        ..ragged_options()
+    };
+    let bits = |values: Vec<f32>| {
+        assert!(values.iter().all(|x| x.is_finite()) && values.iter().any(|&x| x != 0.));
+        values.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    for fp4 in [true, false] {
+        let tmp = ragged_fixture(fp4, false)?;
+        let dir = &tmp.0;
+        let pack = dir.join("experts.m3tis");
+        // A uniform draft can be bounded to one slot. Keep the trunk ragged.
+        let draft = dir.join(weights::DSPARK_PACK_NAME);
+        fs::copy(
+            ragged_fixture(fp4, true)?.0.join(weights::DSPARK_PACK_NAME),
+            &draft,
+        )?;
+        let mut resident = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+        assert!(resident.all_resident && resident.dspark.as_ref().unwrap().resident);
+        assert_eq!(resident.chunk_rows, 4);
+        // Build a fully accepted verification batch, so rollback cannot hide
+        // a wrong four-row output behind a serial replay.
+        resident.cfg.eos_tokens.clear();
+        let serial = bits(resident.forward_logits(&[3])?);
+        let mut batch = vec![4];
+        for i in 0..3 {
+            resident.ingest(&batch[i..])?;
+            batch.push(argmax(&resident.last_logits_host()?));
+        }
+        resident.forward_logits(&[3])?;
+        assert_eq!(resident.verify_lookup(&batch)?, 3);
+        let verified = bits(resident.last_logits_host()?);
+        let draft_logits = bits(resident.draft_trace(8)?.1);
+        drop(resident);
+
+        let bounded = |path: &Path, cold: usize| -> Result<TieredExpertPool> {
+            let cat = PackCatalog::open(path)?;
+            let hot = cat.max_strides.iter().sum::<usize>();
+            let budget = (m3tis_cache::PF_STAGE_SLOTS + 1) * hot + cold;
+            Ok(TieredExpertPool::open_bounded(
+                &ctx,
+                path,
+                budget as f64 / GIB,
+                opts.ram_gib,
+                opts.ram_policy,
+                false,
+                1,
+            )?)
+        };
+        let mut engine = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+        engine.cfg.eos_tokens.clear();
+        // Both small experts and one large expert fit. One layer must mix tiers.
+        let small = engine.pool.catalog.entries[1].total_disk_bytes();
+        engine.pool = bounded(&pack, 2 * small)?;
+        engine.all_resident = false;
+        engine.pool.prewarm_vram_raw(&engine.stream, true, true)?;
+        assert_eq!(engine.pool.vram_hot_cold_slots(), (1, 2));
+        assert!(engine.pool.all_experts_resident());
+        let uploaded = engine.pool.catalog.max_strides.iter().sum::<usize>() as u64;
+        let d = engine.dspark.as_mut().unwrap();
+        d.pool = bounded(&draft, 0)?;
+        d.resident = false;
+        d.pool.prewarm_vram_raw(&engine.stream, true, true)?;
+        assert!(d.pool.all_experts_resident());
+
+        for exclusive in [true, false] {
+            if !exclusive {
+                // Same two-tier weights and routes, with the original per-pick staging.
+                assert!(engine.wave.take().is_some());
+                assert!(engine.dspark.as_mut().unwrap().wave.take().is_some());
+            }
+            for rows in [1, 4] {
+                engine.reset_pool_stats();
+                engine.pool.expert_hits.fill(0);
+                if rows == 1 {
+                    assert_eq!(bits(engine.forward_logits(&[3])?), serial);
+                } else {
+                    assert_eq!(engine.verify_lookup(&batch)?, 3);
+                    assert_eq!(bits(engine.last_logits_host()?), verified);
+                }
+                assert_eq!(engine.expert_hits(), [0, rows, rows, 0, rows, rows]);
+                let stats = engine.pool_stats();
+                assert_eq!((stats.disk_misses, stats.disk_bytes), (0, 0));
+                let accesses = if exclusive { 1 } else { rows };
+                assert_eq!(stats.vram_hits, 3 * accesses);
+                assert_eq!(stats.vram_misses, accesses);
+                assert_eq!(stats.ram_hits, accesses);
+                assert_eq!(stats.htod_bytes, stats.ram_to_vram_bytes);
+                assert!(stats.ram_to_vram_bytes > 0);
+                if exclusive {
+                    assert_eq!(stats.ram_to_vram_bytes, uploaded);
+                    assert!(engine.pool.vram_cache.current_keys().is_empty());
+                }
+            }
+            engine.dspark.as_mut().unwrap().pool.stats = PoolStats::default();
+            assert_eq!(bits(engine.draft_trace(8)?.1), draft_logits);
+            let stats = engine.dspark.as_ref().unwrap().pool.stats;
+            assert_eq!((stats.disk_misses, stats.disk_bytes), (0, 0));
+            assert_eq!(stats.ram_hits, if exclusive { 1 } else { 2 });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
 fn gpu_layer_major_ragged_cold_reads_and_recovery() -> Result<()> {
     let ctx = CudaContext::new(0)?;
     let tokens: Vec<i32> = (0..16).map(|i| (i * 29 + 7) % 128).collect();
