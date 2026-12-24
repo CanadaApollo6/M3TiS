@@ -422,7 +422,7 @@ fn fit_ram_gib(arch: Option<ModelArch>, requested: f64) -> f64 {
             | ModelArch::MuseGlimmer
             | ModelArch::NemotronH,
         ) => requested,
-        Some(ModelArch::Qwen4Exp) => glm53::fit_ram_gib(requested, qwen4_exp::HOST_RESERVE_GIB),
+        Some(ModelArch::Qwen4Exp | ModelArch::Qwen4Moe) => glm53::fit_ram_gib(requested, qwen4_exp::HOST_RESERVE_GIB),
         Some(_) => glm53::fit_ram_gib(requested, glm53::HOST_RESERVE_GIB),
     }
 }
