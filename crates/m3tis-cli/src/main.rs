@@ -410,6 +410,23 @@ fn parse_moe_routing_opts(
     Ok((moe_top_k, cal))
 }
 
+/// The RAM pool to load `arch` with. GLM fits its own, and the dense models have none.
+fn fit_ram_gib(arch: Option<ModelArch>, requested: f64) -> f64 {
+    use m3tis_models::{glm53, qwen4_exp};
+    match arch {
+        None
+        | Some(
+            ModelArch::Glm5Next
+            | ModelArch::Qwen3
+            | ModelArch::Qwen35Dense
+            | ModelArch::MuseGlimmer
+            | ModelArch::NemotronH,
+        ) => requested,
+        Some(ModelArch::Qwen4Exp) => glm53::fit_ram_gib(requested, qwen4_exp::HOST_RESERVE_GIB),
+        Some(_) => glm53::fit_ram_gib(requested, glm53::HOST_RESERVE_GIB),
+    }
+}
+
 fn parse_flag<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     for i in 0..args.len().saturating_sub(1) {
         if args[i] == name {
@@ -968,7 +985,10 @@ fn cpu_file_xor_checksum(path: &PathBuf, entry: &m3tis_format::ExpertEntry) -> R
 
 fn cmd_bench_pool(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(args.first().ok_or("missing <pack.m3tis>")?);
-    let ram_gib: f64 = parse_flag(args, "--ram-gib", 20.0);
+    let ram_gib = m3tis_models::glm53::fit_ram_gib(
+        parse_flag(args, "--ram-gib", 20.0),
+        m3tis_models::glm53::HOST_RESERVE_GIB,
+    );
     let vram_gib: f64 = parse_flag(args, "--vram-gib", 4.5);
     let rounds: usize = parse_flag(args, "--rounds", 20);
     let spec_p: usize = parse_flag(args, "--spec", 3);
@@ -1756,7 +1776,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ModelArch::Mistral5 => resolved.catalog.map_or(32.0, |entry| entry.default_ram_gib),
         _ => 10.0,
     };
-    let ram_gib: f64 = parse_flag(args, "--ram-gib", default_ram);
+    let ram_gib = fit_ram_gib(Some(arch), parse_flag(args, "--ram-gib", default_ram));
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
     let default_preset = if matches!(arch, ModelArch::Inkling2 | ModelArch::Ernie55 | ModelArch::DeepseekV4) {
         resolved.catalog.map_or("warp", |entry| entry.default_preset)
@@ -2778,6 +2798,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
             _ => cat.map_or(18.0, |c| c.default_ram_gib),
         },
     );
+    let ram_gib = fit_ram_gib(detected_arch, ram_gib);
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
     let max_ctx: usize = parse_flag(
         args,

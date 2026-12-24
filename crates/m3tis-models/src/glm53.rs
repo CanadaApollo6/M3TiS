@@ -1850,6 +1850,29 @@ pub(crate) fn read_mem_available_gib() -> Option<f64> {
     None
 }
 
+/// Host RAM kept free of the pinned expert pool: the embed and scale banks, the layer
+/// streamer's ring, and everything else running on the machine.
+pub const HOST_RESERVE_GIB: f64 = 16.2;
+
+/// The pinned RAM pool to open when `requested` GiB is asked for on this machine now.
+/// The pool cannot be swapped out, so one larger than free memory ends in an OOM kill.
+/// Every engine can run with no RAM pool, reading experts from disk instead.
+pub fn fit_ram_gib(requested: f64, reserve: f64) -> f64 {
+    let Some(available) = read_mem_available_gib() else { return requested };
+    let fitted = fit_ram_gib_to(requested, available, reserve);
+    // A default just sized from free memory can differ by a few MiB. That is not a cut.
+    if fitted + 0.1 < requested {
+        eprintln!(
+            "[load] RAM pool cut from {requested:.1} to {fitted:.1} GiB: {available:.1} GiB of host memory is available"
+        );
+    }
+    fitted
+}
+
+fn fit_ram_gib_to(requested: f64, available: f64, reserve: f64) -> f64 {
+    requested.min((available - reserve).max(0.))
+}
+
 impl Glm53Model {
     #[allow(clippy::too_many_arguments)]
     fn select_dsa(
@@ -9813,6 +9836,14 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn ram_pool_leaves_the_host_reserve() {
+        assert_eq!(fit_ram_gib_to(32., 50., 16.), 32.);
+        assert_eq!(fit_ram_gib_to(32., 40., 16.), 24.);
+        assert_eq!(fit_ram_gib_to(32., 5., 16.), 0.);
+        assert_eq!(fit_ram_gib_to(0., 5., 16.), 0.);
+    }
 
     struct TempFileGuard(PathBuf);
     impl Drop for TempFileGuard {
