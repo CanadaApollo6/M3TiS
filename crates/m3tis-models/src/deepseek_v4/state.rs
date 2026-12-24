@@ -1,8 +1,16 @@
 use super::{engram::NgramHashState, *};
 
+/// Longest verify batch that can be rolled back without a replay.
+const JOURNAL_ROWS: usize = 32;
+/// Bytes of one ring row.
+const RING_ROW: usize = 512 * 2;
+
 pub(super) struct PartialGroup {
     pub kv: DeviceBuf,
     pub score: DeviceBuf,
+    /// Projected kv and score rows of the last verify batch. A rollback rebuilds the group
+    /// from the accepted ones.
+    pub journal: Option<[DeviceBuf; 2]>,
 }
 pub(super) struct LayerState {
     pub ring: DeviceBuf,
@@ -22,6 +30,8 @@ pub(super) struct State {
     pub last_logits: DeviceBuf,
     pub vision_spans: Vec<VisionSpanKey>,
     pub draft: Option<dspark::DraftState>,
+    /// Longest verify batch the compressor journals hold. Zero when rollbacks replay.
+    pub journal_rows: usize,
     rollback: DeviceBuf,
 }
 impl State {
@@ -31,19 +41,27 @@ impl State {
         c: &DeepseekV4Config,
         max: usize,
         w: &Weights,
+        verify_rows: usize,
     ) -> Result<Self> {
+        // A longer batch than the window reuses ring slots within itself.
+        let journal_rows = verify_rows.min(JOURNAL_ROWS).min(c.window);
         let mut layers = vec![];
         for (l, &r) in c.ratios.iter().enumerate() {
             let owned = r > 0 && c.kv_owner[l] == l;
             let partial = |d: usize| -> Result<PartialGroup> {
-                let bytes = d * r * 4 * if r == 4 { 4 } else { 1 };
+                let halves = if r == 4 { 2 } else { 1 };
+                let row = d * halves * 4;
+                let rows = || ctx.alloc_device(journal_rows * row);
                 Ok(PartialGroup {
-                    kv: ctx.alloc_device(bytes)?,
-                    score: ctx.alloc_device(bytes)?,
+                    kv: ctx.alloc_device(halves * r * row)?,
+                    score: ctx.alloc_device(halves * r * row)?,
+                    journal: (journal_rows > 0)
+                        .then(|| Ok::<_, Box<dyn Error>>([rows()?, rows()?]))
+                        .transpose()?,
                 })
             };
             layers.push(LayerState {
-                ring: ctx.alloc_device(c.window * 512 * 2)?,
+                ring: ctx.alloc_device(c.window * RING_ROW)?,
                 compressed: owned
                     .then(|| ctx.alloc_device((max / r).max(1) * 512 * 2))
                     .transpose()?,
@@ -73,11 +91,10 @@ impl State {
                         .map(|p| p.kv.len() + p.score.len())
                         .sum::<usize>()
             })
-            .sum::<usize>()
-            + c.vocab * 4;
+            .sum::<usize>();
         let mut state = Self {
             rollback: ctx.alloc_device(mutable_bytes)?,
-
+            journal_rows,
             layers,
             rope,
             compressed_rope,
@@ -119,21 +136,43 @@ impl State {
         }
         Ok(())
     }
+    /// Save what a verify batch of `n` rows overwrites.
     // Compressed KV and index keys are append-only. Restoring the position hides
     // their speculative suffix. Only the rolling buffers need a physical copy.
-    pub fn checkpoint(&self, s: &Stream, c: &DeepseekV4Config, restore: bool) -> Result<()> {
+    pub fn save(&self, s: &Stream, n: usize) -> Result<()> {
+        self.copy_rolling(n, 0, |buf, saved, len| s.dtod_async(saved, buf, len))
+    }
+    /// Put the saved bytes back, except for the ring slots of the leading `keep` rows.
+    /// Every partial group returns to its state before the batch.
+    pub fn restore(&self, s: &Stream, n: usize, keep: usize) -> Result<()> {
+        debug_assert!(keep == 0 || n <= self.journal_rows);
+        self.copy_rolling(n, keep, |buf, saved, len| s.dtod_async(buf, saved, len))
+    }
+    fn copy_rolling(
+        &self,
+        n: usize,
+        keep: usize,
+        copy: impl Fn(u64, u64, usize) -> m3tis_cuda::Result<()>,
+    ) -> Result<()> {
         let mut offset = 0;
-        for (buf, len) in self.regions(c, 0) {
-            if len == 0 {
-                continue;
+        for l in &self.layers {
+            for (slot, count) in ring_spans(self.pos + keep, n - keep, l.ring.len() / RING_ROW) {
+                if count > 0 {
+                    let at = slot * RING_ROW;
+                    copy(
+                        l.ring.at(at),
+                        self.rollback.at(offset + at),
+                        count * RING_ROW,
+                    )?
+                }
             }
-            let saved = self.rollback.at(offset);
-            if restore {
-                s.dtod_async(buf.ptr(), saved, len)?
-            } else {
-                s.dtod_async(saved, buf.ptr(), len)?
+            offset += l.ring.len();
+            for p in l.pool.iter().chain(&l.index_pool) {
+                for buf in [&p.kv, &p.score] {
+                    copy(buf.ptr(), self.rollback.at(offset), buf.len())?;
+                    offset += buf.len();
+                }
             }
-            offset += len;
         }
         debug_assert_eq!(offset, self.rollback.len());
         Ok(())
@@ -155,6 +194,30 @@ impl State {
         }
         out.push((&self.last_logits, self.last_logits.len()));
         out
+    }
+}
+/// The slots of `rows` consecutive positions as (first, count) runs, split where the ring wraps.
+fn ring_spans(pos: usize, rows: usize, window: usize) -> [(usize, usize); 2] {
+    let rows = rows.min(window);
+    let first = pos % window;
+    let head = rows.min(window - first);
+    [(first, head), (0, rows - head)]
+}
+#[cfg(test)]
+#[test]
+fn ring_spans_cover_exactly_the_written_slots() {
+    for window in [1, 5, 8] {
+        for (pos, rows) in (0..20).flat_map(|p| (0..12).map(move |n| (p, n))) {
+            let mut want: Vec<_> = (pos..pos + rows).map(|p| p % window).collect();
+            want.sort_unstable();
+            want.dedup();
+            let mut got: Vec<_> = ring_spans(pos, rows, window)
+                .into_iter()
+                .flat_map(|(first, count)| first..first + count)
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "pos {pos} rows {rows} window {window}");
+        }
     }
 }
 const ROPE: usize = 64;

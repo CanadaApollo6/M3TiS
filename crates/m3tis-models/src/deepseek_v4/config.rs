@@ -326,6 +326,10 @@ impl DeepseekV4Config {
             compress_theta: positive(o, "compress_rope_theta")?,
         })
     }
+    /// Whether the target's `next` token confirms a draft. An EOS always ends the accepted run.
+    pub(super) fn accepts(&self, next: i32, draft: i32) -> bool {
+        next == draft && !self.eos_tokens.contains(&next)
+    }
     pub fn chat_template(&mut self, dir: &Path) -> Result<ChatTemplateKind> {
         if self.variant == Variant::V41 {
             return Ok(ChatTemplateKind::DeepseekV41);

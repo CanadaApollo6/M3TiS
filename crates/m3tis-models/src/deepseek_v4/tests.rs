@@ -387,8 +387,9 @@ impl RandomTensors {
 }
 
 /// Nonzero FP8 dense weights, wide enough for the batched-load kernels, over ragged MX experts.
-/// V4 uses the INTELLECT-4 layout, where `wo_a` is BF16. V4.1 stores it as FP8 and adds DSpark.
-fn dense_fixture(v41: bool, fp4: bool) -> Result<Fixture> {
+/// V4 uses the INTELLECT-4 layout, where `wo_a`, compressors and indexers are BF16. V4.1 stores
+/// them as FP8 and adds DSpark. `compressed` adds layers of every ratio, and Engram to V4.1.
+fn dense_fixture(v41: bool, fp4: bool, compressed: bool) -> Result<Fixture> {
     const H: usize = 1024;
     // From 1024 outputs on, linear_bf16 rounds a multi-row batch differently from one row.
     const VOCAB: usize = 2048;
@@ -430,6 +431,47 @@ fn dense_fixture(v41: bool, fp4: bool) -> Result<Fixture> {
     }"#
     .replace("MODEL", model)
     .replace("QUANT", quant);
+    let ratios: &[usize] = match (compressed, v41) {
+        (false, _) => &[0, 0],
+        (true, false) => &[0, 4, 128],
+        (true, true) => &[0, 2, 2, 1, 1],
+    };
+    let taps = if compressed { 2 } else { 1 };
+    let config = if compressed {
+        let sources = r#""kv_source_layer_ids":[1,3],"index_source_layer_ids":[1,3,4],
+            "candidate_source_layer_id":3,"candidate_topk_blocks":2,"candidate_block_size":8,
+            "engram_layer_ids":[1],"engram_num_embeddings":[64],"engram_max_ngram_size":4,
+            "engram_vocab_size":17,"engram_n_heads":1,"engram_head_dim":256,
+            "engram_compressed_vocab_size":128,"engram_pad_token_id":2"#;
+        let config = config
+            .replace(
+                "\"num_hidden_layers\":2",
+                &format!("\"num_hidden_layers\":{}", ratios.len()),
+            )
+            .replace("\"sliding_window\":8", "\"sliding_window\":16")
+            .replace(
+                "\"compress_ratios\":[0,0]",
+                &format!("\"compress_ratios\":{ratios:?}"),
+            )
+            .replace(
+                "\"max_position_embeddings\":128",
+                "\"max_position_embeddings\":192",
+            )
+            .replace(
+                "\"dspark_target_layer_ids\":[0]",
+                "\"dspark_target_layer_ids\":[2,4]",
+            );
+        if v41 {
+            config.replace(
+                r#""kv_source_layer_ids":[],"index_source_layer_ids":[]"#,
+                sources,
+            )
+        } else {
+            config
+        }
+    } else {
+        config
+    };
     fs::write(dir.join("config.json"), config)?;
 
     let mut t = RandomTensors {
@@ -441,21 +483,21 @@ fn dense_fixture(v41: bool, fp4: bool) -> Result<Fixture> {
     t.bf16("embed.weight", &[VOCAB, H], 0., 1.);
     t.bf16("head.weight", &[VOCAB, H], 0., unit);
     t.bf16("norm.weight", &[H], 1., 0.25);
-    let mut layers = vec![("layers.0", EXPERTS), ("layers.1", EXPERTS)];
+    let mut layers: Vec<_> = (0..ratios.len()).map(|l| format!("layers.{l}")).collect();
     if v41 {
-        t.fp8("mtp.0.main_proj", H, H, block);
+        t.fp8("mtp.0.main_proj", H, taps * H, block);
         t.bf16("mtp.0.main_norm.weight", &[H], 1., 0.25);
         t.bf16("mtp.0.norm.weight", &[H], 1., 0.25);
         t.bf16("mtp.0.markov_head.embed.weight", &[VOCAB, 64], 0., 0.1);
         t.bf16("mtp.0.markov_head.head.weight", &[VOCAB, 64], 0., 0.1);
         t.bf16("mtp.0.confidence_head.proj.weight", &[1, H + 64], 0., unit);
-        layers.push(("mtp.0", EXPERTS));
+        layers.push("mtp.0".into());
     } else {
         t.bf16("hc_head_fn", &[4, 4 * H], 0., 0.01);
         t.bf16("hc_head_base", &[4], 0., 0.5);
         t.bf16("hc_head_scale", &[1], 1., 0.);
     }
-    for (base, experts) in layers {
+    for base in layers {
         for tag in ["attn", "ffn"] {
             t.bf16(&format!("{base}.hc_{tag}_fn"), &[24, 4 * H], 0., 0.01);
             t.bf16(&format!("{base}.hc_{tag}_base"), &[24], 0., 0.5);
@@ -482,8 +524,55 @@ fn dense_fixture(v41: bool, fp4: bool) -> Result<Fixture> {
         t.bf16(&format!("{base}.attn.q_norm.weight"), &[1024], 1., 0.25);
         t.bf16(&format!("{base}.attn.kv_norm.weight"), &[512], 1., 0.25);
         t.bf16(&format!("{base}.attn.attn_sink"), &[2], 0., 1.);
-        t.bf16(&format!("{base}.ffn.gate.weight"), &[experts, H], 0., unit);
-        t.bf16(&format!("{base}.ffn.gate.bias"), &[experts], 0., 0.1);
+        t.bf16(&format!("{base}.ffn.gate.weight"), &[EXPERTS, H], 0., unit);
+        t.bf16(&format!("{base}.ffn.gate.bias"), &[EXPERTS], 0., 0.1);
+    }
+    // V4 compresses every sparse layer. V4.1 shares the caches of layers 1 and 3.
+    for (l, &r) in ratios.iter().enumerate().filter(|(_, r)| **r > 0) {
+        let dense = |t: &mut RandomTensors, name: &str, n: usize, k: usize| {
+            if v41 {
+                t.fp8(name, n, k, block);
+            } else {
+                t.bf16(&format!("{name}.weight"), &[n, k], 0., unit);
+            }
+        };
+        let compressor = |t: &mut RandomTensors, name: &str, d: usize| {
+            let n = if r == 4 { 2 * d } else { d };
+            dense(t, &format!("{name}.wkv"), n, H);
+            if r > 1 {
+                dense(t, &format!("{name}.wgate"), n, H);
+            }
+            if !v41 {
+                t.bf16(&format!("{name}.ape"), &[r, n], 0., 0.5);
+            }
+            t.bf16(&format!("{name}.norm.weight"), &[d], 1., 0.25);
+        };
+        let attn = format!("layers.{l}.attn");
+        let owner = !v41 || l % 2 == 1;
+        if owner {
+            compressor(&mut t, &format!("{attn}.compressor"), 512);
+        }
+        if r == 4 || (v41 && (owner || l == 4)) {
+            dense(&mut t, &format!("{attn}.indexer.wq_b"), 128 * 32, 1024);
+            dense(&mut t, &format!("{attn}.indexer.weights_proj"), 32, H);
+        }
+        if r == 4 {
+            compressor(&mut t, &format!("{attn}.indexer.compressor"), 128);
+        } else if v41 && owner {
+            dense(&mut t, &format!("{attn}.indexer.wk"), 128, 512);
+            t.bf16(&format!("{attn}.indexer.k_norm.weight"), &[128], 1., 0.25);
+        }
+    }
+    if v41 && compressed {
+        t.fp8("layers.1.engram.wkv", 5 * H, 3 * 256, block);
+        t.bf16("layers.1.engram.q_weight", &[4, H], 1., 0.25);
+        t.bf16("layers.1.engram.k_weight", &[4, H], 1., 0.25);
+        let rows = (0..64 * 256).map(|_| t.e4m3()).collect();
+        t.put("layers.1.engram.embed.weight", "F8_E4M3", &[64, 256], rows);
+        let scales = (0..64 * 8).map(|_| t.e8m0(1)).collect();
+        t.put("layers.1.engram.embed.scale", "F8_E8M0", &[64, 8], scales);
+        let map: Vec<_> = (0..VOCAB).map(|id| id % 128).collect();
+        fs::write(dir.join("dsv41_token_map.json"), format!("{map:?}"))?;
     }
     let header = format!("{{{}}}", t.headers.join(","));
     let mut st = (header.len() as u64).to_le_bytes().to_vec();
@@ -512,7 +601,9 @@ fn dense_fixture(v41: bool, fp4: bool) -> Result<Fixture> {
         fs::write(path, bytes)?;
         Ok::<_, Box<dyn std::error::Error>>(())
     };
-    let ragged: Vec<_> = (0..2 * EXPERTS).map(|i| [32, 64, 96, 128][i % 4]).collect();
+    let ragged: Vec<_> = (0..ratios.len() * EXPERTS)
+        .map(|i| [32, 64, 96, 128][i % 4])
+        .collect();
     pack("experts.m3tis", EXPERTS, &ragged)?;
     if v41 {
         pack(weights::DSPARK_PACK_NAME, EXPERTS, &[64; EXPERTS])?;
@@ -2223,7 +2314,7 @@ fn fast_paths_are_bit_identical(v41: bool) -> Result<()> {
     const ROWS: usize = 11;
     let prompt: Vec<i32> = (0..24).map(|i| 3 + 17 * (i % 9)).collect();
     for fp4 in [true, false] {
-        let tmp = dense_fixture(v41, fp4)?;
+        let tmp = dense_fixture(v41, fp4, false)?;
         let dir = &tmp.0;
         let pack = dir.join("experts.m3tis");
         let draft = dir.join(weights::DSPARK_PACK_NAME);
@@ -2390,4 +2481,273 @@ fn gpu_intellect_fast_paths_are_bit_identical() -> Result<()> {
 #[ignore = "requires CUDA"]
 fn gpu_v41_fast_paths_are_bit_identical() -> Result<()> {
     fast_paths_are_bit_identical(true)
+}
+
+/// Roll back a verify batch in place for every accepted length and compare the whole visible
+/// state, bit for bit, with an engine that ran only the accepted rows from the same checkpoint.
+/// That engine's compressed suffix is NaN, so a later read past the position cannot go unnoticed.
+fn partial_accept_matches_accepted_rows(v41: bool) -> Result<()> {
+    // More rows than one FP8, BF16 or head launch takes, and fewer than the window of 16.
+    const ROWS: usize = 12;
+    // SAFETY: GPU tests run alone with --test-threads=1. The default is 512 MiB per engine.
+    unsafe { std::env::set_var("M3TIS_ENGRAM_CACHE_MB", "1") };
+    let ctx = CudaContext::new(0)?;
+    let prompt: Vec<i32> = (0..128).map(|i| 3 + (7 * i * i + 13 * i) % 2000).collect();
+    for (fp4, exclusive) in [(true, true), (false, false)] {
+        let tmp = dense_fixture(v41, fp4, true)?;
+        let dir = &tmp.0;
+        let pack = dir.join("experts.m3tis");
+        let opts = LoadOptions {
+            max_ctx: 176,
+            max_chunk_rows: ROWS,
+            prefill_batch: ROWS,
+            pack_dense_q4: true,
+            prefix_cache_slots: 2,
+            prefix_cache_dir: Some(dir.join("cache")),
+            prefix_cache_max_gib: 0.1,
+            vram_gib: Some(0.1),
+            ram_gib: 0.1,
+            ..ragged_options()
+        };
+        let load = |no_replay: &str| -> Result<DeepseekV4Engine> {
+            let mut e = DeepseekV4Engine::load_with_settings(&ctx, dir, &pack, &opts, |k| {
+                (k == "M3TIS_DS4_NO_REPLAY").then(|| no_replay.into())
+            })?;
+            e.cfg.eos_tokens.clear();
+            assert_eq!(e.has_drafter(), v41);
+            assert_eq!(e.state.hash.is_some() && e.weights.store.is_some(), v41);
+            assert_eq!(
+                matches!(e.weights.layers[0].oa, weights::GroupedWoA::Fp8(_)),
+                v41
+            );
+            assert_eq!(
+                e.state.journal_rows,
+                if no_replay == "0" { 0 } else { ROWS }
+            );
+            assert!(e.all_resident && e.graphs_enabled);
+            if exclusive {
+                let small = e.pool.catalog.entries[0].total_disk_bytes();
+                e.pool = bounded_ragged_pool(&ctx, &pack, &opts, 8 * small)?;
+                e.all_resident = false;
+                e.pool.prewarm_vram_raw(&e.stream, true, true)?;
+                assert!(e.pool.all_experts_resident());
+            }
+            Ok(e)
+        };
+        let (mut a, mut b, mut legacy) = (load("1")?, load("1")?, load("0")?);
+        let layers = a.cfg.layers;
+        let journal: usize = a
+            .state
+            .layers
+            .iter()
+            .flat_map(|l| l.pool.iter().chain(&l.index_pool))
+            .flat_map(|p| p.journal.iter().flatten())
+            .map(DeviceBuf::len)
+            .sum();
+        // Two buffers of FP32 rows per pool: 1024 + 256 wide at ratio 4, 512 at 128 and 2.
+        assert_eq!(
+            journal,
+            2 * 4 * ROWS * if v41 { 512 } else { 1024 + 256 + 512 }
+        );
+
+        // The restarts leave old entries behind the position. Poison what the oracle can see of them.
+        let poison = |e: &DeepseekV4Engine| -> Result<()> {
+            for (l, &r) in e.state.layers.iter().zip(&e.cfg.ratios) {
+                for (buf, width) in [(&l.compressed, 1024), (&l.keys, 256)] {
+                    if let Some(buf) = buf {
+                        let live = e.state.pos / r * width;
+                        let words = (buf.len() - live) / 4;
+                        e.stream
+                            .memset_d32_async(buf.at(live), 0x7fc0_7fc0, words)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        let same = |a: &mut DeepseekV4Engine, b: &mut DeepseekV4Engine, anchor| -> Result<()> {
+            compare_prefill_state(b, a)?;
+            if v41 {
+                assert_eq!(b.draft_trace(anchor)?, a.draft_trace(anchor)?);
+            }
+            Ok(())
+        };
+        let (mut partial, mut states, mut decoded, mut flips) = (0, 0, 0, 0);
+        // The ring wraps from 8 on. A batch at 121 or 127 closes the first ratio-128 group.
+        for pos in [2, 8, 13, 121, 127] {
+            let prefix = &prompt[..pos];
+            let mut serial = vec![argmax(&b.forward_logits(prefix)?)];
+            for i in 0..45 {
+                b.ingest(&serial[i..])?;
+                serial.push(argmax(&b.last_logits_host()?));
+            }
+            for (rows, matched) in [3, ROWS]
+                .into_iter()
+                .flat_map(|n| (0..n).map(move |m| (n, m)))
+            {
+                let reject = |from: usize, rows: usize, matched: usize| {
+                    let mut batch = serial[from..from + rows].to_vec();
+                    if let Some(draft) = batch.get_mut(matched + 1) {
+                        *draft ^= 1;
+                    }
+                    batch
+                };
+                let batch = reject(0, rows, matched);
+                let accepted = &serial[..=matched];
+                let next = serial[matched + 1];
+                let correction = (matched + 1 < rows).then_some(next);
+
+                a.forward_logits(prefix)?;
+                let start = a.layer_dispatches;
+                assert_eq!(a.verify_batch(&batch, None)?, (matched, correction));
+                assert_eq!(a.layer_dispatches - start, layers, "replayed layers");
+                partial += usize::from(correction.is_some());
+
+                // Oracle 1: a fully accepted batch of only these rows.
+                b.forward_logits(prefix)?;
+                poison(&b)?;
+                if matched == 0 {
+                    b.ingest(accepted)?;
+                } else {
+                    assert_eq!(b.verify_lookup(accepted)?, matched);
+                }
+                same(&mut a, &mut b, next)?;
+                // Oracle 2: serial decode of the same rows.
+                b.forward_logits(prefix)?;
+                poison(&b)?;
+                for i in 0..=matched {
+                    b.ingest(&accepted[i..=i])?;
+                }
+                same(&mut a, &mut b, next)?;
+                states += 2;
+
+                if matched == 2 {
+                    // Restore the rolled-back state from RAM, and from disk in the other engine.
+                    let tokens = a.state.prefix_tokens.clone();
+                    a.prefix_cache
+                        .save(&a.stream, &a.cfg, &a.state, Default::default())?;
+                    a.forward_logits(&prompt[40..60])?;
+                    poison(&a)?;
+                    let hit = a.prepare(&tokens)?;
+                    assert_eq!((hit.tokens, hit.disk), (tokens.len(), false));
+                    same(&mut a, &mut b, next)?;
+                    // A store indexes the files it finds when it opens.
+                    b.prefix_cache = PrefixCache::new(
+                        &opts,
+                        &fs::read(dir.join("config.json"))?,
+                        &b.weights,
+                        &pack,
+                        &fs::metadata(&pack)?,
+                        &b.pool,
+                        None,
+                        b.dspark.as_ref(),
+                        dir,
+                    );
+                    b.forward_logits(&prompt[40..60])?;
+                    poison(&b)?;
+                    let hit = b.prepare(&tokens)?;
+                    assert_eq!((hit.tokens, hit.disk), (tokens.len(), true));
+                    same(&mut a, &mut b, next)?;
+                    states += 2;
+                }
+
+                // Chain 19 more tokens of decode and verify rounds against serial decode.
+                let mut at = matched + 1;
+                for (rows, matched) in [(1, 0), (5, 2), (8, 0), (1, 0), (12, 9), (3, 1), (1, 0)] {
+                    if rows == 1 {
+                        a.ingest(&serial[at..=at])?;
+                    } else {
+                        let start = a.layer_dispatches;
+                        assert_eq!(a.verify_lookup(&reject(at, rows, matched))?, matched);
+                        assert_eq!(a.layer_dispatches - start, layers, "replayed layers");
+                        partial += usize::from(matched + 1 < rows);
+                    }
+                    for i in at..=at + matched {
+                        b.ingest(&serial[i..=i])?;
+                    }
+                    at += matched + 1;
+                    decoded += matched + 1;
+                    same(&mut a, &mut b, serial[at])?;
+                    states += 1;
+                }
+                assert_eq!(a.graphs.iter().flatten().count(), layers);
+
+                // The switch brings back the replay, which runs like any other forward.
+                legacy.forward_logits(prefix)?;
+                let start = legacy.layer_dispatches;
+                let (kept, token) = legacy.verify_batch(&batch, None)?;
+                let passes = 1 + usize::from(kept + 1 < rows);
+                assert_eq!(legacy.layer_dispatches - start, passes * layers);
+                b.forward_logits(prefix)?;
+                b.ingest(&batch[..=kept])?;
+                if v41 {
+                    assert_eq!((kept, token), (matched, correction));
+                } else if let Some(token) = token {
+                    // This path rounds wide BF16 outputs like prefill, which can flip a near-tie
+                    // of serial decode. A plain forward of the same rows must flip it too.
+                    assert_eq!(token, argmax(&b.last_logits_host()?));
+                    flips += usize::from((kept, token) != (matched, next));
+                }
+                same(&mut legacy, &mut b, next)?;
+            }
+            // An EOS prediction ends the accepted run even if the draft guessed it.
+            a.forward_logits(prefix)?;
+            a.cfg.eos_tokens = vec![serial[3]];
+            let expected = serial.iter().position(|t| *t == serial[3]).unwrap().max(1) - 1;
+            let result = a.verify_batch(&serial[..ROWS], None)?;
+            a.cfg.eos_tokens.clear();
+            assert_eq!(result, (expected, Some(serial[expected + 1])));
+            b.forward_logits(prefix)?;
+            for i in 0..=expected {
+                b.ingest(&serial[i..=i])?;
+            }
+            same(&mut a, &mut b, serial[3])?;
+            states += 1;
+        }
+        // Drafting must not change a token of a greedy or a sampled generation.
+        for temperature in [0., 0.8] {
+            let run = |e: &mut DeepseekV4Engine, max_drafts| -> Result<_> {
+                let req = GenerateRequest {
+                    prompt_tokens: &prompt[..100],
+                    vision_spans: &[],
+                    max_tokens: 48,
+                    max_drafts,
+                    conf_threshold: 0.,
+                    temperature,
+                    top_p: 0.95,
+                    min_p: 0.,
+                    seed: 7,
+                    fwd_opts: Default::default(),
+                };
+                let result = e.generate_stream(&req, &mut |_| true)?;
+                let stats = &result.spec_stats;
+                assert!(!v41 || max_drafts == 0 || stats.total_accepted < stats.total_drafted);
+                Ok(result.generated_tokens)
+            };
+            let plain = run(&mut b, 0)?;
+            assert_eq!(plain.len(), 48);
+            assert_eq!(run(&mut a, 4)?, plain);
+            if v41 {
+                // Its BF16 widths round alike for any row count, so a replay matches as well.
+                assert_eq!(run(&mut legacy, 4)?, plain);
+            }
+        }
+        eprintln!(
+            "v41={v41} fp4={fp4} exclusive={exclusive}: {partial} partial accepts without a replay, \
+             {states} bit-equal states, {decoded} chained tokens, journal {journal} bytes, \
+             {flips} near-ties flipped by the legacy path"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn gpu_intellect_partial_accept_matches_accepted_rows() -> Result<()> {
+    partial_accept_matches_accepted_rows(false)
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn gpu_v41_partial_accept_matches_accepted_rows() -> Result<()> {
+    partial_accept_matches_accepted_rows(true)
 }

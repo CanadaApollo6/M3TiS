@@ -262,6 +262,7 @@ impl DeepseekV4Engine {
             rows,
             k: &self.kernels,
             expert_inters: &self.expert_inters,
+            journal: false,
         };
         let mut ids = Vec::with_capacity(batch.len() * c.topk);
         let mut weights = Vec::with_capacity(batch.len() * c.topk);

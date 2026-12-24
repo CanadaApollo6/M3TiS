@@ -339,6 +339,28 @@ pub struct Compression<'a> {
     pub score_state: F32<'a>,
     pub ratio: u32,
 }
+impl<'a> Compression<'a> {
+    /// The kv, score, ape, pos and two state arguments shared by both kernels, and the row width.
+    fn args(self, pos: I32<'a>, rows: u32, d: u32) -> Result<([Arg<'a>; 6], u32)> {
+        let r = self.ratio;
+        ensure(
+            matches!((r, d), (2, 512) | (4, 512 | 128) | (128, 512))
+                && self.ape.is_some() == (r != 2),
+            "invalid compressor geometry",
+        )?;
+        let halves = if r == 4 { 2 } else { 1 };
+        let w = halves * d;
+        let args = [
+            self.kv.read([rows, w])?,
+            self.score.read([rows, w])?,
+            optional(self.ape, [r, w])?,
+            pos.read([rows])?,
+            self.kv_state.write([halves * r, w])?,
+            self.score_state.write([halves * r, w])?,
+        ];
+        Ok((args, w))
+    }
+}
 #[derive(Clone, Copy)]
 pub enum Window<'a> {
     /// The updated ring, for a single decode row.
@@ -973,18 +995,8 @@ impl DeepseekV4Ops {
     ) -> Result<()> {
         check_eps(eps)?;
         let r = p.ratio;
-        ensure(
-            matches!((r, d), (2, 512) | (4, 512 | 128) | (128, 512)) && p.ape.is_some() == (r != 2),
-            "invalid compressor geometry",
-        )?;
-        let coff = if r == 4 { 2 } else { 1 };
-        let w = coff * d;
-        let a = p.kv.read([rows, w])?;
-        let b = p.score.read([rows, w])?;
-        let ape = optional(p.ape, [r, w])?;
-        let pos = pos.read([rows])?;
-        let state = p.kv_state.write([coff * r, w])?;
-        let scores = p.score_state.write([coff * r, w])?;
+        let (rows_and_state, w) = p.args(pos, rows, d)?;
+        let [a, b, ape, pos, state, scores] = rows_and_state;
         let count = rows.div_ceil(r);
         let pool = prepare!(
             self.compress_pool,
@@ -1003,7 +1015,32 @@ impl DeepseekV4Ops {
             r,
             eps
         )?;
-        let save = prepare!(
+        let save = self.prepare_state(s, rows_and_state, rows, r, w)?;
+        pool.enqueue()?;
+        save.enqueue()
+    }
+    /// The state update of [`Self::compress_pool`] alone. It rebuilds the groups after a rollback
+    /// from the projected rows that stay, without storing their latents again.
+    pub fn compress_state(
+        &self,
+        s: &Stream,
+        p: Compression,
+        pos: I32,
+        rows: u32,
+        d: u32,
+    ) -> Result<()> {
+        let (args, w) = p.args(pos, rows, d)?;
+        self.prepare_state(s, args, rows, p.ratio, w)?.enqueue()
+    }
+    fn prepare_state<'a>(
+        &'a self,
+        s: &'a Stream,
+        [a, b, ape, pos, state, scores]: [Arg<'_>; 6],
+        rows: u32,
+        r: u32,
+        w: u32,
+    ) -> Result<Launch<'a, 9>> {
+        prepare!(
             self.compress_state,
             s,
             (r, w.div_ceil(256), 1),
@@ -1017,9 +1054,7 @@ impl DeepseekV4Ops {
             rows,
             r,
             w
-        )?;
-        pool.enqueue()?;
-        save.enqueue()
+        )
     }
     pub fn compress_store_kv(
         &self,

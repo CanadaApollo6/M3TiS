@@ -980,11 +980,11 @@ impl NgramHashState {
         token_mask: Option<&[bool]>,
         out: &mut [u32],
     ) -> Result<()> {
-        let layout = &self.tables.layout;
+        let tables = Arc::clone(&self.tables);
+        let layout = &tables.layout;
         let n_layers = layout.n_layers();
         let n_heads = layout.n_heads;
         let max_ngram = layout.max_ngram_size;
-        let max_tail = max_ngram - 1;
         let n_hash_cols = layout.n_hash_cols();
         let token_stride = n_layers * n_hash_cols;
 
@@ -1068,15 +1068,24 @@ impl NgramHashState {
                 }
             }
 
-            if max_tail > 0 {
-                if self.tail.len() == max_tail {
-                    self.tail.remove(0);
-                }
-                self.tail.push(compressed);
-            }
-            self.pos += 1;
+            self.shift(compressed);
         }
         Ok(())
+    }
+
+    fn shift(&mut self, compressed: i32) {
+        if self.tail.len() == self.tables.layout.max_ngram_size - 1 {
+            self.tail.remove(0);
+        }
+        self.tail.push(compressed);
+        self.pos += 1;
+    }
+
+    /// Move past text tokens that were hashed before a rollback, without hashing them again.
+    pub(super) fn advance(&mut self, input_ids: &[i32]) {
+        for &tid in input_ids {
+            self.shift(self.tables.token_map[tid as usize]);
+        }
     }
 
     /// Single-token convenience helper writing `[n_layers, n_hash_cols]` row IDs into `out`.

@@ -63,6 +63,9 @@ pub struct DeepseekV4Engine {
     prefill_batch: usize,
     #[cfg(test)]
     layer_major_batches: Vec<usize>,
+    /// Target layers run by [`Self::chunk`], including replays.
+    #[cfg(test)]
+    layer_dispatches: usize,
     prefix_cache: PrefixCache,
     summary: LoadSummary,
     reap_profile: Option<ReapProfile>,
@@ -133,11 +136,13 @@ impl DeepseekV4Engine {
         setting: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
         let start = Instant::now();
-        // Each switch restores the previous path. None of them changes an output bit.
+        // Each switch restores the previous path. Only the last one can change output bits: with it
+        // on, BF16 projections in a verify batch round like serial decode instead of like prefill.
         let on = |key: &str| setting(key).as_deref() != Some("0");
         let fast_dense = on("M3TIS_DS4_FAST_DENSE");
         let batch_head = fast_dense && on("M3TIS_DS4_BATCH_HEAD");
         let early_router = on("M3TIS_DS4_EARLY_ROUTER");
+        let no_replay = on("M3TIS_DS4_NO_REPLAY");
         let raw = std::fs::read(dir.join("config.json"))?;
         let mut cfg = DeepseekV4Config::parse(&raw)?;
         let template = cfg.chat_template(dir)?;
@@ -187,7 +192,8 @@ impl DeepseekV4Engine {
             &st,
         )?;
         let (before_state, _) = ctx.mem_info()?;
-        let mut state = State::new(ctx, &stream, &cfg, opts.max_ctx, &weights)?;
+        let verify_rows = if no_replay { chunk_rows } else { 0 };
+        let mut state = State::new(ctx, &stream, &cfg, opts.max_ctx, &weights, verify_rows)?;
         let before_draft = ctx.mem_info()?.0;
         let draft = if let Some(dc) = draft_cfg {
             let cat = PackCatalog::open(&dir.join(weights::DSPARK_PACK_NAME))?;
@@ -387,6 +393,8 @@ impl DeepseekV4Engine {
             prefill_batch,
             #[cfg(test)]
             layer_major_batches: Vec::new(),
+            #[cfg(test)]
+            layer_dispatches: 0,
             prefix_cache,
             summary,
             reap_profile: None,

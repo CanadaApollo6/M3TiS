@@ -304,6 +304,24 @@ struct Block<'a> {
     b: &'a Scratch,
     expert_inters: &'a [i32],
     rows: usize,
+    /// A verify batch that may be rolled back in place. The accepted rows stay as they are, so
+    /// BF16 projections round like one call per row and compressors journal their input rows.
+    journal: bool,
+}
+fn compression<'a>(
+    m: &'a Compressor,
+    p: &'a PartialGroup,
+    [kv, score]: [&'a DeviceBuf; 2],
+    ratio: usize,
+) -> Result<Compression<'a>> {
+    Ok(Compression {
+        kv: view(kv)?,
+        score: view(score)?,
+        ape: m.ape.as_ref().map(view).transpose()?,
+        kv_state: view(&p.kv)?,
+        score_state: view(&p.score)?,
+        ratio: ratio as u32,
+    })
 }
 fn view<T: Copy>(b: &DeviceBuf) -> Result<Tensor<'_, T>> {
     Ok(Tensor::new(b)?)
@@ -348,6 +366,23 @@ impl Block<'_> {
                 s.dtod_async(self.b.qat.ptr(), x.ptr(), n * k * 2)?;
                 self.qat(&self.b.qat, n, *k)?;
                 self.linear_fp8(w.matrix()?, &self.b.qat, y, n)?;
+            }
+            DenseWeight::Bf16(buf, out, k) if self.journal => {
+                let bytes = if f32_out { 4 } else { 2 };
+                for start in (0..n).step_by(8) {
+                    self.k.linear.linear_bf16_rowwise(
+                        s,
+                        x.at(start * k * 2),
+                        *k,
+                        buf.ptr(),
+                        y.at(start * out * bytes),
+                        *out,
+                        (n - start).min(8),
+                        *out,
+                        *k,
+                        f32_out,
+                    )?
+                }
             }
             DenseWeight::Bf16(buf, out, k) => self.k.linear.linear_bf16(
                 s,
@@ -452,18 +487,15 @@ impl Block<'_> {
         let n = self.rows;
         if let Some(gate) = &m.gate {
             let p = p.ok_or("missing compressor state")?;
-            self.project(&m.kv, &b.x, &b.pool_k, n, true)?;
-            self.project(gate, &b.x, &b.pool_s, n, true)?;
+            let [kv, score] = match &p.journal {
+                Some(journal) if self.journal => journal.each_ref(),
+                _ => [&b.pool_k, &b.pool_s],
+            };
+            self.project(&m.kv, &b.x, kv, n, true)?;
+            self.project(gate, &b.x, score, n, true)?;
             self.k.ops.compress_pool(
                 s,
-                Compression {
-                    kv: view(&b.pool_k)?,
-                    score: view(&b.pool_s)?,
-                    ape: m.ape.as_ref().map(view).transpose()?,
-                    kv_state: view(&p.kv)?,
-                    score_state: view(&p.score)?,
-                    ratio: r as u32,
-                },
+                compression(m, p, [kv, score], r)?,
                 view(&b.pos)?,
                 view(&m.norm)?,
                 view(out)?,
@@ -1375,30 +1407,69 @@ impl DeepseekV4Engine {
         {
             return Err("invalid DeepSeek draft length".into());
         }
-        self.state.checkpoint(&self.stream, &self.cfg, false)?;
+        let n = batch.len();
+        self.state.save(&self.stream, n)?;
         let hash = self.state.hash.as_ref().map(|h| h.snapshot_tail());
         let mut tmp = self.scratch.exl.take();
-        let mut predictions = Vec::with_capacity(batch.len() - 1);
+        let mut predictions = Vec::with_capacity(n - 1);
         let result = self.chunk(batch, tmp.as_mut(), Some((&mut predictions, sample)), &[]);
         self.scratch.exl = tmp;
         result?;
         let matched = predictions
             .iter()
             .zip(&batch[1..])
-            .take_while(|(a, b)| a == b && !self.cfg.eos_tokens.contains(a))
+            .take_while(|&(&next, &draft)| self.cfg.accepts(next, draft))
             .count();
-        if matched + 1 == batch.len() {
-            self.ingest_draft(batch.len())?;
-            self.state.pos += batch.len();
-            self.state.prefix_tokens.extend_from_slice(batch);
-        } else {
-            self.state.checkpoint(&self.stream, &self.cfg, true)?;
+        let next = predictions.get(matched).copied();
+        let accepted = &batch[..=matched];
+        if accepted.len() < n {
+            let in_place = n <= self.state.journal_rows;
+            let keep = if in_place { accepted.len() } else { 0 };
+            self.state.restore(&self.stream, n, keep)?;
             if let (Some(h), Some(tail)) = (&mut self.state.hash, hash) {
                 h.restore_tail(&tail).map_err(|e| e.to_string())?;
+                h.advance(&accepted[..keep]);
             }
-            self.ingest(&batch[..=matched])?;
+            if !in_place {
+                self.ingest(accepted)?;
+                return Ok((matched, next));
+            }
+            self.rebuild_groups(keep)?;
         }
-        Ok((matched, predictions.get(matched).copied()))
+        self.ingest_draft(accepted.len())?;
+        self.state.pos += accepted.len();
+        self.state.prefix_tokens.extend_from_slice(accepted);
+        Ok((matched, next))
+    }
+    /// Fold the leading `rows` journaled rows of a rolled-back batch into the restored groups.
+    fn rebuild_groups(&self, rows: usize) -> Result<()> {
+        for ((w, st), &r) in self
+            .weights
+            .layers
+            .iter()
+            .zip(&self.state.layers)
+            .zip(&self.cfg.ratios)
+        {
+            let index = w.indexer.as_ref().and_then(|i| match &i.keys {
+                IndexKeys::Overlap(m) => Some(m),
+                _ => None,
+            });
+            for (m, p, d) in [
+                (w.compressor.as_ref(), &st.pool, 512),
+                (index, &st.index_pool, 128),
+            ] {
+                let (Some(m), Some(p)) = (m, p) else { continue };
+                let journal = p.journal.as_ref().ok_or("missing compressor journal")?;
+                self.kernels.ops.compress_state(
+                    &self.stream,
+                    compression(m, p, journal.each_ref(), r)?,
+                    view(&self.scratch.pos)?,
+                    rows as u32,
+                    d,
+                )?;
+            }
+        }
+        Ok(())
     }
     fn init_tile(
         &mut self,
@@ -1478,6 +1549,7 @@ impl DeepseekV4Engine {
         let tile = self.init_tile(chunk, self.state.pos, spans)?;
         let verify = predictions.is_some();
         let (s, b, c, n) = (&self.stream, &self.scratch, &self.cfg, chunk.len());
+        let journal = verify && n <= self.state.journal_rows;
         let reap_active = self.reap_active();
         // Coverage scans the whole pack. No wave evicts or promotes between layers.
         let mut wave = self
@@ -1497,8 +1569,13 @@ impl DeepseekV4Engine {
             k: &self.kernels,
             b,
             rows: n,
+            journal,
         };
         for (l, w) in self.weights.layers.iter().enumerate() {
+            #[cfg(test)]
+            {
+                self.layer_dispatches += 1;
+            }
             tile.upload_engram(s, b, w)?;
             let resident = b.maps[l].is_some() && !reap_active && self.all_resident;
             let graph = (self.graphs_enabled && n == 1 && !tile.images && !reap_active)
@@ -1538,17 +1615,22 @@ impl DeepseekV4Engine {
             }
         }
         let last = &self.state.last_logits;
+        // Returns whether to check the next draft. A replay checks them all, as it did before
+        // rollbacks worked in place.
         let mut predict = |row: usize, logits: &[f32]| {
-            if let Some((out, sample)) = predictions.as_mut() {
-                // For a point-mass proposal d, a single target draw accepts with
-                // P(d). On a mismatch it is distributed as P conditional on !=d.
-                // Carry that sample across rollback, even if replay uses a
-                // different GEMM batch size and rounds the logits differently.
-                out.push(match sample {
-                    Some((req, step)) => sample_target(logits, req, *step + row),
-                    None => argmax(logits),
-                });
-            }
+            let Some((out, sample)) = predictions.as_mut() else {
+                return true;
+            };
+            // For a point-mass proposal d, a single target draw accepts with
+            // P(d). On a mismatch it is distributed as P conditional on !=d.
+            // Carry that sample across rollback, even if replay uses a
+            // different GEMM batch size and rounds the logits differently.
+            let next = match sample {
+                Some((req, step)) => sample_target(logits, req, *step + row),
+                None => argmax(logits),
+            };
+            out.push(next);
+            !journal || c.accepts(next, chunk[row + 1])
         };
         if !verify {
             block.project_logits(&self.weights, n - 1, 1, last)?;
@@ -1558,25 +1640,31 @@ impl DeepseekV4Engine {
                 block.project_logits(&self.weights, start, rows, device)?;
                 // The final row is the next token's distribution, not a check of a draft.
                 let checked = rows.min(n - 1 - start);
+                let mut rejected = None;
                 if checked > 0 {
                     unsafe {
                         s.dtoh_async(host.as_mut_ptr(), device.ptr(), checked * c.vocab * 4)?
                     };
                     s.synchronize()?;
                     let logits = &host.as_f32_mut()[..checked * c.vocab];
-                    for (i, row) in logits.chunks_exact(c.vocab).enumerate() {
-                        predict(start + i, row);
-                    }
+                    rejected = logits
+                        .chunks_exact(c.vocab)
+                        .enumerate()
+                        .position(|(i, row)| !predict(start + i, row));
                 }
-                if checked < rows {
-                    s.dtod_async(last.ptr(), device.at(checked * c.vocab * 4), c.vocab * 4)?;
+                // A rejected draft makes its row the last one that stays.
+                if let Some(row) = rejected.or((checked < rows).then_some(checked)) {
+                    s.dtod_async(last.ptr(), device.at(row * c.vocab * 4), c.vocab * 4)?;
+                }
+                if rejected.is_some() {
+                    break;
                 }
             }
         } else {
             for row in 0..n {
                 block.project_logits(&self.weights, row, 1, last)?;
-                if row + 1 < n {
-                    predict(row, &download(s, last, c.vocab)?);
+                if row + 1 < n && !predict(row, &download(s, last, c.vocab)?) {
+                    break;
                 }
             }
         }
@@ -1604,6 +1692,7 @@ impl DeepseekV4Engine {
             b,
             rows,
             expert_inters: &self.expert_inters,
+            journal: false,
         };
         let taps = if rows == n {
             &d.taps
@@ -1697,6 +1786,7 @@ impl dspark::Dspark {
                 b,
                 rows,
                 expert_inters: &self.expert_inters,
+                journal: false,
             };
             let n = rows as u32;
             let early_router = wave.as_ref().is_some_and(|io| io.early_router);
