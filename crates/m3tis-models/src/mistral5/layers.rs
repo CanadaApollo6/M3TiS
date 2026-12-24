@@ -2676,24 +2676,16 @@ impl Mistral5Engine {
                     )?;
                 }
                 let w1_hot = self.pool.hot_stride(0);
-                let w1_cold = self.pool.cold_stride(0);
                 let w2_hot = self.pool.hot_stride(2);
-                let w2_cold = self.pool.cold_stride(2);
-                debug_assert_eq!(w1_hot, self.pool.hot_stride(1));
-                debug_assert_eq!(w1_cold, self.pool.cold_stride(1));
-                let cap = self.pool.vram_slots();
-                let hot_slots = self.pool.vram_hot_slots();
+                let (cap, hot_slots, w1_cold, w2_cold) = vram_layout(&self.pool);
 
                 if stream_keys.is_empty() && cpu_batch.is_none() {
                     let slots = &mut self.route_io.slots.as_i32_mut()[..routes];
                     for (dst_s, &id) in slots.iter_mut().zip(tags_owned.iter()) {
                         let key = base + id as usize;
-                        *dst_s = self
-                            .pool
-                            .vram_cache
-                            .peek(key)
-                            .ok_or("missing exclusive Mistral 5 VRAM expert slot")?
-                            as i32;
+                        let slot = self.pool.vram_cache.peek(key)
+                            .ok_or("missing exclusive Mistral 5 VRAM expert slot")?;
+                        *dst_s = self.pool.vram_block(slot) as i32;
                     }
                     unsafe {
                         self.stream.htod_async(
@@ -2754,7 +2746,7 @@ impl Mistral5Engine {
                     for (dst_s, &id) in w0.iter_mut().zip(tags_owned.iter()) {
                         let key = base + id as usize;
                         if let Some(vslot) = self.pool.vram_cache.peek(key) {
-                            *dst_s = vslot as i32;
+                            *dst_s = self.pool.vram_block(vslot) as i32;
                             covered_routes += 1;
                             any_vram = true;
                         } else {
@@ -2907,11 +2899,9 @@ impl Mistral5Engine {
             let mut step_max_half_n = 16usize;
             for ((dst_s, dst_h), &id) in slots.iter_mut().zip(half_ns.iter_mut()).zip(tags.iter()) {
                 let key = base + id as usize;
-                *dst_s = self
-                    .pool
-                    .vram_cache
-                    .peek(key)
-                    .ok_or("missing demanded Mistral 5 expert slot")? as i32;
+                let slot = self.pool.vram_cache.peek(key)
+                    .ok_or("missing demanded Mistral 5 expert slot")?;
+                *dst_s = self.pool.vram_block(slot) as i32;
                 let hn = self.expert_half_ns[key];
                 *dst_h = hn;
                 step_max_half_n = step_max_half_n.max(hn as usize);
@@ -2929,13 +2919,8 @@ impl Mistral5Engine {
                 )?;
             }
             let w1_hot = self.pool.hot_stride(0);
-            let w1_cold = self.pool.cold_stride(0);
             let w2_hot = self.pool.hot_stride(2);
-            let w2_cold = self.pool.cold_stride(2);
-            debug_assert_eq!(w1_hot, self.pool.hot_stride(1));
-            debug_assert_eq!(w1_cold, self.pool.cold_stride(1));
-            let cap = self.pool.vram_slots();
-            let hot_slots = self.pool.vram_hot_slots();
+            let (cap, hot_slots, w1_cold, w2_cold) = vram_layout(&self.pool);
             self.ops.mxfp4_w1_act(
                 &self.stream,
                 self.scratch.latent_in.ptr(),
@@ -3182,8 +3167,6 @@ impl Mistral5Engine {
 
         let w1_hot = self.pool.hot_stride(0);
         let w2_hot = self.pool.hot_stride(2);
-        debug_assert_eq!(w1_hot, self.pool.hot_stride(1));
-        debug_assert_eq!(self.pool.cold_stride(0), self.pool.cold_stride(1));
 
         for (i, wave) in plan.waves.iter().enumerate() {
             match wave.tier {
@@ -3214,14 +3197,15 @@ impl Mistral5Engine {
                     0usize,
                 )
             } else {
+                let (cap, hot, w1_cold, w2_cold) = vram_layout(&self.pool);
                 (
                     self.pool.vram_slab(0),
                     self.pool.vram_slab(1),
                     self.pool.vram_slab(2),
-                    self.pool.vram_slots(),
-                    self.pool.vram_hot_slots(),
-                    self.pool.cold_stride(0),
-                    self.pool.cold_stride(2),
+                    cap,
+                    hot,
+                    w1_cold,
+                    w2_cold,
                 )
             };
             let wave_routes = wave.routes.len();
@@ -3363,6 +3347,18 @@ struct Wave {
     routes: Range<usize>,
 }
 
+// Hot strides also size the independent RAM staging waves. Only the resident
+// capacity, hot count and two cold strides change for block-indexed VRAM.
+fn vram_layout(pool: &TieredExpertPool) -> (usize, usize, usize, usize) {
+    debug_assert_eq!(pool.hot_stride(0), pool.hot_stride(1));
+    debug_assert_eq!(pool.cold_stride(0), pool.cold_stride(1));
+    if pool.vram_is_packed() {
+        (pool.vram_blocks(), 0, 128, 256)
+    } else {
+        (pool.vram_slots(), pool.vram_hot_slots(), pool.cold_stride(0), pool.cold_stride(2))
+    }
+}
+
 struct PrefillPlan {
     waves: Vec<Wave>,
     slots: Vec<i32>,
@@ -3395,7 +3391,7 @@ impl PrefillPlan {
             if let Some(slot) = pool.vram_cache.peek(key) {
                 pool.vram_cache.touch_hit(key);
                 pool.stats.vram_hits += 1;
-                residents.push((key, slot));
+                residents.push((key, pool.vram_block(slot) as usize));
             } else if pool.ram_cache.peek(key).is_some() {
                 pool.ram_cache.touch_hit(key);
                 ram.push(key);

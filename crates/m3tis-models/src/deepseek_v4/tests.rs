@@ -210,6 +210,11 @@ fn ragged_mx_geometry_rejects_malformed_packs() -> Result<()> {
 // Tiny V4.1 checkpoint with no external model or Python dependency. The two
 // active experts switch widths between layers. The drafter has its own IDs.
 fn ragged_fixture(fp4: bool, padded: bool) -> Result<Fixture> {
+    ragged_fixture_widths(fp4, padded, &[0, 32, 96, 0, 96, 32])
+}
+
+fn ragged_fixture_widths(fp4: bool, padded: bool, trunk: &[usize]) -> Result<Fixture> {
+    let experts = trunk.len() / 2;
     let dir = std::env::temp_dir().join(format!(
         "ds4-ragged-{}-{}",
         std::process::id(),
@@ -227,7 +232,7 @@ fn ragged_fixture(fp4: bool, padded: bool) -> Result<Fixture> {
     let config = r#"{
         "model_type":"deepseek_v41","quantization_config":{QUANT},"text_config":{
         "hidden_size":128,"vocab_size":128,"moe_intermediate_size":128,"num_hidden_layers":2,
-        "n_routed_experts":3,"num_experts_per_tok":2,"n_shared_experts":1,"num_attention_heads":2,
+        "n_routed_experts":EXPERTS,"num_experts_per_tok":2,"n_shared_experts":1,"num_attention_heads":2,
         "q_lora_rank":128,"o_groups":2,"o_lora_rank":128,"num_key_value_heads":1,"head_dim":512,
         "qk_rope_head_dim":64,"sliding_window":8,"compress_ratios":[0,0],"index_n_heads":32,
         "index_head_dim":128,"index_topk":6,"hc_mult":4,"hc_sinkhorn_iters":2,"hc_eps":1e-6,
@@ -236,7 +241,7 @@ fn ragged_fixture(fp4: bool, padded: bool) -> Result<Fixture> {
         "kv_source_layer_ids":[],"index_source_layer_ids":[],"num_nextn_predict_layers":1,
         "dspark_block_size":2,"dspark_noise_token_id":125,"dspark_target_layer_ids":[0],
         "dspark_markov_rank":64,"dspark_n_routed_experts":4,"dspark_num_experts_per_tok":2
-    }}"#.replace("QUANT",quant);
+    }}"#.replace("QUANT", quant).replace("EXPERTS", &experts.to_string());
     fs::write(dir.join("config.json"), config)?;
     let mut data = Vec::new();
     let mut headers = Vec::new();
@@ -274,7 +279,7 @@ fn ragged_fixture(fp4: bool, padded: bool) -> Result<Fixture> {
     tensor("mtp.0.markov_head.embed.weight", &[128, 64]);
     tensor("mtp.0.markov_head.head.weight", &[128, 64]);
     tensor("mtp.0.confidence_head.proj.weight", &[1, 192]);
-    for (base, experts) in [("layers.0", 3), ("layers.1", 3), ("mtp.0", 4)] {
+    for (base, experts) in [("layers.0", experts), ("layers.1", experts), ("mtp.0", 4)] {
         for tag in ["attn", "ffn"] {
             tensor(&format!("{base}.hc_{tag}_fn"), &[24, 512]);
             tensor(&format!("{base}.hc_{tag}_base"), &[24]);
@@ -359,7 +364,7 @@ fn ragged_fixture(fp4: bool, padded: bool) -> Result<Fixture> {
         fs::write(dir.join(name), bytes)?;
         Ok(())
     };
-    pack("experts.m3tis", 3, &[0, 32, 96, 0, 96, 32])?;
+    pack("experts.m3tis", experts, trunk)?;
     pack(weights::DSPARK_PACK_NAME, 4, &[0, 0, 32, 96])?;
     Ok(tmp)
 }
@@ -1539,6 +1544,99 @@ fn bounded_ragged_pool(
         false,
         1,
     )?)
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn gpu_deepseek_packed_vram_parity() -> Result<()> {
+    let ctx = CudaContext::new(0)?;
+    // Router bias picks the last two experts. One wide resident and one narrow
+    // RAM expert per layer exercise both the grouped and the staging addresses.
+    let widths: Vec<_> = (0..128).map(|i| match i % 64 {
+        0 => 0,
+        62 => 128,
+        63 => 32,
+        j => [32, 64, 96][j % 3],
+    }).collect();
+    for fp4 in [true, false] {
+        let tmp = ragged_fixture_widths(fp4, false, &widths)?;
+        let dir = &tmp.0;
+        let pack = dir.join("experts.m3tis");
+        let cat = PackCatalog::open(&pack)?;
+        let draft = PackCatalog::open(&dir.join(weights::DSPARK_PACK_NAME))?;
+        let stage = m3tis_cache::PF_STAGE_SLOTS;
+        let draft_bytes = (stage + draft.live_experts()) * draft.max_strides.iter().sum::<usize>();
+        for mixed in [false, true] {
+            let budget = draft_bytes + (stage + 32) * cat.max_strides.iter().sum::<usize>();
+            let opts = LoadOptions {
+                max_chunk_rows: 4, prefill_batch: 8,
+                vram_gib: Some(if mixed { budget as f64 / GIB } else { 0.02 }),
+                ..ragged_options()
+            };
+            let run = |packed: bool, cpu: bool| -> Result<(Vec<i32>, Vec<u32>)> {
+                let mut engine = DeepseekV4Engine::load_with_settings(&ctx, dir, &pack, &opts, |k| {
+                    match k {
+                        "M3TIS_PACKED_VRAM" => Some(u8::from(packed).to_string()),
+                        "M3TIS_CPU_MXFP4" => Some(u8::from(cpu).to_string()),
+                        "M3TIS_CPU_MXFP4_MAX_ROWS" => Some("4".into()),
+                        _ => None,
+                    }
+                })?;
+                assert_eq!(engine.pool.vram_is_packed(), packed);
+                assert_eq!(engine.all_resident, !mixed);
+                assert!(engine.pool.all_experts_resident());
+                assert!(!engine.dspark.as_ref().unwrap().pool.vram_is_packed());
+                assert_eq!(engine.wave.as_ref().unwrap().cpu_route.is_some(), fp4 && cpu);
+                engine.cfg.eos_tokens.clear();
+                engine.reset_pool_stats();
+                let mut logits = Vec::new();
+                let mut record = |row: Vec<f32>| {
+                    assert!(row.iter().all(|x| x.is_finite()) && row.iter().any(|&x| x != 0.));
+                    let token = argmax(&row);
+                    logits.extend(row.into_iter().map(f32::to_bits));
+                    token
+                };
+                let mut tokens = vec![record(engine.forward_logits(&[3, 4, 5, 6, 7, 8, 9, 10])?)];
+                assert_eq!(engine.layer_major_batches, [8]);
+                let mut batch = vec![record(engine.forward_logits(&[3])?)];
+                for i in 0..3 {
+                    engine.ingest(&batch[i..])?;
+                    batch.push(record(engine.last_logits_host()?));
+                }
+                tokens.extend_from_slice(&batch);
+                engine.forward_logits(&[3])?;
+                assert_eq!(engine.verify_lookup(&batch)?, 3);
+                tokens.push(record(engine.last_logits_host()?));
+                let (draft, draft_logits, _) = engine.draft_trace(8)?;
+                tokens.extend(draft);
+                logits.extend(draft_logits.into_iter().map(f32::to_bits));
+                let stats = engine.pool_stats();
+                assert_eq!((stats.disk_misses, stats.disk_bytes), (0, 0));
+                assert!(stats.vram_hits > 0);
+                assert_eq!(stats.ram_hits > 0, mixed);
+                assert_eq!(stats.cpu_hits > 0, fp4 && cpu);
+                eprintln!("DeepSeek fp4={fp4} mixed={mixed} packed={packed} cpu={cpu} cpu_hits={} logits={} tokens={tokens:?}",
+                    stats.cpu_hits, logits.len());
+                Ok((tokens, logits))
+            };
+            let (tokens, gpu) = run(false, false)?;
+            let (packed_tokens, packed) = run(true, false)?;
+            assert_eq!(tokens, packed_tokens);
+            assert_eq!(gpu, packed);
+            if mixed {
+                // The CPU route handles MXFP4 only. MXFP8 must remain on the GPU.
+                let (hybrid_tokens, hybrid) = run(true, true)?;
+                assert_eq!(tokens, hybrid_tokens);
+                if fp4 {
+                    let floats = |v: &[u32]| v.iter().copied().map(f32::from_bits).collect::<Vec<_>>();
+                    compare_cosine("packed hybrid", &floats(&gpu), &floats(&hybrid), 0.01, 0.99999);
+                } else {
+                    assert_eq!(gpu, hybrid);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

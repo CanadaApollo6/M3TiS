@@ -248,7 +248,7 @@ impl Block<'_> {
         } = picks.pack(
             &ram,
             &cpu_keys,
-            |key| pool.vram_cache.peek(key),
+            |key| pool.vram_cache.peek(key).map(|slot| pool.vram_block(slot) as usize),
             &io.weights.as_f32_mut()[..n],
             c.topk,
             b.shared_offset / (c.h * 2),

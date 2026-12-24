@@ -931,10 +931,11 @@ static __device__ float mx_dot(const bf *x, const byte *w, int n, int k, int j) 
 // Resident slabs contain hot slots followed by potentially smaller cold slots.
 // Staged slabs use just the first region. Check device-supplied widths before reading.
 template <bool FP4>
-static __device__ __forceinline__ const byte *mx_slot(const byte *w, int slot, int hot,
+static __device__ __forceinline__ const byte *mx_slot(const byte *w, int slot, int capacity, int hot,
                                                       size_t stride, size_t cold, int n, int k) {
     size_t bytes = size_t(n) * (k / 32) * (FP4 ? 17 : 33);
-    if (bytes > (slot < hot ? stride : cold))
+    if (hot == 0 && cold == 128 ? size_t(slot) * 128 + bytes > size_t(capacity) * 128
+                                 : bytes > (slot < hot ? stride : cold))
         return nullptr;
     return w + size_t(min(slot, hot)) * stride + size_t(max(slot - hot, 0)) * cold;
 }
@@ -955,14 +956,14 @@ static __device__ void decode(const bf *x, const byte *w, const byte *up, const 
         if (unsigned(slot) >= unsigned(capacity) || j >= en || en > n || ek <= 0 || ek > k ||
             (inters && (Gate ? en : ek) % 32))
             continue;
-        const byte *mat = mx_slot<FP4>(w, slot, hot, stride, cold, en, ek);
+        const byte *mat = mx_slot<FP4>(w, slot, capacity, hot, stride, cold, en, ek);
         if (!mat)
             continue;
         const bf *a = x + size_t(Gate ? r / topk : route) * k;
         float v = mx_dot<FP4>(a, mat, en, ek, j);
         float weight = weights ? weights[route] : 1.f;
         if constexpr (Gate) {
-            const byte *u = mx_slot<FP4>(up, slot, hot, up_stride, up_cold, en, ek);
+            const byte *u = mx_slot<FP4>(up, slot, capacity, hot, up_stride, up_cold, en, ek);
             if (u)
                 y = swiglu(float(bf(v)), float(bf(mx_dot<FP4>(a, u, en, ek, j))), limit, weight);
         } else
@@ -1003,9 +1004,9 @@ static __device__ void grouped(const bf *x, const byte *w, const byte *up, const
     bool hit = unsigned(slot) < unsigned(capacity) && int(blockIdx.x) * 16 < en && en <= n &&
                ek > 0 && ek <= k && (!inters || (Gate ? en : ek) % 32 == 0);
     if (hit) {
-        w = mx_slot<FP4>(w, slot, hot, stride, cold, en, ek);
+        w = mx_slot<FP4>(w, slot, capacity, hot, stride, cold, en, ek);
         if (Gate)
-            up = mx_slot<FP4>(up, slot, hot, up_stride, up_cold, en, ek);
+            up = mx_slot<FP4>(up, slot, capacity, hot, up_stride, up_cold, en, ek);
         hit = w && (!Gate || up);
     }
     int g = threadIdx.x / 4, t = threadIdx.x % 4, j = blockIdx.x * 16 + g;

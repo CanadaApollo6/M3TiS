@@ -32,7 +32,7 @@ use crate::vision::{
     EncodedImage, VisionSpanKey, VisionSpec, encode_images_on_demand, pixtral::PixtralVisionConfig,
     validate_vision_spans,
 };
-use m3tis_cache::{PoolStats, TieredExpertPool};
+use m3tis_cache::{MxVram, PoolStats, TieredExpertPool};
 use m3tis_cuda::dice::DiceOpsKernels;
 use m3tis_cuda::glm_ops::GlmOpsKernels;
 use m3tis_cuda::linear::LinearKernels;
@@ -137,6 +137,17 @@ impl Mistral5Engine {
         opts: &LoadOptions,
         prune_dense_exp: u8,
     ) -> Result<Self> {
+        Self::load_with_settings(ctx, ckpt_dir, pack_path, opts, prune_dense_exp, |k| std::env::var(k).ok())
+    }
+
+    fn load_with_settings(
+        ctx: &Arc<CudaContext>,
+        ckpt_dir: &Path,
+        pack_path: &Path,
+        opts: &LoadOptions,
+        prune_dense_exp: u8,
+        setting: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
         let start = Instant::now();
         let params_raw = std::fs::read(ckpt_dir.join("params.json"))?;
         let cfg = Mistral5Config::parse(&params_raw)?;
@@ -221,13 +232,14 @@ impl Mistral5Engine {
         let vram_gib = opts.vram_gib.unwrap_or_else(|| {
             (free_after_state as f64 / GIB - opts.vram_headroom_gib.max(700.0 * MIB / GIB)).max(0.0)
         });
-        let mut pool = TieredExpertPool::open(
+        let mut pool = TieredExpertPool::open_mx(
             ctx,
             pack_path,
             vram_gib,
             opts.ram_gib,
             opts.ram_policy,
             opts.sqpoll,
+            (setting("M3TIS_PACKED_VRAM").as_deref() != Some("0")).then_some(MxVram::Mistral5),
         )?;
         let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
         let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
@@ -249,8 +261,8 @@ impl Mistral5Engine {
             && pool.all_experts_resident();
         if all_experts_in_vram_plus_ram {
             eprintln!(
-                "[mistral5] exclusive VRAM+RAM residency armed for {live_experts} live experts in {prewarm_secs:.2}s (VRAM={prewarm_loaded}, RAM={prewarm_ram_loaded}, ram_buckets={}, ram_slab_bytes={})",
-                pool.ram_bucket_count(), pool.ram_slab_bytes()
+                "[mistral5] exclusive VRAM+RAM residency armed for {live_experts} live experts in {prewarm_secs:.2}s (VRAM={prewarm_loaded}, RAM={prewarm_ram_loaded}, ram_buckets={}, ram_slab_bytes={}, vram_packed={})",
+                pool.ram_bucket_count(), pool.ram_slab_bytes(), pool.vram_is_packed()
             );
         }
 
@@ -323,9 +335,7 @@ impl Mistral5Engine {
             expert_half_ns,
             scratch,
             route_io,
-            cpu_route: cpu_mxfp4::CpuRoute::new(ctx, &cfg, all_experts_in_vram_plus_ram, |k| {
-                std::env::var(k).ok()
-            })?,
+            cpu_route: cpu_mxfp4::CpuRoute::new(ctx, &cfg, all_experts_in_vram_plus_ram, setting)?,
             decode_graphs: decode_graph::DecodeGraphs::new(cfg.blocks.len()),
             prefix_cache,
             vision,
@@ -2010,6 +2020,97 @@ mod tests {
             assert!(widths.chunks_exact(4).all(|half| half == [128, 112, 96, 80]));
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn gpu_mistral5_packed_vram_parity() {
+        let ctx = CudaContext::new(0).unwrap();
+        let dir = temp_dir("packed_vram");
+        // Width 64 (half_n=32, lat=256) rounds independently to w1=8192, w2=12288 (2*w1 - 4096),
+        // matching real Mistral-5 packs where 4 KiB sector rounding breaks exact 1:1:2.
+        let (ckpt, pack) = write_mistral5_fixture_with_widths(&dir, true, 256, 8, 256, |k| {
+            [224, 160, 64, 32][k % 4]
+        });
+        let raw_cat = PackCatalog::open(&pack).unwrap();
+        assert!(raw_cat.entries.iter().any(|e| {
+            e.components[2].aligned_len + 4096 == 2 * e.components[0].aligned_len
+        }));
+        let ranked = dir.join("ranked.m3tis");
+        let ranks: Vec<_> = (0..512).map(|i| i * 73 % 512).collect();
+        PackCatalog::write_pruned_copy(&pack, &ranked, &[true; 512], Some(&ranks)).unwrap();
+        let prompt = [1, 7, 13, 21, 5, 19, 3, 20, 17, 23, 12, 9];
+        let request = GenerateRequest {
+            prompt_tokens: &prompt, vision_spans: &[], max_tokens: 8, temperature: 0.,
+            top_p: 1., min_p: 0., seed: 7, max_drafts: 3, conf_threshold: 0.,
+            fwd_opts: ForwardOpts { spec_prefetch_p: 0, ..Default::default() },
+        };
+        for mixed in [false, true] {
+            let opts = LoadOptions {
+                vram_gib: Some(if mixed { 8. / 1024. } else { 0.0625 }),
+                ram_gib: 0.0625, max_ctx: 64, max_chunk_rows: 4, prefill_batch: 12,
+                prefix_cache_slots: 0, ..LoadOptions::default()
+            };
+            let run = |packed: bool, cpu: bool| {
+                // Inject just these settings, avoiding mutation of the threaded test process.
+                let mut eng = Mistral5Engine::load_with_settings(&ctx, &ckpt, &ranked, &opts, 0, |k| {
+                    match k {
+                        "M3TIS_PACKED_VRAM" => Some(u8::from(packed).to_string()),
+                        "M3TIS_CPU_MXFP4" => Some(u8::from(cpu).to_string()),
+                        "M3TIS_CPU_MXFP4_MAX_ROWS" => Some("4".into()),
+                        _ => None,
+                    }
+                }).unwrap();
+                assert_eq!(eng.pool.vram_is_packed(), packed);
+                assert_eq!(eng.all_experts_in_vram_plus_ram, mixed);
+                assert!(eng.pool.all_experts_resident());
+                assert_eq!(eng.cpu_route.is_some(), cpu);
+                let before = eng.pool.stats;
+                let mut logits = Vec::<f32>::new();
+                let mut read = |eng: &Mistral5Engine, ptr, rows| {
+                    let start = logits.len();
+                    let n = rows * eng.cfg.vocab_size;
+                    logits.resize(start + n, 0.);
+                    unsafe {
+                        eng.stream.dtoh_async(logits[start..].as_mut_ptr().cast(), ptr, n * 4).unwrap();
+                    }
+                    eng.stream.synchronize().unwrap();
+                };
+                eng.forward_prefill(&prompt, &[]).unwrap();
+                assert!(eng.layer_major_batches > 0);
+                read(&eng, eng.state.last_logits.ptr(), 1usize);
+                for tokens in [&[7][..], &[1, 7, 13, 21][..]] {
+                    eng.forward_decode_rows(tokens, tokens.len() > 1).unwrap();
+                    read(&eng, eng.scratch.verify_logits.ptr(), tokens.len());
+                    eng.state.pos += tokens.len();
+                }
+                let output = eng.generate_stream(&request, &mut |_| true).unwrap();
+                assert!(eng.mtp_moe_dispatches > 0);
+                let stats = eng.pool.stats;
+                assert_eq!(stats.disk_misses, before.disk_misses);
+                assert!(stats.vram_hits > before.vram_hits);
+                assert_eq!(stats.cpu_hits > before.cpu_hits, cpu);
+                assert_eq!(stats.ram_hits > before.ram_hits, mixed);
+                assert!(logits.iter().all(|x| x.is_finite()) && logits.iter().any(|&x| x != 0.));
+                eprintln!("Mistral mixed={mixed} packed={packed} cpu={cpu} cpu_hits={} logits={} tokens={:?}",
+                    stats.cpu_hits - before.cpu_hits, logits.len(), output.generated_tokens);
+                (output.generated_tokens, logits)
+            };
+            let (tokens, gpu) = run(false, false);
+            let (packed_tokens, packed) = run(true, false);
+            assert_eq!(tokens, packed_tokens);
+            assert!(gpu.iter().map(|x| x.to_bits()).eq(packed.iter().map(|x| x.to_bits())));
+            if mixed {
+                let (hybrid_tokens, hybrid) = run(true, true);
+                assert_eq!(tokens, hybrid_tokens);
+                for (a, b) in gpu.chunks_exact(256).zip(hybrid.chunks_exact(256)) {
+                    let dot = |x: &[f32], y: &[f32]| x.iter().zip(y)
+                        .map(|(&x, &y)| f64::from(x) * f64::from(y)).sum::<f64>();
+                    assert!(dot(a, b) / (dot(a, a) * dot(b, b)).sqrt() > 0.99999);
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

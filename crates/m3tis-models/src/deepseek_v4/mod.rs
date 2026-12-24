@@ -27,7 +27,7 @@ use crate::glm53::{GenerateResult, LoadSummary};
 use crate::ngram_index::FlatNgramIndex;
 use crate::reflex::{NeuralReflex, ReflexProfile, reflex_enabled};
 pub use config::{DeepseekV4Config, Variant, validate_mx_pack_geometry};
-use m3tis_cache::{PoolStats, TieredExpertPool};
+use m3tis_cache::{MxVram, PoolStats, TieredExpertPool};
 use m3tis_cuda::{CudaContext, CudaGraphExec, DeviceBuf, Stream, deepseek_v4_ops::Tensor};
 use m3tis_format::{PackCatalog, reap::ReapProfile, safetensors::SafetensorsIndex};
 use std::{error::Error, path::Path, sync::Arc, time::Instant};
@@ -119,6 +119,16 @@ impl DeepseekV4Engine {
         dir: &Path,
         pack: &Path,
         opts: &LoadOptions,
+    ) -> Result<Self> {
+        Self::load_with_settings(ctx, dir, pack, opts, |k| std::env::var(k).ok())
+    }
+
+    fn load_with_settings(
+        ctx: &Arc<CudaContext>,
+        dir: &Path,
+        pack: &Path,
+        opts: &LoadOptions,
+        setting: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
         let start = Instant::now();
         let raw = std::fs::read(dir.join("config.json"))?;
@@ -256,15 +266,20 @@ impl DeepseekV4Engine {
         } else {
             0
         };
-        let mut pool = TieredExpertPool::open(ctx, pack, vram, ram, opts.ram_policy, opts.sqpoll)?;
+        let packing = (cfg.pack_kind(&cat) != config::ExpertKind::Exl3
+            && setting("M3TIS_PACKED_VRAM").as_deref() != Some("0"))
+            .then_some(MxVram::DeepseekV4);
+        let mut pool = TieredExpertPool::open_mx(
+            ctx, pack, vram, ram, opts.ram_policy, opts.sqpoll, packing,
+        )?;
         let (vram_hot_slots, vram_cold_slots) = pool.vram_hot_cold_slots();
         let (ram_hot_slots, ram_cold_slots) = pool.ram_hot_cold_slots();
         let (live_hot, live_cold) = pool.live_hot_cold_counts();
         let live_experts = live_hot + live_cold;
         let fits_all_vram = vram_hot_slots >= live_hot && vram_cold_slots >= live_cold;
         let fits_vram_plus_ram = !fits_all_vram && pool.fits_exclusive_vram_plus_ram();
-        let do_prewarm_vram = opts.prewarm_vram || fits_vram_plus_ram;
-        let do_prewarm_cold = opts.prewarm_cold || fits_vram_plus_ram;
+        let do_prewarm_vram = opts.prewarm_vram || fits_vram_plus_ram || pool.vram_is_packed();
+        let do_prewarm_cold = opts.prewarm_cold || fits_vram_plus_ram || pool.vram_is_packed();
         let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && !fits_all_vram;
         let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if do_prewarm_vram {
             pool.prewarm_vram_raw(&stream, do_prewarm_cold, do_prewarm_ram)?
@@ -277,9 +292,10 @@ impl DeepseekV4Engine {
             && pool.all_experts_resident()
         {
             eprintln!(
-                "[deepseek_v4] exclusive VRAM+RAM residency armed for {live_experts} live experts in {prewarm_secs:.2}s (VRAM={prewarm_loaded}, RAM={prewarm_ram_loaded}, ram_buckets={}, ram_slab_bytes={})",
+                "[deepseek_v4] exclusive VRAM+RAM residency armed for {live_experts} live experts in {prewarm_secs:.2}s (VRAM={prewarm_loaded}, RAM={prewarm_ram_loaded}, ram_buckets={}, ram_slab_bytes={}, vram_packed={})",
                 pool.ram_bucket_count(),
-                pool.ram_slab_bytes()
+                pool.ram_slab_bytes(),
+                pool.vram_is_packed(),
             );
         }
         let all_resident = prewarm_loaded == cat.live_experts();
@@ -296,7 +312,7 @@ impl DeepseekV4Engine {
             && cfg.pack_kind(&pool.catalog) == config::ExpertKind::Mxfp4
             && pool.all_experts_resident()
         {
-            CpuRoute::new(ctx, &cfg, |key| std::env::var(key).ok())?
+            CpuRoute::new(ctx, &cfg, setting)?
         } else {
             None
         };

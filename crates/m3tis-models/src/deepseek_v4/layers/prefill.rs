@@ -441,7 +441,8 @@ impl Block<'_> {
                 let entry = &pool.catalog.entries[key];
                 if tmp.is_none() {
                     let n = self.rows.min(routes.ranges[id].len());
-                    s.memset_d32_async(b.slots.ptr(), slot as u32, n)?;
+                    let index = if staged { slot as u32 } else { pool.vram_block(slot) };
+                    s.memset_d32_async(b.slots.ptr(), index, n)?;
                     s.memset_d32_async(b.inters.ptr(), self.expert_inters[key] as u32, n)?;
                 }
                 for range in routes.micro_waves(id, self.rows) {
@@ -459,13 +460,10 @@ impl Block<'_> {
                     let offset = range.start * c.h;
                     if let Some(tmp) = tmp.as_deref_mut() {
                         let copy = |p: usize, dst| -> Result<()> {
-                            let hot = pool.vram_hot_slots();
                             let src = if staged {
                                 pool.pf_stage_vram(p).at(slot * pool.hot_stride(p))
                             } else {
-                                let off = slot.min(hot) * pool.hot_stride(p)
-                                    + slot.saturating_sub(hot) * pool.cold_stride(p);
-                                pool.vram_slab(p).at(off)
+                                pool.vram_slab(p).at(pool.vram_slot_byte_offset(p, slot))
                             };
                             s.dtod_async(dst, src, entry.components[p].len)?;
                             Ok(())

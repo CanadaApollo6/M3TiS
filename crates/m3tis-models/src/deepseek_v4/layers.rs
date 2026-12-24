@@ -154,7 +154,7 @@ impl Scratch {
         let mut maps = vec![];
         for l in 0..c.layers {
             let ids: Vec<i32> = (l * c.experts..(l + 1) * c.experts)
-                .map(|key| pool.vram_cache.peek(key).map_or(-1, |v| v as i32))
+                .map(|key| pool.vram_cache.peek(key).map_or(-1, |v| pool.vram_block(v) as i32))
                 .collect();
             maps.push(
                 if c.kind != ExpertKind::Exl3
@@ -879,26 +879,33 @@ impl Block<'_> {
         };
         let (i, h) = (c.inter, c.h);
         let matrix = |p: usize, n: usize, k: usize| {
-            let (slab, split) = if matches!(
+            let (slab, stride, split) = if matches!(
                 batch,
                 MxBatch::Resident | MxBatch::Grouped { staged: false, .. }
             ) {
-                let (hot, cold) = pool.vram_hot_cold_slots();
-                (
-                    pool.vram_slab(p),
-                    (cold != 0).then(|| (hot, pool.cold_stride(p))),
-                )
+                if pool.vram_is_packed() {
+                    // ExpertMatrix derives capacity from slab length / cold stride.
+                    debug_assert_eq!(pool.vram_slab(p).len() / 128, pool.vram_blocks());
+                    (pool.vram_slab(p), 128, Some((0, 128)))
+                } else {
+                    let (hot, cold) = pool.vram_hot_cold_slots();
+                    (
+                        pool.vram_slab(p),
+                        pool.hot_stride(p),
+                        (cold != 0).then(|| (hot, pool.cold_stride(p))),
+                    )
+                }
             } else if matches!(batch, MxBatch::Grouped { .. }) {
-                (pool.pf_stage_vram(p), None)
+                (pool.pf_stage_vram(p), pool.hot_stride(p), None)
             } else {
-                (&b.stage[p], None)
+                (&b.stage[p], pool.hot_stride(p), None)
             };
             ExpertMatrix::ragged(
                 Bytes::new(slab)?,
                 kind,
                 n as u32,
                 k as u32,
-                pool.hot_stride(p),
+                stride,
                 inters,
                 split,
             )
@@ -1041,9 +1048,7 @@ impl Block<'_> {
                 let mut copy = |p: usize, dst: u64| -> Result<()> {
                     let len = entry.components[p].len;
                     if let Some(slot) = slot {
-                        let hot = pool.vram_hot_slots();
-                        let off = slot.min(hot) * pool.hot_stride(p)
-                            + slot.saturating_sub(hot) * pool.cold_stride(p);
+                        let off = pool.vram_slot_byte_offset(p, slot);
                         s.dtod_async(dst, pool.vram_slab(p).at(off), len)?;
                     } else {
                         let src = ram.ok_or("missing expert after demand")?.0[p];

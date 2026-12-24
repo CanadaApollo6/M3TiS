@@ -274,6 +274,16 @@ struct InferDone {
 }
 
 impl InferDone {
+    fn vram_hit_pct(&self) -> f64 {
+        let vh = self.post_stats.vram_hits - self.pre_stats.vram_hits;
+        let vm = self.post_stats.vram_misses - self.pre_stats.vram_misses;
+        100.0 * vh as f64 / (vh + vm + self.cpu_hits()).max(1) as f64
+    }
+
+    fn cpu_hits(&self) -> u64 {
+        self.post_stats.cpu_hits - self.pre_stats.cpu_hits
+    }
+
     fn htod_mb(&self) -> f64 {
         self.post_stats.ram_to_vram_bytes
             .saturating_sub(self.pre_stats.ram_to_vram_bytes) as f64 / 1e6
@@ -3464,9 +3474,7 @@ fn handle_chat_completions(
         } else {
             0.0
         };
-        let vh = done.post_stats.vram_hits - done.pre_stats.vram_hits;
-        let vm = done.post_stats.vram_misses - done.pre_stats.vram_misses;
-        let vhit_pct = 100.0 * vh as f64 / (vh + vm).max(1) as f64;
+        let vhit_pct = done.vram_hit_pct();
         let tok_rd = if done.spec_stats.rounds > 0 {
             (done.spec_stats.rounds + done.spec_stats.total_accepted) as f64
                 / done.spec_stats.rounds as f64
@@ -3889,10 +3897,8 @@ fn log_request_stats(req_id: &str, streamed: bool, done: &InferDone) {
     } else {
         0.0
     };
-    let vh = done.post_stats.vram_hits - done.pre_stats.vram_hits;
-    let vm = done.post_stats.vram_misses - done.pre_stats.vram_misses;
     let dm = done.post_stats.disk_misses - done.pre_stats.disk_misses;
-    let vhit_pct = 100.0 * vh as f64 / (vh + vm).max(1) as f64;
+    let vhit_pct = done.vram_hit_pct();
     let dgb = (done.post_stats.disk_bytes - done.pre_stats.disk_bytes) as f64 / 1e9;
     let spec_info = if done.spec_stats.rounds > 0 {
         format!(
@@ -3939,9 +3945,11 @@ fn log_request_stats(req_id: &str, streamed: bool, done: &InferDone) {
         vram_hit_pct: vhit_pct,
         disk_gb: dgb,
     });
+    let ch = done.cpu_hits();
+    let cpu_tag = if ch > 0 { format!(" cpu_hits={ch}") } else { String::new() };
     let disk_tag = if done.prefix_from_disk { " disk" } else { "" };
     println!(
-        "[serve {req_id} stream={streamed}] prompt={} (cached={}{disk_tag} in {:.3}s, {:.1} tok/s) | gen={} ({:.2} tok/s){spec_info} | vram_hit={:.1}% htod={:.1} MB disk_miss={dm} ({dgb:.2} GB)",
+        "[serve {req_id} stream={streamed}] prompt={} (cached={}{disk_tag} in {:.3}s, {:.1} tok/s) | gen={} ({:.2} tok/s){spec_info} | vram_hit={:.1}% htod={:.1} MB disk_miss={dm} ({dgb:.2} GB){cpu_tag}",
         done.prompt_tokens,
         done.prefix_cached_tokens,
         done.prefill_secs,
@@ -4049,6 +4057,7 @@ mod tests {
                 assert_eq!(stats.get_f64("decode_tps"), Some(2.0));
                 assert_eq!(stats.get_f64("tok_per_round"), Some(2.5));
                 assert_eq!(stats.get_f64("htod_mb"), Some(2.5));
+                assert_eq!(stats.get_f64("vram_hit_pct"), Some(50.0));
                 assert_eq!(stats.get_i64("prefix_cached_tokens"), Some(1));
             }
         }
@@ -4343,6 +4352,9 @@ mod tests {
         }
         fn pool_stats(&self) -> PoolStats {
             PoolStats {
+                vram_hits: 10 + 3 * self.requests.len() as u64,
+                vram_misses: 2 + self.requests.len() as u64,
+                cpu_hits: 1 + 2 * self.requests.len() as u64,
                 ram_to_vram_bytes: 10_000_000 + self.requests.len() as u64 * 1_250_000,
                 ..PoolStats::default()
             }
