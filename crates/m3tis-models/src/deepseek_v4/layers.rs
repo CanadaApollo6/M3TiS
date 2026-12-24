@@ -5,6 +5,7 @@ pub(super) use wave::WaveIo;
 use super::{config::ExpertKind, state::PartialGroup, weights::*, *};
 use crate::nemotron_h::weights::upload_slice;
 use m3tis_cuda::{
+    PinnedHostBuf,
     deepseek_v4_ops::{ExpertKind as Mx, *},
     exl3::Codebook,
     exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight},
@@ -21,7 +22,13 @@ pub(super) struct Kernels {
     exl: Option<(Exl3DenseKernels, Exl3DenseScratch)>,
 }
 impl Kernels {
-    pub fn load(ctx: &Arc<CudaContext>, c: &DeepseekV4Config, rows: usize, opts: &LoadOptions) -> Result<Self> {
+    pub fn load(
+        ctx: &Arc<CudaContext>,
+        c: &DeepseekV4Config,
+        rows: usize,
+        opts: &LoadOptions,
+        fast_dense: bool,
+    ) -> Result<Self> {
         let exl = if c.kind == ExpertKind::Exl3 {
             let k = [
                 c.h,
@@ -47,8 +54,10 @@ impl Kernels {
         } else {
             None
         };
+        let mut ops = DeepseekV4Ops::load(ctx)?;
+        ops.fast_dense = fast_dense;
         Ok(Self {
-            ops: DeepseekV4Ops::load(ctx)?,
+            ops,
             dosa: opts.load_dosa(ctx)?,
             linear: LinearKernels::load(ctx)?,
             glm: GlmOpsKernels::load(ctx)?,
@@ -70,6 +79,8 @@ pub(super) struct Scratch {
     h: DeviceBuf,
     res: DeviceBuf,
     x: DeviceBuf,
+    /// FFN input after activation QAT, when the shared expert launches after the router fence.
+    xq: DeviceBuf,
     pre: DeviceBuf,
     next: DeviceBuf,
     post: DeviceBuf,
@@ -194,6 +205,7 @@ impl Scratch {
             h: b(h * 4)?,
             res: b(h * 4)?,
             x: b(h)?,
+            xq: b(h)?,
             pre: f(4)?,
             next: f(4)?,
             post: f(4)?,
@@ -329,23 +341,13 @@ impl Block<'_> {
     ) -> Result<()> {
         let s = self.s;
         match w {
-            DenseWeight::Fp8 { k, n: out, .. } => {
+            DenseWeight::Fp8 { k, .. } => {
                 if f32_out {
                     return Err("FP8 requires BF16 output".into());
                 }
                 s.dtod_async(self.b.qat.ptr(), x.ptr(), n * k * 2)?;
                 self.qat(&self.b.qat, n, *k)?;
-                // The native FP8 GEMV kernel accepts up to eight rows per launch.
-                for start in (0..n).step_by(8) {
-                    let rows = (n - start).min(8);
-                    self.k.ops.linear_fp8(
-                        s,
-                        Bf16::new(&self.b.qat)?.slice(start * k, rows * k)?,
-                        w.matrix()?,
-                        Bf16::new(y)?.slice(start * out, rows * out)?,
-                        rows as u32,
-                    )?;
-                }
+                self.linear_fp8(w.matrix()?, &self.b.qat, y, n)?;
             }
             DenseWeight::Bf16(buf, out, k) => self.k.linear.linear_bf16(
                 s,
@@ -368,6 +370,21 @@ impl Block<'_> {
                 let (kernels, sc) = self.k.exl.as_ref().ok_or("missing EXL3 kernels")?;
                 kernels.linear_exl3(s, sc, x.ptr(), w.k, w, y.ptr(), w.n, n, f32_out)?
             }
+        }
+        Ok(())
+    }
+    /// The native FP8 GEMV kernel accepts up to eight rows per launch.
+    fn linear_fp8(&self, m: Fp8Matrix, xq: &DeviceBuf, y: &DeviceBuf, n: usize) -> Result<()> {
+        let (k, out) = (m.k as usize, m.n as usize);
+        for start in (0..n).step_by(8) {
+            let rows = (n - start).min(8);
+            self.k.ops.linear_fp8(
+                self.s,
+                Bf16::new(xq)?.slice(start * k, rows * k)?,
+                m,
+                Bf16::new(y)?.slice(start * out, rows * out)?,
+                rows as u32,
+            )?;
         }
         Ok(())
     }
@@ -683,6 +700,14 @@ impl Block<'_> {
                 gi as u32,
                 c.o_rank as u32,
             )?,
+            GroupedWoA::Fp8(w) => ops.grouped_wo_a_fp8(
+                s,
+                view(&b.o)?,
+                w.matrix()?,
+                view(&b.oa)?,
+                rows,
+                c.groups as u32,
+            )?,
             GroupedWoA::Exl3Slices(slices) => {
                 let (exl, sc) = self.k.exl.as_ref().ok_or("missing EXL3 kernels")?;
                 for (g, w) in slices.iter().enumerate() {
@@ -709,6 +734,7 @@ impl Block<'_> {
         state: &State,
         images: bool,
         draft: Option<(&dspark::Dspark, &DeviceBuf, usize)>,
+        early_router: bool,
     ) -> Result<()> {
         let b = self.b;
         let c = self.c;
@@ -754,9 +780,11 @@ impl Block<'_> {
         }
         self.pre(&w.attn, &w.attn_norm, false)?;
         self.attention(l, w, state)?;
-        self.feed_forward(w, images)
+        self.feed_forward(w, images, early_router)
     }
-    fn feed_forward(&self, w: &Layer, images: bool) -> Result<()> {
+    /// With `early_router`, stop after the router and leave the QAT input in `xq`.
+    /// The exclusive wave then launches the shared expert behind its router download.
+    fn feed_forward(&self, w: &Layer, images: bool, early_router: bool) -> Result<()> {
         let (s, b, c, n, ops) = (self.s, self.b, self.c, self.rows, &self.k.ops);
         self.post(false)?;
         self.pre(&w.ffn, &w.ffn_norm, true)?;
@@ -793,8 +821,33 @@ impl Block<'_> {
             c.variant == Variant::V4 || c.topk > 1,
             if c.variant == Variant::V41 { 1e-20 } else { 0. },
         )?;
+        if early_router {
+            s.dtod_async(b.xq.ptr(), b.x.ptr(), n * c.h * 2)?;
+            return self.qat(&b.xq, n, c.h);
+        }
         self.project(&w.shared[0], &b.x, &b.gate, n, false)?;
         self.project(&w.shared[1], &b.x, &b.up, n, false)?;
+        self.shared_down(w)?;
+        if c.kind != ExpertKind::Exl3 {
+            self.qat(&b.x, n, c.h)?
+        }
+        Ok(())
+    }
+    /// The shared expert after an `early_router` [`Self::feed_forward`].
+    fn shared_expert(&self, w: &Layer) -> Result<()> {
+        let (b, n) = (self.b, self.rows);
+        for (w, y) in [(&w.shared[0], &b.gate), (&w.shared[1], &b.up)] {
+            if let DenseWeight::Fp8 { .. } = w {
+                self.linear_fp8(w.matrix()?, &b.xq, y, n)?;
+            } else {
+                // Only FP8 weights take a QAT input.
+                self.project(w, &b.x, y, n, false)?;
+            }
+        }
+        self.shared_down(w)
+    }
+    fn shared_down(&self, w: &Layer) -> Result<()> {
+        let (s, b, c, n, ops) = (self.s, self.b, self.c, self.rows, &self.k.ops);
         ops.swiglu_clamped_bf16(
             s,
             view(&b.gate)?,
@@ -805,11 +858,7 @@ impl Block<'_> {
             c.inter as u32,
             c.limit,
         )?;
-        self.project(&w.shared[2], &b.mid, &b.shared, n, false)?;
-        if c.kind != ExpertKind::Exl3 {
-            self.qat(&b.x, n, c.h)?
-        }
-        Ok(())
+        self.project(&w.shared[2], &b.mid, &b.shared, n, false)
     }
     fn finish(&self) -> Result<()> {
         self.finish_with_order(self.b.slot_order.ptr())
@@ -1016,7 +1065,7 @@ impl Block<'_> {
         wave: Option<&mut WaveIo>,
     ) -> Result<()> {
         if let Some(io) = wave {
-            return self.exclusive_wave(l, pool, io);
+            return self.exclusive_wave(l, w, pool, io);
         }
         let b = self.b;
         let s = self.s;
@@ -1187,6 +1236,94 @@ impl Tile {
     }
 }
 
+/// FP32 logits of up to [`HEAD_ROWS`] verification rows from one head launch.
+pub(super) struct HeadBatch {
+    device: DeviceBuf,
+    host: PinnedHostBuf,
+}
+const HEAD_ROWS: usize = 8;
+impl HeadBatch {
+    /// None when verification has to run the head row by row to keep the serial bits.
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        c: &DeepseekV4Config,
+        head: &HeadWeight,
+        rows: usize,
+    ) -> Result<Option<Self>> {
+        let exact = match head {
+            DenseWeight::Bf16(..) => true,
+            // One to eight rows share the tensor-core GEMV at these widths.
+            DenseWeight::Q4(w) => w.k % 256 == 0,
+            DenseWeight::Fp8 { .. } | DenseWeight::Exl3(_) => false,
+        };
+        if rows < 2 || !exact {
+            return Ok(None);
+        }
+        let bytes = rows.min(HEAD_ROWS) * c.vocab * 4;
+        Ok(Some(Self {
+            device: ctx.alloc_device(bytes)?,
+            host: ctx.alloc_pinned(bytes)?,
+        }))
+    }
+}
+
+impl Block<'_> {
+    /// Project `rows` final states starting at `start`. Several rows give the bits of
+    /// one call per row only for the heads that [`HeadBatch::new`] accepts.
+    fn project_logits(
+        &self,
+        w: &Weights,
+        start: usize,
+        rows: usize,
+        out: &DeviceBuf,
+    ) -> Result<()> {
+        let (s, b, c, h) = (self.s, self.b, self.c, self.c.h);
+        let res = Bf16::new(&b.h)?.slice(start * 4 * h, rows * 4 * h)?;
+        if let Some(head) = &w.hc {
+            self.k.ops.hc_head_norm(
+                s,
+                res,
+                view(&head.projection)?,
+                view(&head.scale)?,
+                view(&head.base)?,
+                view(&w.norm)?,
+                view(&b.x)?,
+                rows as u32,
+                h as u32,
+                c.eps,
+                c.hc_eps,
+            )?
+        } else {
+            self.k.ops.mhc_pre_norm(
+                s,
+                res,
+                F32::new(&b.pre)?.slice(start * 4, rows * 4)?,
+                Some(view(&w.norm)?),
+                view(&b.x)?,
+                rows as u32,
+                h as u32,
+                c.eps,
+            )?
+        }
+        if let DenseWeight::Bf16(head, n, k) = &w.head {
+            self.k.linear.linear_bf16_rowwise(
+                s,
+                b.x.ptr(),
+                *k,
+                head.ptr(),
+                out.ptr(),
+                *n,
+                rows,
+                *n,
+                *k,
+                true,
+            )?;
+            return Ok(());
+        }
+        self.project(&w.head, &b.x, out, rows, true)
+    }
+}
+
 impl DeepseekV4Engine {
     pub(super) fn ingest(&mut self, tokens: &[i32]) -> Result<()> {
         self.ingest_with_vision(tokens, &[])
@@ -1262,37 +1399,6 @@ impl DeepseekV4Engine {
             self.ingest(&batch[..=matched])?;
         }
         Ok((matched, predictions.get(matched).copied()))
-    }
-    fn project_logits(&self, block: &Block<'_>, row: usize) -> Result<()> {
-        let (s, b, c, h) = (&self.stream, &self.scratch, &self.cfg, self.cfg.h);
-        let res = Bf16::new(&b.h)?.slice(row * 4 * h, 4 * h)?;
-        if let Some(head) = &self.weights.hc {
-            self.kernels.ops.hc_head_norm(
-                s,
-                res,
-                view(&head.projection)?,
-                view(&head.scale)?,
-                view(&head.base)?,
-                view(&self.weights.norm)?,
-                view(&b.x)?,
-                1,
-                h as u32,
-                c.eps,
-                c.hc_eps,
-            )?
-        } else {
-            self.kernels.ops.mhc_pre_norm(
-                s,
-                res,
-                F32::new(&b.pre)?.slice(row * 4, 4)?,
-                Some(view(&self.weights.norm)?),
-                view(&b.x)?,
-                1,
-                h as u32,
-                c.eps,
-            )?
-        }
-        block.project(&self.weights.head, &b.x, &self.state.last_logits, 1, true)
     }
     fn init_tile(
         &mut self,
@@ -1370,6 +1476,7 @@ impl DeepseekV4Engine {
         spans: &[VisionEmbedSpan<'_>],
     ) -> Result<()> {
         let tile = self.init_tile(chunk, self.state.pos, spans)?;
+        let verify = predictions.is_some();
         let (s, b, c, n) = (&self.stream, &self.scratch, &self.cfg, chunk.len());
         let reap_active = self.reap_active();
         // Coverage scans the whole pack. No wave evicts or promotes between layers.
@@ -1377,6 +1484,12 @@ impl DeepseekV4Engine {
             .wave
             .as_mut()
             .filter(|_| !self.all_resident && !reap_active && self.pool.all_experts_resident());
+        let early_router = wave.as_ref().is_some_and(|io| io.early_router);
+        if early_router != self.graphs_early_router {
+            // Graphs captured in the other mode stop at a different launch.
+            self.graphs.iter_mut().for_each(|g| *g = None);
+            self.graphs_early_router = early_router;
+        }
         let block = Block {
             expert_inters: &self.expert_inters,
             s,
@@ -1397,6 +1510,7 @@ impl DeepseekV4Engine {
                     &self.state,
                     tile.images,
                     self.dspark.as_ref().map(|d| (d, &d.taps, 0)),
+                    early_router,
                 )?;
                 if resident {
                     block.resident(l, &self.pool)?
@@ -1423,21 +1537,47 @@ impl DeepseekV4Engine {
                 self.pool.stats.vram_hits += (n * c.topk) as u64;
             }
         }
-        let first = if predictions.is_some() { 0 } else { n - 1 };
-        for row in first..n {
-            self.project_logits(&block, row)?;
-            if row + 1 < n
-                && let Some((out, sample)) = predictions.as_mut()
-            {
-                let logits = download(s, &self.state.last_logits, c.vocab)?;
+        let last = &self.state.last_logits;
+        let mut predict = |row: usize, logits: &[f32]| {
+            if let Some((out, sample)) = predictions.as_mut() {
                 // For a point-mass proposal d, a single target draw accepts with
                 // P(d). On a mismatch it is distributed as P conditional on !=d.
                 // Carry that sample across rollback, even if replay uses a
                 // different GEMM batch size and rounds the logits differently.
                 out.push(match sample {
-                    Some((req, step)) => sample_target(&logits, req, *step + row),
-                    None => argmax(&logits),
+                    Some((req, step)) => sample_target(logits, req, *step + row),
+                    None => argmax(logits),
                 });
+            }
+        };
+        if !verify {
+            block.project_logits(&self.weights, n - 1, 1, last)?;
+        } else if let Some(HeadBatch { device, host }) = &mut self.head_batch {
+            for start in (0..n).step_by(HEAD_ROWS) {
+                let rows = (n - start).min(HEAD_ROWS);
+                block.project_logits(&self.weights, start, rows, device)?;
+                // The final row is the next token's distribution, not a check of a draft.
+                let checked = rows.min(n - 1 - start);
+                if checked > 0 {
+                    unsafe {
+                        s.dtoh_async(host.as_mut_ptr(), device.ptr(), checked * c.vocab * 4)?
+                    };
+                    s.synchronize()?;
+                    let logits = &host.as_f32_mut()[..checked * c.vocab];
+                    for (i, row) in logits.chunks_exact(c.vocab).enumerate() {
+                        predict(start + i, row);
+                    }
+                }
+                if checked < rows {
+                    s.dtod_async(last.ptr(), device.at(checked * c.vocab * 4), c.vocab * 4)?;
+                }
+            }
+        } else {
+            for row in 0..n {
+                block.project_logits(&self.weights, row, 1, last)?;
+                if row + 1 < n {
+                    predict(row, &download(s, last, c.vocab)?);
+                }
             }
         }
         s.synchronize()?;
@@ -1559,6 +1699,7 @@ impl dspark::Dspark {
                 expert_inters: &self.expert_inters,
             };
             let n = rows as u32;
+            let early_router = wave.as_ref().is_some_and(|io| io.early_router);
             for (l, w) in self.weights.layers.iter().enumerate() {
                 block.pre(&w.attn, &w.attn_norm, false)?;
                 block.project_qkv(w, cs)?;
@@ -1579,7 +1720,7 @@ impl dspark::Dspark {
                 k.ops
                     .inv_rope_o(s, view(&b.o)?, pos, cs, n, c.heads as u32, true)?;
                 block.output(w)?;
-                block.feed_forward(w, false)?;
+                block.feed_forward(w, false, early_router)?;
                 if self.resident && b.maps[l].is_some() {
                     block.resident(l, &self.pool)?;
                 } else {

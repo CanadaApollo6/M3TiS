@@ -112,6 +112,27 @@ KERNEL ds4_linear_scalar(const bf *x, const byte *w, const void *s, bf *y, int r
 using dsa_tc::mma;
 using dsa_tc::mma32;
 static __device__ uint4 load8(const bf *x) { return *reinterpret_cast<const uint4 *>(x); }
+// Every E4M3 value is exact in BF16.
+static __device__ __forceinline__ uint4 decode8(uint2 v) {
+    unsigned b[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        unsigned p = (j < 2 ? v.x : v.y) >> ((j % 2) * 16);
+        b[j] = pair(e4m3(p & 255), e4m3((p >> 8) & 255));
+    }
+    return make_uint4(b[0], b[1], b[2], b[3]);
+}
+// decode8 times a power-of-two scale, rounded as in ds4_dequant_fp8_to_bf16.
+static __device__ __forceinline__ uint4 decode8(uint2 v, float scale) {
+    unsigned b[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        unsigned p = (j < 2 ? v.x : v.y) >> ((j % 2) * 16);
+        auto h = __floats2bfloat162_rn(e4m3(p & 255) * scale, e4m3((p >> 8) & 255) * scale);
+        b[j] = *reinterpret_cast<unsigned *>(&h);
+    }
+    return make_uint4(b[0], b[1], b[2], b[3]);
+}
 template <bool FP4> static __device__ __forceinline__ uint4 unpack(const byte *w, size_t i) {
     if constexpr (FP4) {
         unsigned v = *reinterpret_cast<const unsigned *>(w + i / 2);
@@ -126,14 +147,7 @@ template <bool FP4> static __device__ __forceinline__ uint4 unpack(const byte *w
         }
         return make_uint4(b[0], b[1], b[2], b[3]);
     } else {
-        uint2 v = *reinterpret_cast<const uint2 *>(w + i);
-        unsigned b[4];
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            unsigned p = (j < 2 ? v.x : v.y) >> ((j % 2) * 16);
-            b[j] = pair(e4m3(p & 255), e4m3((p >> 8) & 255));
-        }
-        return make_uint4(b[0], b[1], b[2], b[3]);
+        return decode8(*reinterpret_cast<const uint2 *>(w + i));
     }
 }
 KERNEL ds4_linear_fp8(const bf *x, const byte *w, const void *s, bf *y, int rows, int n, int k,
@@ -174,6 +188,54 @@ KERNEL ds4_linear_fp8(const bf *x, const byte *w, const void *s, bf *y, int rows
         y[size_t(r) * n + j0 + j] = v;
     }
 }
+// ds4_linear_fp8 for UE8M0 1x32 blocks, k % 1024 == 0 and n % 16 == 0. Four iterations of
+// loads are in flight before any of them is consumed. The MMA chain and fmaf order are the
+// same, so the output is bit-identical.
+KERNEL ds4_linear_fp8_x4(const bf *x, const byte *w, const byte *s, bf *y, int rows, int n,
+                         int k) {
+    constexpr int U = 4;
+    __shared__ float partial[8][16][8];
+    int tid = threadIdx.x, warp = tid / 32, g = tid % 32 / 4, t = tid % 4, j0 = blockIdx.x * 16;
+    float sum[4] = {};
+    for (int b0 = warp; b0 < k / 32; b0 += 8 * U) {
+        uint2 a[U][2];
+        uint4 in[U];
+        byte sc[U][2];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            int b = b0 + 8 * u, i = b * 32 + 8 * t;
+#pragma unroll
+            for (int p = 0; p < 2; p++) {
+                size_t j = j0 + g + 8 * p;
+                a[u][p] = *reinterpret_cast<const uint2 *>(w + j * k + i);
+                sc[u][p] = s[j * (k / 32) + b];
+            }
+            in[u] = make_uint4(0, 0, 0, 0);
+            if (g < rows)
+                in[u] = load8(x + size_t(g) * k + i);
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            float acc[4] = {};
+            mma32(acc, decode8(a[u][0]), decode8(a[u][1]), in[u]);
+#pragma unroll
+            for (int p = 0; p < 4; p++)
+                sum[p] = fmaf(acc[p], ue8(sc[u][p / 2]), sum[p]);
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < 4; p++)
+        partial[warp][g + p / 2 * 8][t * 2 + p % 2] = sum[p];
+    __syncthreads();
+    int r = tid / 16, j = tid % 16;
+    if (r < rows) {
+        float v = 0;
+#pragma unroll
+        for (int p = 0; p < 8; p++)
+            v += partial[p][j][r];
+        y[size_t(r) * n + j0 + j] = v;
+    }
+}
 KERNEL ds4_grouped_wo_a_bf16(const bf *x, const bf *w, bf *out, int rows, int groups, int n,
                              int k) {
     int r0 = blockIdx.x * 8, j0 = blockIdx.y * 16, group = blockIdx.z;
@@ -197,6 +259,64 @@ KERNEL ds4_grouped_wo_a_bf16(const bf *x, const bf *w, bf *out, int rows, int gr
         if (r < rows && j < n)
             out[(size_t(r) * groups + group) * n + j] = acc[p];
     }
+}
+// ds4_grouped_wo_a_bf16 with U iterations of loads in flight, for n % 16 == 0 and
+// k % (32 * U) == 0. FP8 weights are rebuilt as the BF16 values that
+// ds4_dequant_fp8_to_bf16 stores, so both forms are bit-identical to the plain kernel.
+// Scale rows cover 1 << bn_shift weight rows.
+template <int U, bool FP8>
+static __device__ __forceinline__ void grouped_wo_a(const bf *x, const void *w, const byte *s,
+                                                    bf *out, int rows, int groups, int n, int k,
+                                                    int bn_shift) {
+    int r0 = blockIdx.x * 8, j0 = blockIdx.y * 16, group = blockIdx.z;
+    int g = threadIdx.x / 4, t = threadIdx.x % 4;
+    float acc[4] = {};
+    for (int i0 = t * 8; i0 < k; i0 += 32 * U) {
+        uint4 a[U][2], v[U];
+        uint2 q[U][2];
+        byte sc[U][2];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            int i = i0 + 32 * u;
+#pragma unroll
+            for (int p = 0; p < 2; p++) {
+                size_t row = size_t(group) * n + j0 + g + 8 * p;
+                if constexpr (FP8) {
+                    q[u][p] = *reinterpret_cast<const uint2 *>(static_cast<const byte *>(w) +
+                                                               row * k + i);
+                    sc[u][p] = s[(row >> bn_shift) * (k / 32) + i / 32];
+                } else {
+                    a[u][p] = load8(static_cast<const bf *>(w) + row * k + i);
+                }
+            }
+            v[u] = make_uint4(0, 0, 0, 0);
+            if (r0 + g < rows)
+                v[u] = load8(x + ((size_t(r0) + g) * groups + group) * k + i);
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            if constexpr (FP8) {
+#pragma unroll
+                for (int p = 0; p < 2; p++)
+                    a[u][p] = decode8(q[u][p], ue8(sc[u][p]));
+            }
+            mma32(acc, a[u][0], a[u][1], v[u]);
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < 4; p++) {
+        int j = j0 + g + 8 * (p / 2), r = r0 + 2 * t + p % 2;
+        if (r < rows)
+            out[(size_t(r) * groups + group) * n + j] = acc[p];
+    }
+}
+KERNEL ds4_grouped_wo_a_bf16_x4(const bf *x, const bf *w, bf *out, int rows, int groups, int n,
+                                int k) {
+    grouped_wo_a<4, false>(x, w, nullptr, out, rows, groups, n, k, 0);
+}
+KERNEL ds4_grouped_wo_a_fp8_x8(const bf *x, const byte *w, const byte *s, bf *out, int rows,
+                               int groups, int n, int k, int bn_shift) {
+    grouped_wo_a<8, true>(x, w, s, out, rows, groups, n, k, bn_shift);
 }
 KERNEL ds4_grouped_scalar(const bf *x, const bf *w, bf *out, int rows, int groups, int n, int k) {
     int r = blockIdx.x, j = blockIdx.y, group = blockIdx.z;

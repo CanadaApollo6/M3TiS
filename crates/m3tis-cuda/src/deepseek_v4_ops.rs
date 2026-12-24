@@ -225,6 +225,8 @@ pub struct ExpertGroups<'a> {
 macro_rules! kernels {
     ($($field:ident),+ $(,)?) => {
         pub struct DeepseekV4Ops {
+            /// Use the bit-identical dense kernels with batched loads where the shape allows.
+            pub fast_dense: bool,
             $( $field: CudaFunction, )+
             _module: CudaModule,
         }
@@ -232,6 +234,7 @@ macro_rules! kernels {
             pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
                 let module = ctx.load_module(include_bytes!(concat!(env!("OUT_DIR"), "/deepseek_v4_ops.cubin")))?;
                 Ok(Self {
+                    fast_dense: true,
                     $( $field: module.function(concat!("ds4_", stringify!($field)))?, )+
                     _module: module,
                 })
@@ -250,7 +253,8 @@ macro_rules! call {
 }
 
 kernels! {
-    dequant_fp8_to_bf16, linear_fp8, linear_scalar, grouped_wo_a_bf16, grouped_scalar,
+    dequant_fp8_to_bf16, linear_fp8, linear_fp8_x4, linear_scalar,
+    grouped_wo_a_bf16, grouped_wo_a_bf16_x4, grouped_wo_a_fp8_x8, grouped_scalar,
     mhc_mixes, sinkhorn, hc_head_norm, mhc_pre_norm, mhc_post, stream_mean_bf16, quant, prep, snapshot, win_kv_insert,
     compress_pool, compress_state, direct_norm, compress_store_kv, idx_score, select,
     sparse_attend, engram_gate_add, router_sqrtsoftplus, swiglu_clamped_bf16, map_expert_slots,
@@ -289,6 +293,29 @@ impl<'a> Fp8Matrix<'a> {
             Fp8ScaleKind::F32(s) => (w, s.read(shape)?, 1),
         })
     }
+
+    /// Whether [DeepseekV4Ops::linear_fp8] can use its batched-load kernel.
+    pub fn batches_loads(&self, x: Bf16) -> bool {
+        matches!(self.scales, Fp8ScaleKind::Ue8m0(_))
+            && (self.block_n, self.block_k) == (1, 32)
+            && self.k % 1024 == 0
+            && self.n % 16 == 0
+            && x.ptr % 16 == 0
+            && self.data.ptr % 8 == 0
+    }
+}
+
+/// Whether [DeepseekV4Ops::grouped_wo_a_fp8] accepts this shape.
+pub fn grouped_wo_a_fp8_supported(
+    group_in: u32,
+    group_out: u32,
+    block_n: u32,
+    block_k: u32,
+) -> bool {
+    matches!((block_n, block_k), (1, 32) | (32, 32))
+        && group_in > 0
+        && group_in % 256 == 0
+        && group_out % 16 == 0
 }
 
 #[derive(Clone, Copy)]
@@ -387,6 +414,21 @@ impl DeepseekV4Ops {
     pub fn linear_fp8(&self, s: &Stream, x: Bf16, m: Fp8Matrix, y: Bf16, rows: u32) -> Result<()> {
         ensure((1..=8).contains(&rows), "FP8 decode supports 1..8 rows")?;
         let (w, sc, f) = m.args()?;
+        if self.fast_dense && m.batches_loads(x) {
+            return call!(
+                self.linear_fp8_x4,
+                s,
+                (m.n / 16, 1, 1),
+                256,
+                x.read([rows, m.k])?,
+                w,
+                sc,
+                y.write([rows, m.n])?,
+                rows,
+                m.n,
+                m.k
+            );
+        }
         let (func, grid, threads) = if m.k % 32 == 0 && x.ptr % 16 == 0 && m.data.ptr % 8 == 0 {
             (&self.linear_fp8, (m.n.div_ceil(16), 1, 1), 256)
         } else {
@@ -421,8 +463,13 @@ impl DeepseekV4Ops {
         group_out: u32,
     ) -> Result<()> {
         let (func, grid) = if group_in % 32 == 0 && (x.ptr | w.ptr) % 16 == 0 {
+            let batched = self.fast_dense && group_in % 128 == 0 && group_out % 16 == 0;
             (
-                &self.grouped_wo_a_bf16,
+                if batched {
+                    &self.grouped_wo_a_bf16_x4
+                } else {
+                    &self.grouped_wo_a_bf16
+                },
                 (rows.div_ceil(8), group_out.div_ceil(16), groups),
             )
         } else {
@@ -440,6 +487,46 @@ impl DeepseekV4Ops {
             groups,
             group_out,
             group_in
+        )
+    }
+    /// [Self::grouped_wo_a_bf16] on FP8 weights with UE8M0 scales. Bit-identical to
+    /// dequantizing them with [Self::dequant_fp8_to_bf16] first.
+    pub fn grouped_wo_a_fp8(
+        &self,
+        s: &Stream,
+        x: Bf16,
+        m: Fp8Matrix,
+        out: Bf16,
+        rows: u32,
+        groups: u32,
+    ) -> Result<()> {
+        ensure(
+            groups > 0 && m.n % groups == 0,
+            "FP8 output projection does not divide into groups",
+        )?;
+        let group_out = m.n / groups;
+        ensure(
+            grouped_wo_a_fp8_supported(m.k, group_out, m.block_n, m.block_k)
+                && matches!(m.scales, Fp8ScaleKind::Ue8m0(_))
+                && x.ptr % 16 == 0
+                && m.data.ptr % 8 == 0,
+            "unsupported FP8 output projection",
+        )?;
+        let (w, sc, _) = m.args()?;
+        call!(
+            self.grouped_wo_a_fp8_x8,
+            s,
+            (rows.div_ceil(8), group_out / 16, groups),
+            32,
+            x.read([rows, groups, m.k])?,
+            w,
+            sc,
+            out.write([rows, groups, group_out])?,
+            rows,
+            groups,
+            group_out,
+            m.k,
+            m.block_n.trailing_zeros()
         )
     }
     pub fn mhc_mixes(
@@ -3816,6 +3903,238 @@ mod tests {
         );
         assert!(
             op.idx_topk(s, norm.v(), pos.v(), pos.v(), 1, 512, 2, 1, u32::MAX)
+                .is_err()
+        );
+    }
+
+    fn random_bytes(n: usize, seed: u32, base: u8, span: u32) -> Vec<u8> {
+        let mut state = seed;
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                base.wrapping_add(((state >> 16) % span) as u8)
+            })
+            .collect()
+    }
+    fn bit_diffs(a: &[u16], b: &[u16]) -> usize {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).filter(|(x, y)| x != y).count()
+    }
+
+    #[test]
+    fn batched_fp8_linear_is_bit_identical_to_the_plain_kernel() {
+        let mut gpu = Gpu::new();
+        // INTELLECT-4 projections, then DeepSeek V4.1 widths that also satisfy the shape guard.
+        for (label, k, n, batched) in [
+            ("qa", 4096usize, 1024usize, true),
+            ("qb", 1024, 32768, true),
+            ("kv", 4096, 512, true),
+            ("wo_b", 8192, 4096, true),
+            ("gate/up", 4096, 2048, true),
+            ("down", 2048, 4096, true),
+            ("v4.1 qa", 5120, 1280, true),
+            ("v4.1 kv", 5120, 512, true),
+            ("v4.1 wo_b", 8192, 5120, true),
+            ("v4.1 gate/up", 5120, 2304, true),
+            ("v4.1 qb", 1280, 40960, false),
+            ("v4.1 down", 2304, 5120, false),
+            ("ragged n", 1024, 1000, false),
+        ] {
+            let w = gpu.put(&random_bytes(n * k, 7, 0, 256));
+            let sc = gpu.put(&random_bytes(n * k / 32, 11, 108, 16));
+            let x = gpu.bf(&fixture(8 * k, 13, 2.));
+            let mat = Fp8Matrix {
+                data: w.v(),
+                scales: Fp8ScaleKind::Ue8m0(sc.v()),
+                n: n as _,
+                k: k as _,
+                block_n: 1,
+                block_k: 32,
+            };
+            assert_eq!(mat.batches_loads(x.v()), batched, "{label}");
+            for rows in 1..=8 {
+                let mut run = |fast| {
+                    gpu.op.fast_dense = fast;
+                    let y = gpu.zeros::<u16>(8 * n);
+                    gpu.op.linear_fp8(&gpu.s, x.v(), mat, y.v(), rows).unwrap();
+                    gpu.get(&y)
+                };
+                let (plain, fast) = (run(false), run(true));
+                assert!(
+                    plain[..rows as usize * n]
+                        .iter()
+                        .filter(|&&v| v != 0)
+                        .count()
+                        > n / 2
+                );
+                assert!(plain[rows as usize * n..].iter().all(|&v| v == 0));
+                let diffs = bit_diffs(&plain, &fast);
+                if rows == 1 || rows == 8 {
+                    eprintln!(
+                        "{label} {k}->{n} rows={rows} batched={batched}: {diffs} bit diffs of {}",
+                        rows as usize * n
+                    );
+                }
+                assert_eq!(diffs, 0, "{label} rows={rows}");
+            }
+        }
+    }
+
+    #[test]
+    fn batched_fp8_linear_leaves_other_layouts_to_the_plain_kernel() {
+        let gpu = Gpu::new();
+        let (n, k) = (128u32, 1024u32);
+        let w = gpu.zeros::<u8>((n * k) as usize + 8);
+        let (sc, sf) = (gpu.zeros::<u8>(4096), gpu.zeros::<f32>(4096));
+        let x = gpu.zeros::<u16>(k as usize + 8);
+        let mat = Fp8Matrix {
+            data: w.v(),
+            scales: Fp8ScaleKind::Ue8m0(sc.v()),
+            n,
+            k,
+            block_n: 1,
+            block_k: 32,
+        };
+        assert!(mat.batches_loads(x.v()));
+        assert!(!mat.batches_loads(x.v().slice(4, k as usize).unwrap()));
+        for other in [
+            Fp8Matrix {
+                scales: Fp8ScaleKind::F32(sf.v()),
+                ..mat
+            },
+            Fp8Matrix { block_n: 32, ..mat },
+            Fp8Matrix {
+                block_n: 128,
+                block_k: 128,
+                ..mat
+            },
+            Fp8Matrix { k: 992, ..mat },
+            Fp8Matrix { k: 512, ..mat },
+            Fp8Matrix { n: 120, ..mat },
+            Fp8Matrix {
+                data: w.v().slice(4, (n * k) as usize).unwrap(),
+                ..mat
+            },
+        ] {
+            assert!(!other.batches_loads(x.v()));
+        }
+    }
+
+    #[test]
+    fn batched_wo_a_is_bit_identical_to_the_plain_kernel() {
+        let mut gpu = Gpu::new();
+        // block_n = 1 is the INTELLECT-4 MXFP8 layout, 32 the DeepSeek V4.1 one.
+        for (groups, n, k, block_n, max_rows) in [
+            (8usize, 1024usize, 4096usize, 1usize, 9usize),
+            (8, 1024, 4096, 32, 9),
+            (2, 256, 256, 32, 17),
+            (3, 48, 768, 1, 17),
+        ] {
+            let w = gpu.put(&random_bytes(groups * n * k, 17, 0, 256));
+            let sc = gpu.put(&random_bytes(
+                (groups * n).div_ceil(block_n) * k / 32,
+                19,
+                108,
+                16,
+            ));
+            let x = gpu.bf(&fixture(max_rows * groups * k, 23, 2.));
+            let mat = Fp8Matrix {
+                data: w.v(),
+                scales: Fp8ScaleKind::Ue8m0(sc.v()),
+                n: (groups * n) as _,
+                k: k as _,
+                block_n: block_n as _,
+                block_k: 32,
+            };
+            let deq = gpu.zeros::<u16>(groups * n * k);
+            gpu.op.dequant_fp8_to_bf16(&gpu.s, mat, deq.v()).unwrap();
+            for rows in [1, 2, 8, max_rows] {
+                let mut run = |fast: Option<bool>| {
+                    gpu.op.fast_dense = fast.unwrap_or(true);
+                    let y = gpu.zeros::<u16>(max_rows * groups * n);
+                    let (r, g) = (rows as u32, groups as u32);
+                    match fast {
+                        Some(_) => gpu.op.grouped_wo_a_bf16(
+                            &gpu.s,
+                            x.v(),
+                            deq.v(),
+                            y.v(),
+                            r,
+                            g,
+                            k as _,
+                            n as _,
+                        ),
+                        None => gpu.op.grouped_wo_a_fp8(&gpu.s, x.v(), mat, y.v(), r, g),
+                    }
+                    .unwrap();
+                    gpu.get(&y)
+                };
+                let (plain, bf16, fp8) = (run(Some(false)), run(Some(true)), run(None));
+                let used = rows * groups * n;
+                assert!(plain[..used].iter().filter(|&&v| v != 0).count() > used / 2);
+                assert!(plain[used..].iter().all(|&v| v == 0));
+                let (a, b) = (bit_diffs(&plain, &bf16), bit_diffs(&plain, &fp8));
+                eprintln!(
+                    "wo_a {groups}x({k}->{n}) block_n={block_n} rows={rows}: BF16 x4 {a}, FP8 x8 {b} bit diffs of {used}"
+                );
+                assert_eq!((a, b), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn wo_a_fp8_decodes_every_weight_and_scale_like_the_bf16_dequant() {
+        // One-hot inputs read back all 256 weight codes under all 256 scale codes.
+        let gpu = Gpu::new();
+        let (n, k) = (256usize, 256usize);
+        let raw = (0..n * k).map(|i| (i % k) as u8).collect::<Vec<_>>();
+        let scales = (0..n * k / 32).map(|i| (i / 8) as u8).collect::<Vec<_>>();
+        let (w, sc) = (gpu.put(&raw), gpu.put(&scales));
+        let mut eye = vec![0.; k * k];
+        for i in 0..k {
+            eye[i * k + i] = 1.;
+        }
+        let x = gpu.bf(&eye);
+        let mat = Fp8Matrix {
+            data: w.v(),
+            scales: Fp8ScaleKind::Ue8m0(sc.v()),
+            n: n as _,
+            k: k as _,
+            block_n: 1,
+            block_k: 32,
+        };
+        let deq = gpu.zeros::<u16>(n * k);
+        let (a, b) = (gpu.zeros::<u16>(n * k), gpu.zeros::<u16>(n * k));
+        gpu.op.dequant_fp8_to_bf16(&gpu.s, mat, deq.v()).unwrap();
+        gpu.op
+            .grouped_wo_a_bf16(&gpu.s, x.v(), deq.v(), a.v(), k as _, 1, k as _, n as _)
+            .unwrap();
+        gpu.op
+            .grouped_wo_a_fp8(&gpu.s, x.v(), mat, b.v(), k as _, 1)
+            .unwrap();
+        let (a, b) = (gpu.get(&a), gpu.get(&b));
+        assert_eq!(bit_diffs(&a, &b), 0);
+        // 0x38 is 1.0 and scale 127 is 1.0, so the probe really reads weights.
+        assert_eq!(a[0x38 * n + 127], bits(1.));
+
+        for bad in [
+            Fp8Matrix {
+                block_n: 128,
+                block_k: 128,
+                ..mat
+            },
+            Fp8Matrix { k: 128, ..mat },
+            Fp8Matrix { n: 248, ..mat },
+        ] {
+            assert!(
+                gpu.op
+                    .grouped_wo_a_fp8(&gpu.s, x.v(), bad, gpu.zeros(n * k).v(), 1, 1)
+                    .is_err()
+            );
+        }
+        assert!(
+            gpu.op
+                .grouped_wo_a_fp8(&gpu.s, x.v(), mat, gpu.zeros(n * k).v(), 1, 3)
                 .is_err()
         );
     }

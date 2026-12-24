@@ -312,61 +312,264 @@ fn ragged_fixture_widths(fp4: bool, padded: bool, trunk: &[usize]) -> Result<Fix
     st.extend(header.as_bytes());
     st.extend(data);
     fs::write(dir.join("model.safetensors"), st)?;
-    let pack = |name: &str, experts: usize, widths: &[usize]| -> Result<()> {
-        let mut bytes = vec![0; 4096];
-        let mut toc = vec![0; 64 * widths.len()];
-        let mut stride = 0;
-        for (key, &live) in widths.iter().enumerate() {
-            if live == 0 {
-                continue;
-            }
-            let width = if padded { 128 } else { live };
-            let rec = &mut toc[key * 64..][..64];
-            rec[48..52].copy_from_slice(&(key as u32).to_le_bytes());
-            for p in 0..3 {
-                let k = if p == 2 { width } else { 128 };
-                let start = bytes.len();
-                let packed = width * 128 / if fp4 { 2 } else { 1 };
-                let len = packed + width * 4;
-                let aligned = m3tis_format::align_4k(len);
-                stride = stride.max(aligned);
-                bytes.resize(start + aligned, 0);
-                bytes[start + packed..start + len].fill(126);
-                for row in 0..live {
+    let pack = |name: &str, experts: usize, widths: &[usize]| {
+        let stored = |&live: &usize| if padded && live > 0 { 128 } else { live };
+        let stored: Vec<_> = widths.iter().map(stored).collect();
+        write_mx_pack(
+            &dir.join(name),
+            fp4,
+            experts,
+            128,
+            &stored,
+            |key, weights, k| {
+                for row in 0..widths[key] {
                     let i = row * k + row;
                     if fp4 {
-                        bytes[start + i / 2] |= 2 << (4 * (i % 2));
+                        weights[i / 2] |= 2 << (4 * (i % 2));
                     } else {
-                        bytes[start + i] = 0x38;
+                        weights[i] = 0x38;
                     }
                 }
-                rec[8 * p..8 * p + 8].copy_from_slice(&(start as u64).to_le_bytes());
-                rec[24 + 4 * p..28 + 4 * p].copy_from_slice(&(len as u32).to_le_bytes());
-                rec[36 + 4 * p..40 + 4 * p].copy_from_slice(&(aligned as u32).to_le_bytes());
-                rec[52 + p] = if fp4 { 8 } else { 16 };
-            }
-        }
-        bytes[..8].copy_from_slice(if fp4 {
-            m3tis_format::MAGIC_V4
-        } else {
-            m3tis_format::MAGIC_V5
-        });
-        bytes[8..12].copy_from_slice(&((widths.len() / experts) as u32).to_le_bytes());
-        bytes[12..16].copy_from_slice(&(experts as u32).to_le_bytes());
-        for (i, n) in [bytes.len(), toc.len(), stride, stride, stride]
-            .into_iter()
-            .enumerate()
-        {
-            bytes[16 + 8 * i..24 + 8 * i].copy_from_slice(&(n as u64).to_le_bytes());
-        }
-        bytes[56..60].copy_from_slice(&m3tis_format::PACK_FLAG_HAS_PRUNED.to_le_bytes());
-        bytes.extend(toc);
-        fs::write(dir.join(name), bytes)?;
-        Ok(())
+            },
+        )
     };
     pack("experts.m3tis", experts, trunk)?;
     pack(weights::DSPARK_PACK_NAME, 4, &[0, 0, 32, 96])?;
     Ok(tmp)
+}
+
+/// Random safetensors entries at production dtypes.
+struct RandomTensors {
+    rng: u64,
+    headers: Vec<String>,
+    data: Vec<u8>,
+}
+impl RandomTensors {
+    fn next(&mut self) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng >> 16
+    }
+    /// E4M3 magnitudes from 0.25 to 1.9.
+    fn e4m3(&mut self) -> u8 {
+        let r = self.next();
+        (r as u8 & 0x80) | (0x28 + (r >> 8) as u8 % 0x18)
+    }
+    /// Power-of-two scale close to 2^-`shift`.
+    fn e8m0(&mut self, shift: u8) -> u8 {
+        126 - shift + self.next() as u8 % 3
+    }
+    fn put(&mut self, name: &str, dtype: &str, dims: &[usize], bytes: Vec<u8>) {
+        let start = self.data.len();
+        self.data.extend(bytes);
+        self.headers.push(format!(
+            r#""{name}":{{"dtype":"{dtype}","shape":{dims:?},"data_offsets":[{start},{}]}}"#,
+            self.data.len()
+        ));
+    }
+    fn bf16(&mut self, name: &str, dims: &[usize], center: f32, spread: f32) {
+        let bytes = (0..dims.iter().product())
+            .flat_map(|_| {
+                let unit = (self.next() & 0xffff) as f32 / 32768. - 1.;
+                (((center + spread * unit).to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        self.put(name, "BF16", dims, bytes);
+    }
+    fn fp8(&mut self, name: &str, n: usize, k: usize, [bn, bk]: [usize; 2]) {
+        let w = (0..n * k).map(|_| self.e4m3()).collect();
+        self.put(&format!("{name}.weight"), "F8_E4M3", &[n, k], w);
+        let dims = [n / bn, k / bk];
+        let scales = (0..dims[0] * dims[1]).map(|_| self.e8m0(5)).collect();
+        self.put(&format!("{name}.weight_scale"), "F8_E8M0", &dims, scales);
+    }
+}
+
+/// Nonzero FP8 dense weights, wide enough for the batched-load kernels, over ragged MX experts.
+/// V4 uses the INTELLECT-4 layout, where `wo_a` is BF16. V4.1 stores it as FP8 and adds DSpark.
+fn dense_fixture(v41: bool, fp4: bool) -> Result<Fixture> {
+    const H: usize = 1024;
+    // From 1024 outputs on, linear_bf16 rounds a multi-row batch differently from one row.
+    const VOCAB: usize = 2048;
+    const EXPERTS: usize = 28;
+    let dir = std::env::temp_dir().join(format!(
+        "ds4-dense-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir(&dir)?;
+    let tmp = Fixture(dir.clone());
+    let (model, quant, block) = if v41 {
+        let quant = if fp4 {
+            r#""quant_method":"fp8""#
+        } else {
+            r#""quant_method":"modelopt","quant_algo":"MXFP8""#
+        };
+        ("deepseek_v41", quant, [32, 32])
+    } else {
+        // An MXFP4 pack also serves the MXFP8 checkpoint.
+        let quant = r#""quant_method":"modelopt","quant_algo":"MXFP8""#;
+        ("deepseek_v4", quant, [1, 32])
+    };
+    let config = r#"{
+        "model_type":"MODEL","quantization_config":{QUANT},
+        "hidden_size":1024,"vocab_size":2048,"moe_intermediate_size":1024,"num_hidden_layers":2,
+        "n_routed_experts":28,"num_experts_per_tok":6,"n_shared_experts":1,"num_attention_heads":2,
+        "q_lora_rank":1024,"o_groups":2,"o_lora_rank":512,"num_key_value_heads":1,"head_dim":512,
+        "qk_rope_head_dim":64,"sliding_window":8,"compress_ratios":[0,0],"index_n_heads":32,
+        "index_head_dim":128,"index_topk":6,"hc_mult":4,"hc_sinkhorn_iters":4,"hc_eps":1e-6,
+        "rms_norm_eps":1e-6,"scoring_func":"sqrtsoftplus","routed_scaling_factor":1.5,
+        "swiglu_limit":10,"max_position_embeddings":128,"rope_theta":10000,
+        "compress_rope_theta":160000,"num_hash_layers":0,
+        "kv_source_layer_ids":[],"index_source_layer_ids":[],"num_nextn_predict_layers":1,
+        "dspark_block_size":4,"dspark_noise_token_id":125,"dspark_target_layer_ids":[0],
+        "dspark_markov_rank":64,"dspark_n_routed_experts":28,"dspark_num_experts_per_tok":6
+    }"#
+    .replace("MODEL", model)
+    .replace("QUANT", quant);
+    fs::write(dir.join("config.json"), config)?;
+
+    let mut t = RandomTensors {
+        rng: 0x9e37_79b9_7f4a_7c15,
+        headers: vec![],
+        data: vec![],
+    };
+    let unit = (3. / H as f32).sqrt();
+    t.bf16("embed.weight", &[VOCAB, H], 0., 1.);
+    t.bf16("head.weight", &[VOCAB, H], 0., unit);
+    t.bf16("norm.weight", &[H], 1., 0.25);
+    let mut layers = vec![("layers.0", EXPERTS), ("layers.1", EXPERTS)];
+    if v41 {
+        t.fp8("mtp.0.main_proj", H, H, block);
+        t.bf16("mtp.0.main_norm.weight", &[H], 1., 0.25);
+        t.bf16("mtp.0.norm.weight", &[H], 1., 0.25);
+        t.bf16("mtp.0.markov_head.embed.weight", &[VOCAB, 64], 0., 0.1);
+        t.bf16("mtp.0.markov_head.head.weight", &[VOCAB, 64], 0., 0.1);
+        t.bf16("mtp.0.confidence_head.proj.weight", &[1, H + 64], 0., unit);
+        layers.push(("mtp.0", EXPERTS));
+    } else {
+        t.bf16("hc_head_fn", &[4, 4 * H], 0., 0.01);
+        t.bf16("hc_head_base", &[4], 0., 0.5);
+        t.bf16("hc_head_scale", &[1], 1., 0.);
+    }
+    for (base, experts) in layers {
+        for tag in ["attn", "ffn"] {
+            t.bf16(&format!("{base}.hc_{tag}_fn"), &[24, 4 * H], 0., 0.01);
+            t.bf16(&format!("{base}.hc_{tag}_base"), &[24], 0., 0.5);
+            t.bf16(&format!("{base}.hc_{tag}_scale"), &[3], 1., 0.);
+            t.bf16(&format!("{base}.{tag}_norm.weight"), &[H], 1., 0.25);
+        }
+        for (name, n, k) in [
+            ("attn.wq_a", 1024, H),
+            ("attn.wq_b", 1024, 1024),
+            ("attn.wkv", 512, H),
+            ("attn.wo_a", 1024, 512),
+            ("attn.wo_b", H, 1024),
+            ("ffn.shared_experts.w1", 1024, H),
+            ("ffn.shared_experts.w2", H, 1024),
+            ("ffn.shared_experts.w3", 1024, H),
+        ] {
+            let name = format!("{base}.{name}");
+            if !v41 && name.ends_with("wo_a") {
+                t.bf16(&format!("{name}.weight"), &[n, k], 0., unit);
+            } else {
+                t.fp8(&name, n, k, block);
+            }
+        }
+        t.bf16(&format!("{base}.attn.q_norm.weight"), &[1024], 1., 0.25);
+        t.bf16(&format!("{base}.attn.kv_norm.weight"), &[512], 1., 0.25);
+        t.bf16(&format!("{base}.attn.attn_sink"), &[2], 0., 1.);
+        t.bf16(&format!("{base}.ffn.gate.weight"), &[experts, H], 0., unit);
+        t.bf16(&format!("{base}.ffn.gate.bias"), &[experts], 0., 0.1);
+    }
+    let header = format!("{{{}}}", t.headers.join(","));
+    let mut st = (header.len() as u64).to_le_bytes().to_vec();
+    st.extend(header.as_bytes());
+    st.extend(&t.data);
+    fs::write(dir.join("model.safetensors"), st)?;
+
+    let mut pack = |name: &str, experts: usize, widths: &[usize]| {
+        write_mx_pack(&dir.join(name), fp4, experts, H, widths, |_, weights, _| {
+            for w in weights {
+                *w = if fp4 { t.next() as u8 } else { t.e4m3() };
+            }
+        })?;
+        // One scale per 32 weights follows each component. Vary the exponent.
+        let path = dir.join(name);
+        let mut bytes = fs::read(&path)?;
+        for entry in PackCatalog::open(&path)?.entries {
+            for p in entry.components.iter().filter(|p| p.len > 0) {
+                let scales = p.len / if fp4 { 17 } else { 33 };
+                let end = p.offset as usize + p.len;
+                for s in &mut bytes[end - scales..end] {
+                    *s = t.e8m0(6);
+                }
+            }
+        }
+        fs::write(path, bytes)?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let ragged: Vec<_> = (0..2 * EXPERTS).map(|i| [32, 64, 96, 128][i % 4]).collect();
+    pack("experts.m3tis", EXPERTS, &ragged)?;
+    if v41 {
+        pack(weights::DSPARK_PACK_NAME, EXPERTS, &[64; EXPERTS])?;
+    }
+    Ok(tmp)
+}
+
+fn write_mx_pack(
+    path: &Path,
+    fp4: bool,
+    experts: usize,
+    h: usize,
+    widths: &[usize],
+    mut fill: impl FnMut(usize, &mut [u8], usize),
+) -> Result<()> {
+    let mut bytes = vec![0; 4096];
+    let mut toc = vec![0; 64 * widths.len()];
+    let mut stride = 0;
+    for (key, &width) in widths.iter().enumerate() {
+        if width == 0 {
+            continue;
+        }
+        let rec = &mut toc[key * 64..][..64];
+        rec[48..52].copy_from_slice(&(key as u32).to_le_bytes());
+        for p in 0..3 {
+            let k = if p == 2 { width } else { h };
+            let start = bytes.len();
+            let packed = width * h / if fp4 { 2 } else { 1 };
+            let len = packed + width * h / 32;
+            let aligned = m3tis_format::align_4k(len);
+            stride = stride.max(aligned);
+            bytes.resize(start + aligned, 0);
+            bytes[start + packed..start + len].fill(126);
+            fill(key, &mut bytes[start..start + packed], k);
+            rec[8 * p..8 * p + 8].copy_from_slice(&(start as u64).to_le_bytes());
+            rec[24 + 4 * p..28 + 4 * p].copy_from_slice(&(len as u32).to_le_bytes());
+            rec[36 + 4 * p..40 + 4 * p].copy_from_slice(&(aligned as u32).to_le_bytes());
+            rec[52 + p] = if fp4 { 8 } else { 16 };
+        }
+    }
+    bytes[..8].copy_from_slice(if fp4 {
+        m3tis_format::MAGIC_V4
+    } else {
+        m3tis_format::MAGIC_V5
+    });
+    bytes[8..12].copy_from_slice(&((widths.len() / experts) as u32).to_le_bytes());
+    bytes[12..16].copy_from_slice(&(experts as u32).to_le_bytes());
+    for (i, n) in [bytes.len(), toc.len(), stride, stride, stride]
+        .into_iter()
+        .enumerate()
+    {
+        bytes[16 + 8 * i..24 + 8 * i].copy_from_slice(&(n as u64).to_le_bytes());
+    }
+    bytes[56..60].copy_from_slice(&m3tis_format::PACK_FLAG_HAS_PRUNED.to_le_bytes());
+    bytes.extend(toc);
+    fs::write(path, bytes)?;
+    Ok(())
 }
 
 fn ragged_options() -> LoadOptions {
@@ -2011,4 +2214,180 @@ fn gpu_layer_major_v41_dspark_engram_reap() -> Result<()> {
 fn gpu_layer_major_intellect_mxfp8_and_flash_reap() -> Result<()> {
     layer_major_fixture("mx8")?;
     layer_major_fixture("flash")
+}
+
+/// The load switches only pick a faster path. Compare every output bit between them on
+/// nonzero dense weights, with more RAM experts per layer than the two PCIe ring buffers hold.
+fn fast_paths_are_bit_identical(v41: bool) -> Result<()> {
+    let ctx = CudaContext::new(0)?;
+    const ROWS: usize = 11;
+    let prompt: Vec<i32> = (0..24).map(|i| 3 + 17 * (i % 9)).collect();
+    for fp4 in [true, false] {
+        let tmp = dense_fixture(v41, fp4)?;
+        let dir = &tmp.0;
+        let pack = dir.join("experts.m3tis");
+        let draft = dir.join(weights::DSPARK_PACK_NAME);
+        // BF16 dense weights read the shared expert input before QAT.
+        for (native, q4_head) in [(true, false), (true, true), (false, false)] {
+            let opts = LoadOptions {
+                max_ctx: 96,
+                max_chunk_rows: ROWS,
+                prefill_batch: 2 * ROWS,
+                pack_dense_q4: native,
+                pack_head_q4: q4_head,
+                vram_gib: Some(0.05),
+                ram_gib: 0.1,
+                ..ragged_options()
+            };
+            let run = |off: &[&str], cpu: bool| -> Result<(Vec<i32>, Vec<u32>)> {
+                let mut engine =
+                    DeepseekV4Engine::load_with_settings(&ctx, dir, &pack, &opts, |k| {
+                        off.contains(&k).then(|| "0".into())
+                    })?;
+                engine.cfg.eos_tokens.clear();
+                let fast = !off.contains(&"M3TIS_DS4_FAST_DENSE");
+                let x = m3tis_cuda::deepseek_v4_ops::Bf16::new(&engine.state.last_logits)?;
+                for w in &engine.weights.layers {
+                    assert_eq!(matches!(w.oa, weights::GroupedWoA::Fp8(_)), fast && v41);
+                    for d in [&w.qa, &w.qb, &w.kv, &w.ob].into_iter().chain(&w.shared) {
+                        // V4.1 stores 32x32 blocks, which stay on the plain kernel.
+                        let batched = native.then(|| d.matrix().unwrap().batches_loads(x));
+                        assert_eq!(batched, native.then_some(!v41));
+                    }
+                }
+                assert_eq!(engine.kernels.ops.fast_dense, fast);
+                let batch_head = fast && !off.contains(&"M3TIS_DS4_BATCH_HEAD");
+                assert_eq!(engine.head_batch.is_some(), batch_head);
+
+                let small = engine.pool.catalog.entries[0].total_disk_bytes();
+                engine.pool = bounded_ragged_pool(&ctx, &pack, &opts, 8 * small)?;
+                engine.all_resident = false;
+                engine.pool.prewarm_vram_raw(&engine.stream, true, true)?;
+                assert!(engine.pool.all_experts_resident());
+                engine.wave.as_mut().unwrap().cpu_route =
+                    CpuRoute::new(&ctx, &engine.cfg, |k| match k {
+                        "M3TIS_CPU_MXFP4" => Some(u8::from(cpu).to_string()),
+                        "M3TIS_CPU_MXFP4_MAX_ROWS" => Some("2".into()),
+                        _ => None,
+                    })?;
+                if let Some(d) = &mut engine.dspark {
+                    d.pool = bounded_ragged_pool(&ctx, &draft, &opts, 0)?;
+                    d.resident = false;
+                    d.pool.prewarm_vram_raw(&engine.stream, true, true)?;
+                    assert!(d.pool.all_experts_resident());
+                }
+                engine.reset_pool_stats();
+
+                let mut tokens = vec![];
+                let mut logits = vec![];
+                let mut record = |row: Vec<f32>| {
+                    assert!(row.iter().all(|x| x.is_finite()) && row.iter().any(|&x| x != 0.));
+                    tokens.push(argmax(&row));
+                    logits.extend(row.into_iter().map(f32::to_bits));
+                    *tokens.last().unwrap()
+                };
+                // Prefill, then serial greedy decode through the captured graphs.
+                let mut serial = vec![record(engine.forward_logits(&prompt)?)];
+                assert_eq!(engine.layer_major_batches, [2 * ROWS]);
+                for i in 0..ROWS {
+                    engine.ingest(&serial[i..])?;
+                    serial.push(record(engine.last_logits_host()?));
+                }
+                let mut verify = |engine: &mut DeepseekV4Engine, batch: &[i32]| -> Result<usize> {
+                    engine.forward_logits(&prompt)?;
+                    engine.reset_pool_stats();
+                    let matched = engine.verify_lookup(batch)?;
+                    record(engine.last_logits_host()?);
+                    Ok(matched)
+                };
+                for rows in [2, 8, ROWS] {
+                    assert_eq!(verify(&mut engine, &serial[..rows])?, rows - 1);
+                }
+                // The widest batch skips the CPU route and overwrites a ring buffer in each layer.
+                let ring = 2 * m3tis_cache::PF_STAGE_SLOTS as u64;
+                assert!(engine.pool_stats().ram_hits > ring);
+                let mut wrong = serial[..ROWS].to_vec();
+                wrong[9] ^= 1;
+                assert_eq!(verify(&mut engine, &wrong)?, 8);
+                if v41 {
+                    let (draft, rows, _) = engine.draft_trace(8)?;
+                    tokens.extend(draft);
+                    logits.extend(rows.into_iter().map(f32::to_bits));
+                    // Each row picks six draft experts, and one draft expert fits in VRAM.
+                    assert!(engine.dspark.as_ref().unwrap().pool.stats.ram_hits >= 5);
+                }
+                let req = GenerateRequest {
+                    prompt_tokens: &prompt,
+                    vision_spans: &[],
+                    max_tokens: 16,
+                    max_drafts: 4,
+                    conf_threshold: 0.,
+                    temperature: 0.8,
+                    top_p: 0.95,
+                    min_p: 0.,
+                    seed: 7,
+                    fwd_opts: Default::default(),
+                };
+                engine.generate_stream(&req, &mut |token| {
+                    tokens.push(token);
+                    true
+                })?;
+                logits.extend(engine.last_logits_host()?.into_iter().map(f32::to_bits));
+
+                let stats = engine.pool_stats();
+                assert_eq!((stats.disk_misses, stats.disk_bytes), (0, 0));
+                assert!(stats.vram_hits > 0 && stats.ram_hits > 0);
+                assert_eq!(stats.cpu_hits > 0, cpu);
+
+                // Without the wave the same graphs must run the shared expert again.
+                let first = engine.forward_logits(&prompt[..1])?;
+                engine.wave = None;
+                assert_eq!(engine.forward_logits(&prompt[..1])?, first);
+                Ok((tokens, logits))
+            };
+            let switches = [
+                "M3TIS_DS4_FAST_DENSE",
+                "M3TIS_DS4_EARLY_ROUTER",
+                "M3TIS_DS4_BATCH_HEAD",
+            ];
+            let gpu = run(&switches, false)?;
+            for cpu in [false, true] {
+                if cpu && !fp4 {
+                    continue;
+                }
+                let (tokens, logits) = run(&switches, cpu)?;
+                let floats = |v: &[u32]| v.iter().copied().map(f32::from_bits).collect::<Vec<_>>();
+                assert_eq!(tokens, gpu.0);
+                compare_cosine("hybrid", &floats(&gpu.1), &floats(&logits), 0.05, 0.9999);
+                let mut cases = vec![vec![]];
+                cases.extend(switches.map(|s| vec![s]));
+                for off in cases {
+                    let (t, l) = run(&off, cpu)?;
+                    assert_eq!(l.len(), logits.len());
+                    let diffs = l.iter().zip(&logits).filter(|(a, b)| a != b).count();
+                    eprintln!(
+                        "v41={v41} fp4={fp4} fp8_dense={native} q4_head={q4_head} cpu={cpu} off={off:?}: \
+                         {diffs}/{} logit bit diffs, {} tokens equal={}",
+                        l.len(),
+                        t.len(),
+                        t == tokens
+                    );
+                    assert_eq!((diffs, &t), (0, &tokens));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn gpu_intellect_fast_paths_are_bit_identical() -> Result<()> {
+    fast_paths_are_bit_identical(false)
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn gpu_v41_fast_paths_are_bit_identical() -> Result<()> {
+    fast_paths_are_bit_identical(true)
 }

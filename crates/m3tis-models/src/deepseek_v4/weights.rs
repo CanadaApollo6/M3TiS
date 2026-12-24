@@ -7,7 +7,7 @@ use crate::{
     prefix_disk::StreamingHasher,
 };
 use m3tis_cuda::{
-    deepseek_v4_ops::{Bf16, Bytes, Fp8Matrix, Fp8ScaleKind},
+    deepseek_v4_ops::{Bf16, Bytes, Fp8Matrix, Fp8ScaleKind, grouped_wo_a_fp8_supported},
     exl3_dense::Exl3Weight,
     linear::Q4Weight,
 };
@@ -29,6 +29,8 @@ pub(super) enum DenseWeight {
 pub(super) type HeadWeight = DenseWeight;
 pub(super) enum GroupedWoA {
     Bf16(DeviceBuf),
+    /// UE8M0 scales only.
+    Fp8(DenseWeight),
     Exl3Slices(Vec<Exl3Weight>),
 }
 pub(super) struct Mix {
@@ -484,16 +486,22 @@ impl Loader<'_> {
                     .collect::<Result<_>>()?,
             )
         } else {
-            let DenseWeight::Bf16(buf, ..) = self.dense(
-                &format!("{a}.wo_a"),
-                c.groups * c.o_rank,
-                gi,
-                DenseMode::Bf16,
-            )?
-            else {
-                return Err("expected grouped wo_a weight or slices".into());
+            let (name, n) = (format!("{a}.wo_a"), c.groups * c.o_rank);
+            let [bn, bk] = c.block;
+            // The FP8 kernel computes the same bits as the BF16 one from half the VRAM.
+            let native = self.kernels.ops.fast_dense
+                && grouped_wo_a_fp8_supported(gi as u32, c.o_rank as u32, bn as u32, bk as u32)
+                && !matches!(fp8_scale(self.st, &name, n, gi, c.block), Ok((_, true)));
+            let mode = if native {
+                DenseMode::Native
+            } else {
+                DenseMode::Bf16
             };
-            GroupedWoA::Bf16(buf)
+            match self.dense(&name, n, gi, mode)? {
+                DenseWeight::Bf16(buf, ..) => GroupedWoA::Bf16(buf),
+                w @ DenseWeight::Fp8 { .. } => GroupedWoA::Fp8(w),
+                _ => return Err("expected grouped wo_a weight or slices".into()),
+            }
         };
         let compressor = if owned && r > 0 {
             Some(self.compressor(&format!("{a}.compressor"), 512, r)?)

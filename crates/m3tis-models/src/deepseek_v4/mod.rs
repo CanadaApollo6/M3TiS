@@ -41,6 +41,7 @@ struct TraceFiles {
 
 pub struct DeepseekV4Engine {
     graphs: Vec<Option<CudaGraphExec>>,
+    graphs_early_router: bool,
     ctx: Arc<CudaContext>,
     ckpt_dir: std::path::PathBuf,
     vision_spec: Option<VisionSpec>,
@@ -57,6 +58,7 @@ pub struct DeepseekV4Engine {
     expert_inters: Vec<i32>,
     scratch: Scratch,
     wave: Option<layers::WaveIo>,
+    head_batch: Option<layers::HeadBatch>,
     chunk_rows: usize,
     prefill_batch: usize,
     #[cfg(test)]
@@ -131,6 +133,11 @@ impl DeepseekV4Engine {
         setting: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
         let start = Instant::now();
+        // Each switch restores the previous path. None of them changes an output bit.
+        let on = |key: &str| setting(key).as_deref() != Some("0");
+        let fast_dense = on("M3TIS_DS4_FAST_DENSE");
+        let batch_head = fast_dense && on("M3TIS_DS4_BATCH_HEAD");
+        let early_router = on("M3TIS_DS4_EARLY_ROUTER");
         let raw = std::fs::read(dir.join("config.json"))?;
         let mut cfg = DeepseekV4Config::parse(&raw)?;
         let template = cfg.chat_template(dir)?;
@@ -166,7 +173,7 @@ impl DeepseekV4Engine {
         };
         let stream = ctx.stream()?;
         let (before_dense, _) = ctx.mem_info()?;
-        let kernels = Kernels::load(ctx, &cfg, chunk_rows, opts)?;
+        let kernels = Kernels::load(ctx, &cfg, chunk_rows, opts, fast_dense)?;
         st.enable_content_digest();
         let weights = Weights::load(
             ctx,
@@ -237,6 +244,7 @@ impl DeepseekV4Engine {
                         draft_inters,
                         resident,
                         chunk_rows,
+                        early_router,
                     )?)
                 }
                 Err(e)
@@ -312,11 +320,16 @@ impl DeepseekV4Engine {
             && cfg.pack_kind(&pool.catalog) == config::ExpertKind::Mxfp4
             && pool.all_experts_resident()
         {
-            CpuRoute::new(ctx, &cfg, setting)?
+            CpuRoute::new(ctx, &cfg, &setting)?
         } else {
             None
         };
-        let wave = layers::WaveIo::new(ctx, &cfg, chunk_rows, cpu_route)?;
+        let wave = layers::WaveIo::new(ctx, &cfg, chunk_rows, cpu_route, early_router)?;
+        let head_batch = if batch_head {
+            layers::HeadBatch::new(ctx, &cfg, &weights.head, chunk_rows)?
+        } else {
+            None
+        };
         let prefix_cache = PrefixCache::new(
             opts,
             &raw,
@@ -356,6 +369,7 @@ impl DeepseekV4Engine {
             vision_spec,
             dspark,
             graphs: (0..cfg.layers).map(|_| None).collect(),
+            graphs_early_router: false,
             graphs_enabled: std::env::var("M3TIS_NO_GRAPH").as_deref() != Ok("1"),
             all_resident,
             cfg,
@@ -368,6 +382,7 @@ impl DeepseekV4Engine {
             expert_inters,
             scratch,
             wave,
+            head_batch,
             chunk_rows,
             prefill_batch,
             #[cfg(test)]

@@ -5057,7 +5057,11 @@ impl TieredExpertPool {
         from_tier2_ram: bool,
         scales: &scales::Exl3ScaleBank,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.pf_stage_htod_wave_inner(compute_stream, buf, keys, from_tier2_ram, Some(scales))
+        self.pf_stage_htod_wave_inner(buf, keys, from_tier2_ram, Some(scales))?;
+        if !keys.is_empty() {
+            self.pf_wait_wave_copy(compute_stream, buf)?;
+        }
+        Ok(())
     }
 
     /// Format-agnostic variant of [`Self::pf_stage_htod_wave`] for self-contained expert slabs
@@ -5069,12 +5073,35 @@ impl TieredExpertPool {
         keys: &[usize],
         from_tier2_ram: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.pf_stage_htod_wave_inner(compute_stream, buf, keys, from_tier2_ram, None)
+        self.pf_copy_wave_raw(buf, keys, from_tier2_ram)?;
+        if !keys.is_empty() {
+            self.pf_wait_wave_copy(compute_stream, buf)?;
+        }
+        Ok(())
+    }
+
+    /// Copy half of [`Self::pf_stage_htod_wave_raw`], so a copy can start while the compute stream
+    /// still has unrelated work to enqueue. Call [`Self::pf_wait_wave_copy`] before reading `buf`.
+    pub fn pf_copy_wave_raw(
+        &mut self,
+        buf: usize,
+        keys: &[usize],
+        from_tier2_ram: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.pf_stage_htod_wave_inner(buf, keys, from_tier2_ram, None)
+    }
+
+    /// Make later work on `compute_stream` wait for the last copy into `pf_stage_vram[buf]`.
+    pub fn pf_wait_wave_copy(
+        &self,
+        compute_stream: &Stream,
+        buf: usize,
+    ) -> Result<(), m3tis_cuda::CudaError> {
+        compute_stream.wait(&self.pf_copy_done[buf])
     }
 
     fn pf_stage_htod_wave_inner(
         &mut self,
-        compute_stream: &Stream,
         buf: usize,
         keys: &[usize],
         from_tier2_ram: bool,
@@ -5141,7 +5168,6 @@ impl TieredExpertPool {
         }
         self.pf_copy_done[buf].record(&self.copy_stream)?;
         self.pf_copy_armed[buf] = true;
-        compute_stream.wait(&self.pf_copy_done[buf])?;
         Ok(())
     }
 

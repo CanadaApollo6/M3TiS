@@ -439,6 +439,50 @@ impl LinearKernels {
     pub fn linear_bf16(
         &self,
         stream: &Stream,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        w_ptr: CuDevicePtr,
+        out_ptr: CuDevicePtr,
+        out_stride: usize,
+        rows: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> Result<()> {
+        self.linear_bf16_dispatch(
+            stream, x_ptr, x_stride, w_ptr, out_ptr, out_stride, rows, n, k, out_f32, false,
+        )
+    }
+
+    /// One launch over at most 8 rows that is bit-identical to a single-row [`Self::linear_bf16`]
+    /// call per row. The tensor-core kernels `linear_bf16` picks for several rows round differently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_bf16_rowwise(
+        &self,
+        stream: &Stream,
+        x_ptr: CuDevicePtr,
+        x_stride: usize,
+        w_ptr: CuDevicePtr,
+        out_ptr: CuDevicePtr,
+        out_stride: usize,
+        rows: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> Result<()> {
+        assert!(
+            rows <= 8,
+            "linear_bf16_rowwise takes at most 8 rows, got {rows}"
+        );
+        self.linear_bf16_dispatch(
+            stream, x_ptr, x_stride, w_ptr, out_ptr, out_stride, rows, n, k, out_f32, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_bf16_dispatch(
+        &self,
+        stream: &Stream,
         mut x_ptr: CuDevicePtr,
         x_stride: usize,
         mut w_ptr: CuDevicePtr,
@@ -448,6 +492,7 @@ impl LinearKernels {
         n: usize,
         k: usize,
         out_f32: bool,
+        rowwise: bool,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -471,14 +516,16 @@ impl LinearKernels {
         ];
         let tc64_ctas = ((n + 127) / 128) * ((rows + 63) / 64);
         let tc16_ctas = ((n + 63) / 64) * ((rows + 15) / 16);
-        if rows >= 32 && n >= 256 && tc64_ctas >= 32 && k % 64 == 0 && x_stride % 8 == 0 {
+        if !rowwise && rows >= 32 && n >= 256 && tc64_ctas >= 32 && k % 64 == 0 && x_stride % 8 == 0
+        {
             let gx = ((n + 127) / 128) as u32;
             let gy = ((rows + 63) / 64) as u32;
             unsafe {
                 self.linear_bf16_tc64
                     .launch((gx, gy, 1), (256, 1, 1), 0, stream, &mut args)
             }
-        } else if ((rows >= 128 && n >= 256 && tc16_ctas >= 16) || (rows >= 2 && n >= 1024))
+        } else if !rowwise
+            && ((rows >= 128 && n >= 256 && tc16_ctas >= 16) || (rows >= 2 && n >= 1024))
             && k % 64 == 0
             && x_stride % 8 == 0
         {
@@ -738,6 +785,125 @@ mod tests {
             nb += (y as f64) * (y as f64);
         }
         dot / (na.sqrt() * nb.sqrt())
+    }
+
+    /// Uploads in 32 MiB pieces, so a full lm_head does not need a host copy.
+    fn random_bf16(ctx: &Arc<CudaContext>, s: &Stream, n: usize, scale: f32) -> DeviceBuf {
+        let buf = ctx.alloc_device(n * 2).unwrap();
+        let mut state = 3u32;
+        for start in (0..n).step_by(1 << 24) {
+            let part: Vec<u16> = (start..n.min(start + (1 << 24)))
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    f32_to_bf16(((state >> 8) as f32 / 8388608. - 1.) * scale)
+                })
+                .collect();
+            unsafe {
+                s.htod_async(buf.at(start * 2), part.as_ptr().cast(), part.len() * 2)
+                    .unwrap()
+            };
+            s.synchronize().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn bf16_rowwise_batch_is_bit_identical_to_single_rows() {
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+        // The last shape is the INTELLECT-4 lm_head. The first two take the m8 kernel, and
+        // 1056 leaves a partial 256-wide pass.
+        for (n, k) in [
+            (512usize, 256usize),
+            (1024, 4096),
+            (2047, 1056),
+            (4096, 128),
+            (129280, 4096),
+        ] {
+            let w = random_bf16(&ctx, &s, n * k, 0.125);
+            let x = random_bf16(&ctx, &s, 8 * k, 4.);
+            let zeros = vec![0i32; 8 * n];
+            for rows in [1usize, 2, 3, 5, 8] {
+                for out_f32 in [true, false] {
+                    let elem = if out_f32 { 4 } else { 2 };
+                    let one = crate::tests::upload(&ctx, &s, &zeros);
+                    let batch = crate::tests::upload(&ctx, &s, &zeros);
+                    for r in 0..rows {
+                        lin.linear_bf16(
+                            &s,
+                            x.at(r * k * 2),
+                            k,
+                            w.ptr(),
+                            one.at(r * n * elem),
+                            n,
+                            1,
+                            n,
+                            k,
+                            out_f32,
+                        )
+                        .unwrap();
+                    }
+                    lin.linear_bf16_rowwise(
+                        &s,
+                        x.ptr(),
+                        k,
+                        w.ptr(),
+                        batch.ptr(),
+                        n,
+                        rows,
+                        n,
+                        k,
+                        out_f32,
+                    )
+                    .unwrap();
+                    let a: Vec<i32> = crate::tests::read(&s, &one);
+                    let b: Vec<i32> = crate::tests::read(&s, &batch);
+                    let diffs = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+                    assert!(a.iter().filter(|&&v| v != 0).count() > rows * n / 4);
+                    if rows == 8 && out_f32 {
+                        eprintln!(
+                            "lm_head {k}->{n} rows={rows}: {diffs} FP32 bit diffs of {}",
+                            rows * n
+                        );
+                    }
+                    assert_eq!(diffs, 0, "n={n} k={k} rows={rows} f32={out_f32}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q4_batch_of_eight_rows_is_bit_identical_to_single_rows() {
+        let ctx = CudaContext::new(0).unwrap();
+        let s = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+        // The last shape is the INTELLECT-4 lm_head.
+        for (n, k) in [(2047usize, 256usize), (4096, 1280), (129280, 4096)] {
+            let bf16 = random_bf16(&ctx, &s, n * k, 0.125);
+            let w = lin.pack_bf16_to_q4(&ctx, &s, bf16.ptr(), n, k).unwrap();
+            let x = random_bf16(&ctx, &s, 8 * k, 4.);
+            let zeros = vec![0i32; 8 * n];
+            let one = crate::tests::upload(&ctx, &s, &zeros);
+            for r in 0..8 {
+                lin.linear_q4(&s, x.at(r * k * 2), k, &w, one.at(r * n * 4), n, 1, true)
+                    .unwrap();
+            }
+            let a: Vec<i32> = crate::tests::read(&s, &one);
+            assert!(a.iter().filter(|&&v| v != 0).count() > 7 * n);
+            for rows in 2..=8 {
+                let batch = crate::tests::upload(&ctx, &s, &zeros);
+                lin.linear_q4(&s, x.ptr(), k, &w, batch.ptr(), n, rows, true)
+                    .unwrap();
+                let b: Vec<i32> = crate::tests::read(&s, &batch);
+                let diffs = a[..rows * n].iter().zip(&b).filter(|(x, y)| x != y).count();
+                eprintln!(
+                    "q4 lm_head {k}->{n} rows={rows}: {diffs} FP32 bit diffs of {}",
+                    rows * n
+                );
+                assert_eq!(diffs, 0);
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use super::*;
 use m3tis_cache::cpu_mxfp4::{Budget, CpuMxfp4ExpertJob, MAX_ROWS, Miss};
 use m3tis_cache::{PF_RING_BUFS, PF_WAVE_SLOTS};
-use m3tis_cuda::PinnedHostBuf;
+use m3tis_cuda::{Event, PinnedHostBuf};
 use std::ops::Range;
 
 pub struct WaveIo {
@@ -10,6 +10,10 @@ pub struct WaveIo {
     weights: PinnedHostBuf,
     host: PinnedHostBuf,
     device: DeviceBuf,
+    /// Recorded behind the router downloads. The compute stream is in order, so it also
+    /// covers every earlier use of the pinned buffers here and in the CPU route.
+    ready: Event,
+    pub(super) early_router: bool,
     pub(in crate::deepseek_v4) cpu_route: Option<CpuRoute>,
 }
 
@@ -19,6 +23,7 @@ impl WaveIo {
         c: &DeepseekV4Config,
         rows: usize,
         cpu_route: Option<CpuRoute>,
+        early_router: bool,
     ) -> Result<Option<Self>> {
         if c.kind == ExpertKind::Exl3 {
             return Ok(None);
@@ -31,6 +36,8 @@ impl WaveIo {
             weights: ctx.alloc_pinned(routes * 4)?,
             host: ctx.alloc_pinned(bytes)?,
             device: ctx.alloc_device(bytes)?,
+            ready: ctx.event()?,
+            early_router,
             cpu_route,
         }))
     }
@@ -182,10 +189,11 @@ impl Block<'_> {
     pub(super) fn exclusive_wave(
         &self,
         l: usize,
+        w: &Layer,
         pool: &mut TieredExpertPool,
         io: &mut WaveIo,
     ) -> Result<()> {
-        let result = self.run_waves(l, pool, io);
+        let result = self.run_waves(l, w, pool, io);
         if result.is_err() {
             // A partial DMA or launch can fail before its ring event is recorded.
             // Drain both streams before releasing slots or reusing pinned storage.
@@ -201,7 +209,13 @@ impl Block<'_> {
         result
     }
 
-    fn run_waves(&self, l: usize, pool: &mut TieredExpertPool, io: &mut WaveIo) -> Result<()> {
+    fn run_waves(
+        &self,
+        l: usize,
+        w: &Layer,
+        pool: &mut TieredExpertPool,
+        io: &mut WaveIo,
+    ) -> Result<()> {
         let (s, b, c) = (self.s, self.b, self.c);
         let base = l * c.experts;
         let n = self.rows * c.topk;
@@ -212,8 +226,9 @@ impl Block<'_> {
         // Only the backbone installs a CPU route. The caller already gated the
         // exclusive path on complete coverage and no REAP calibration or trace.
         let mut cpu = io.cpu_route.as_mut().filter(|_| self.rows <= MAX_ROWS);
+        let x = if io.early_router { &b.xq } else { &b.x };
         if let Some(route) = &mut cpu {
-            route.download(s, b.x.ptr(), self.rows * c.h)?;
+            route.download(s, x.ptr(), self.rows * c.h)?;
         }
         // All downloads and the prior layer's uploads use this stream.
         // This single router fence also makes the pinned host schedule reusable.
@@ -221,7 +236,14 @@ impl Block<'_> {
             s.dtoh_async(io.ids.as_mut_ptr(), b.ids.ptr(), n * 4)?;
             s.dtoh_async(io.weights.as_mut_ptr(), b.weights.ptr(), n * 4)?;
         }
-        s.synchronize()?;
+        if io.early_router {
+            // The GPU works on the shared expert while the host plans the waves.
+            io.ready.record(s)?;
+            self.shared_expert(w)?;
+            io.ready.synchronize()?;
+        } else {
+            s.synchronize()?;
+        }
         let picks = Picks::new(
             base,
             &self.expert_inters[base..base + c.experts],
@@ -271,12 +293,17 @@ impl Block<'_> {
                     .unwrap()
                     .submit(&cpu_jobs, c, self.rows, self.qat_block(c.inter))
             });
+            if io.early_router
+                && let Some(keys) = ram.chunks(PF_WAVE_SLOTS).next()
+            {
+                pool.pf_copy_wave_raw(0, keys, true)?;
+            }
             unsafe { s.htod_async(dev.ptr(), io.host.as_ptr(), bytes)? };
             // Down projection overwrites the gathered inputs only after gate/up has
             // consumed them. Disjoint route ranges survive until the final FP32 sum.
             self.k.reduce.gather_rows_bf16(
                 s,
-                b.x.ptr(),
+                x.ptr(),
                 dev.ptr(),
                 b.combined.ptr(),
                 cpu_start,
@@ -305,7 +332,10 @@ impl Block<'_> {
                 let buf = wave % PF_RING_BUFS;
                 // copy_stream waits for the last reader of this buffer. Compute waits
                 // only after the preceding wave has already been enqueued.
-                pool.pf_stage_htod_wave_raw(s, buf, keys, true)?;
+                if wave > 0 || !io.early_router {
+                    pool.pf_copy_wave_raw(buf, keys, true)?;
+                }
+                pool.pf_wait_wave_copy(s, buf)?;
                 run(pool, waves[wave + 1].clone(), true)?;
                 pool.pf_mark_wave_compute_done(s, buf)?;
             }

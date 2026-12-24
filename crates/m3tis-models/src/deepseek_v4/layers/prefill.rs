@@ -313,6 +313,7 @@ impl DeepseekV4Engine {
                         .as_ref()
                         .zip(bufs.taps.as_ref())
                         .map(|(d, taps)| (d, taps, start)),
+                    false,
                 )?;
                 if let Some(indices) = &bufs.indices
                     && w.indexer.is_some()
@@ -378,7 +379,7 @@ impl DeepseekV4Engine {
                     if c.variant == Variant::V41 {
                         bufs.restore(s, &b.pre, &bufs.pre, start, n)?;
                     }
-                    self.project_logits(&block, n - 1)?;
+                    block.project_logits(&self.weights, n - 1, 1, &self.state.last_logits)?;
                 }
             }
         }
