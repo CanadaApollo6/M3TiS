@@ -721,10 +721,13 @@ fn gpu(mode: &str) -> Result<()> {
     engine.chunk_rows = 3;
     compare("chunked", &engine.forward_logits(&tokens)?, &logits, 0.);
     engine.chunk_rows = 1;
+    // Exercise singleton graph capture and replay even for a long prompt.
+    engine.prefill_batch = 1;
     compare("eager", &engine.forward_logits(&tokens)?, &logits, 0.);
     engine.graphs_enabled = true;
     compare("graphs", &engine.forward_logits(&tokens)?, &logits, 0.);
     assert!(engine.graphs.iter().all(Option::is_some));
+    engine.prefill_batch = opts.prefill_batch.min(opts.max_ctx);
     assert_eq!(engine.pool.stats.disk_bytes, 0);
     engine.chunk_rows = 7;
     let mid = tokens.len() - 4;
@@ -1275,4 +1278,292 @@ fn converted_mx_trunk_preserves_mxfp8_draft_and_qat_cpu() -> Result<()> {
         widths.into_iter().map(|w| w as i32).collect::<Vec<_>>()
     );
     Ok(())
+}
+
+fn compare_prefill_state(a: &DeepseekV4Engine, b: &DeepseekV4Engine) -> Result<()> {
+    assert_eq!(a.state.pos, b.state.pos);
+    assert_eq!(a.state.prefix_tokens, b.state.prefix_tokens);
+    assert_eq!(a.state.vision_spans, b.state.vision_spans);
+    assert_eq!(
+        a.state.hash.as_ref().map(|h| h.snapshot_tail()),
+        b.state.hash.as_ref().map(|h| h.snapshot_tail())
+    );
+    let logits = a.last_logits_host()?;
+    assert!(logits.iter().all(|x| x.is_finite()) && logits.iter().any(|&x| x != 0.));
+    assert_eq!(logits, b.last_logits_host()?);
+    let regions = |e: &DeepseekV4Engine| -> Result<Vec<Vec<u8>>> {
+        let mut regions = e.state.regions(&e.cfg, e.state.pos);
+        if let Some(draft) = &e.state.draft {
+            assert_eq!(draft.pos, e.state.pos);
+            assert_eq!(draft.valid_from, draft.pos.saturating_sub(e.cfg.window));
+            regions.extend(draft.rings.iter().map(|r| (r, r.len())));
+        }
+        regions
+            .into_iter()
+            .filter(|(_, n)| *n != 0)
+            .map(|(buf, n)| download(&e.stream, buf, n))
+            .collect()
+    };
+    let (expected, actual) = (regions(a)?, regions(b)?);
+    assert_eq!(expected.len(), actual.len());
+    for (i, (left, right)) in expected.iter().zip(&actual).enumerate() {
+        assert_eq!(left.len(), right.len());
+        assert_eq!(
+            left.iter().zip(right).position(|(x, y)| x != y),
+            None,
+            "first differing byte of live region {i}"
+        );
+    }
+    Ok(())
+}
+
+fn compare_calibration(
+    dir: &Path,
+    a: &mut DeepseekV4Engine,
+    b: &mut DeepseekV4Engine,
+    tokens: &[i32],
+    spans: &[VisionEmbedSpan<'_>],
+) -> Result<()> {
+    let dirs = [dir.join("chunked"), dir.join("layer_major")];
+    for (engine, path) in [&mut *a, &mut *b].into_iter().zip(&dirs) {
+        engine.set_reap_calibration(true)?;
+        engine.set_reap_trace_dir(Some(path))?;
+        assert_eq!(engine.prepare_prompt(tokens, spans)?.tokens, 0);
+        engine.set_reap_trace_dir(None)?;
+        assert_eq!(engine.state.prefix_tokens, tokens);
+    }
+    compare_prefill_state(a, b)?;
+    let expected = a.take_reap_profile().unwrap();
+    assert_eq!(expected.total_tokens, tokens.len() as u64);
+    assert_eq!(
+        expected.stats.iter().map(|s| s.count).sum::<u64>(),
+        (a.cfg.layers * tokens.len() * a.cfg.topk) as u64
+    );
+    assert_eq!(expected, b.take_reap_profile().unwrap());
+    assert_eq!(a.expert_hits(), b.expert_hits());
+    assert!(a.layer_major_batches.is_empty());
+    assert!(!b.layer_major_batches.is_empty());
+    for l in 0..a.cfg.layers {
+        let file = format!("layer_{l:02}.bin");
+        let left = fs::read(dirs[0].join(&file))?;
+        let right = fs::read(dirs[1].join(&file))?;
+        assert_eq!(
+            left.len(),
+            16 * tokens.len().div_ceil(a.chunk_rows)
+                + tokens.len() * (a.cfg.h * 2 + a.cfg.topk * 8)
+        );
+        assert_eq!(left.len(), right.len());
+        assert_eq!(
+            left.iter().zip(right).position(|(&x, y)| x != y),
+            None,
+            "first differing byte of {file}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn gpu_layer_major_ragged_cold_reads_and_recovery() -> Result<()> {
+    let ctx = CudaContext::new(0)?;
+    let tokens: Vec<i32> = (0..16).map(|i| (i * 29 + 7) % 128).collect();
+    for fp4 in [true, false] {
+        let tmp = ragged_fixture(fp4, false)?;
+        let dir = &tmp.0;
+        let pack = dir.join("experts.m3tis");
+        let mut opts = ragged_options();
+        let mut a = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+        opts.prefill_batch = 8;
+        opts.prewarm_vram = false;
+        let mut b = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+        assert!(a.has_drafter() && b.has_drafter());
+        assert!(!b.all_resident);
+        compare_calibration(dir, &mut a, &mut b, &tokens, &[])?;
+        assert_eq!(b.layer_major_batches, [6, 6, 4]);
+        // Both experts get every row, requiring multiple launches per lease.
+        let bytes: usize = b
+            .pool
+            .catalog
+            .entries
+            .iter()
+            .map(|e| e.total_disk_bytes())
+            .sum();
+        assert_eq!(b.pool_stats().disk_misses, 3 * 2 * 2);
+        assert_eq!(b.pool_stats().disk_bytes, (3 * bytes) as u64);
+        assert_eq!(b.expert_hits(), [0, 16, 16, 0, 16, 16]);
+        assert_eq!(a.draft_trace(8)?, b.draft_trace(8)?);
+
+        // Fail after the first layer has filled KV and streamed its experts.
+        let bad = dir.join("bad");
+        fs::create_dir(&bad)?;
+        fs::write(bad.join("layer_01.bin"), [])?;
+        b.set_reap_trace_dir(Some(&bad))?;
+        b.state.reset(&b.stream)?;
+        assert!(b.ingest(&tokens).is_err());
+        assert_eq!(b.state.pos, 0);
+        assert_eq!(b.state.draft.as_ref().unwrap().pos, 0);
+        assert!(b.state.prefix_tokens.is_empty());
+        b.set_reap_trace_dir(None)?;
+        b.prefill_batch = 16;
+        b.forward_logits(&tokens)?;
+        assert_eq!(b.layer_major_batches.last(), Some(&16));
+        compare_prefill_state(&a, &b)?;
+    }
+    Ok(())
+}
+
+fn layer_major_fixture(mode: &str) -> Result<()> {
+    let tmp = fixture(mode)?;
+    let dir = &tmp.0;
+    let pack = dir.join("experts.m3tis");
+    let draft = matches!(mode, "vl" | "draft_exl");
+    let ctx = CudaContext::new(0)?;
+    let mut opts = LoadOptions {
+        max_ctx: 144,
+        max_chunk_rows: 11,
+        prefill_batch: 11,
+        pack_head_q4: false,
+        vram_gib: Some(0.01),
+        ram_gib: 0.02,
+        prewarm_vram: true,
+        prewarm_cold: true,
+        prefix_cache_slots: 2,
+        prefix_cache_dir: Some(dir.join("cache")),
+        prefix_cache_max_gib: 0.1,
+        engram_dir: (mode == "draft_exl").then(|| dir.join("external")),
+        disable_drafter: false,
+        ..Default::default()
+    };
+    let mut a = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+    opts.prefill_batch = 35;
+    opts.prewarm_vram = false;
+    let mut b = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+    for engine in [&a, &b] {
+        assert_eq!(engine.has_drafter(), draft);
+        assert_eq!(engine.weights.store.is_some(), draft);
+        assert_eq!(engine.chunk_rows, 11);
+        if draft {
+            assert_eq!(
+                engine.dspark.as_ref().unwrap().config().target_layers,
+                [1, 4, 5]
+            );
+        } else if mode == "mx8" {
+            assert_eq!(engine.cfg.kind, ExpertKind::Mxfp8);
+            assert_eq!(engine.cfg.ratios, [0, 4, 128]);
+        }
+    }
+    let mut tokens: Vec<i32> = (0..if draft { 65 } else { 131 })
+        .map(|i| (i * 29 + 7) % 128)
+        .collect();
+    let mut spans = vec![];
+    let image;
+    if mode == "vl" {
+        image = fs::read(dir.join("image.bin"))?
+            .chunks_exact(2)
+            .map(|v| u16::from_le_bytes(v.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        let len = image.len() / a.cfg.h;
+        let start = 31;
+        assert!(len > 2);
+        tokens[start..start + len].fill(126);
+        spans.push(VisionEmbedSpan {
+            token_start: start,
+            token_len: len,
+            grid_thw: [1, 1, len],
+            embeds_bf16: &image,
+            content_sha256: [42; 32],
+        });
+    }
+    compare_calibration(dir, &mut a, &mut b, &tokens, &spans)?;
+    assert_eq!(
+        b.layer_major_batches,
+        if draft {
+            vec![33, 32]
+        } else {
+            vec![33, 33, 33, 32]
+        }
+    );
+    assert!(b.pool_stats().disk_misses > 0);
+    if draft {
+        assert_eq!(a.draft_trace(8)?, b.draft_trace(8)?);
+    }
+    // Force a mix of resident and pinned RAM slots. Count the distinct
+    // routed RAM keys in each batch independently from the trace frames.
+    let stride = b.pool.catalog.max_strides.iter().sum::<usize>();
+    let vram = (m3tis_cache::PF_STAGE_SLOTS + 2) * stride;
+    b.pool = TieredExpertPool::open_bounded(
+        &ctx,
+        &pack,
+        vram as f64 / GIB,
+        opts.ram_gib,
+        opts.ram_policy,
+        false,
+        1,
+    )?;
+    let (v, r, _) = b.pool.prewarm_vram_raw(&b.stream, true, true)?;
+    assert!(v > 0 && r > 0);
+    assert_eq!(v + r, b.pool.catalog.live_experts());
+    let mut expected_ram = 0;
+    for l in 0..b.cfg.layers {
+        let file = dir.join("chunked").join(format!("layer_{l:02}.bin"));
+        let trace = m3tis_format::reap::ReapTrace::read(&fs::read(file)?, l)?;
+        for batch in trace.tags.chunks(33 * b.cfg.topk) {
+            let routed = batch
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            for id in routed {
+                let key = l * b.cfg.experts + id as usize;
+                if b.pool.vram_cache.peek(key).is_none() {
+                    expected_ram += 1;
+                }
+            }
+        }
+    }
+    assert!(expected_ram > 0);
+    b.reset_pool_stats();
+    b.state.reset(&b.stream)?;
+    b.ingest_with_vision(&tokens, &spans)?;
+    b.state.vision_spans = spans.iter().map(VisionSpanKey::from_span).collect();
+    compare_prefill_state(&a, &b)?;
+    assert_eq!(b.pool_stats().ram_hits, expected_ram);
+    assert_eq!(b.pool_stats().disk_misses, 0);
+
+    // Check a prefix serialized by layer-major ingest in a fresh engine and
+    // resume on an odd boundary, without calibration forcing a cache reset.
+    b.state.reset(&b.stream)?;
+    b.prepare(&tokens[..17])?;
+    drop(b);
+    opts.prefill_batch = 0;
+    let mut b = DeepseekV4Engine::load(&ctx, dir, &pack, &opts)?;
+    assert_eq!(b.prefill_batch, opts.max_ctx);
+    let hit = b.prepare_prompt(&tokens, &spans)?;
+    assert!(hit.disk);
+    assert_eq!(hit.tokens, 17);
+    assert_eq!(b.layer_major_batches, [tokens.len() - 17]);
+    a.state.reset(&a.stream)?;
+    a.ingest(&tokens[..17])?;
+    a.ingest_with_vision(&tokens[17..], &spans)?;
+    a.state.vision_spans = spans.iter().map(VisionSpanKey::from_span).collect();
+    compare_prefill_state(&a, &b)?;
+    let anchor = argmax(&a.last_logits_host()?);
+    a.ingest(&[anchor])?;
+    b.ingest(&[anchor])?;
+    compare_prefill_state(&a, &b)?;
+    assert_eq!(a.verify_lookup(&[3, 4, 5])?, b.verify_lookup(&[3, 4, 5])?);
+    compare_prefill_state(&a, &b)
+}
+
+#[test]
+#[ignore = "requires CUDA and the vl, draft_exl upstream fixtures"]
+fn gpu_layer_major_v41_dspark_engram_reap() -> Result<()> {
+    layer_major_fixture("vl")?;
+    layer_major_fixture("draft_exl")
+}
+
+#[test]
+#[ignore = "requires CUDA and the mx8, flash upstream fixtures"]
+fn gpu_layer_major_intellect_mxfp8_and_flash_reap() -> Result<()> {
+    layer_major_fixture("mx8")?;
+    layer_major_fixture("flash")
 }

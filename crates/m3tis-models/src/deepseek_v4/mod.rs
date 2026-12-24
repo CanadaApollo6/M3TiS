@@ -55,6 +55,9 @@ pub struct DeepseekV4Engine {
     expert_inters: Vec<i32>,
     scratch: Scratch,
     chunk_rows: usize,
+    prefill_batch: usize,
+    #[cfg(test)]
+    layer_major_batches: Vec<usize>,
     prefix_cache: PrefixCache,
     summary: LoadSummary,
     reap_profile: Option<ReapProfile>,
@@ -127,21 +130,27 @@ impl DeepseekV4Engine {
         if draft_cfg.is_none() {
             cfg.dspark = None;
         }
-        let prefill = if opts.prefill_batch == 0 {
+        let tile_cap = if opts.prefill_batch == 0 {
             16
         } else {
             opts.prefill_batch
-        };
+        }
+        .min(opts.max_ctx);
         let chunk_rows = opts
             .max_chunk_rows
             .clamp(1, 256)
             .min(opts.max_ctx)
-            .min(prefill)
+            .min(tile_cap)
             .max(
                 cfg.dspark
                     .as_ref()
                     .map_or(1, |ds| (ds.block_size + 1).min(opts.max_ctx)),
             );
+        let prefill_batch = if opts.prefill_batch == 0 {
+            chunk_rows
+        } else {
+            tile_cap.max(chunk_rows)
+        };
         let stream = ctx.stream()?;
         let (before_dense, _) = ctx.mem_info()?;
         let kernels = Kernels::load(ctx, &cfg, chunk_rows, opts)?;
@@ -331,6 +340,9 @@ impl DeepseekV4Engine {
             expert_inters,
             scratch,
             chunk_rows,
+            prefill_batch,
+            #[cfg(test)]
+            layer_major_batches: Vec::new(),
             prefix_cache,
             summary,
             reap_profile: None,

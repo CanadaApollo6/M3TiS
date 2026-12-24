@@ -1730,13 +1730,21 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     };
     let prefill_batch: usize = parse_flag(args, "--prefill-batch", if arch.is_qwen4() {
         m3tis_models::qwen4_exp::PREFILL_BATCH
-    } else if arch == ModelArch::DeepseekV4 { 8 } else if arch == ModelArch::Ernie55 {
+    } else if arch == ModelArch::Ernie55 {
         m3tis_models::ernie55::PREFILL_BATCH
     } else { 2048 });
     let chunk_rows: usize = parse_flag(
         args,
         "--chunk-rows",
-        if prefill_batch > 0 { 256.min(max_ctx) } else if max_ctx > 2051 { 256 } else { 16 },
+        if arch == ModelArch::DeepseekV4 {
+            8.min(max_ctx)
+        } else if prefill_batch > 0 {
+            256.min(max_ctx)
+        } else if max_ctx > 2051 {
+            256
+        } else {
+            16
+        },
     );
     let save_zipf: String = parse_flag(args, "--save-zipf", String::new());
     let warm_runs: usize = parse_flag(args, "--warm-runs", 1).max(1);
@@ -2779,14 +2787,21 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         args,
         "--prefill-batch",
         if is_qwen4 { m3tis_models::qwen4_exp::PREFILL_BATCH }
-        else if detected_arch == Some(ModelArch::DeepseekV4) { 8 }
         else if detected_arch == Some(ModelArch::Ernie55) { m3tis_models::ernie55::PREFILL_BATCH }
         else { cat.map_or(2048, |c| c.default_prefill_batch) },
     );
     let chunk_rows: usize = parse_flag(
         args,
         "--chunk-rows",
-        if prefill_batch > 0 { 256.min(max_ctx) } else if max_ctx > 2051 { 256 } else { 16 },
+        if detected_arch == Some(ModelArch::DeepseekV4) {
+            8.min(max_ctx)
+        } else if prefill_batch > 0 {
+            256.min(max_ctx)
+        } else if max_ctx > 2051 {
+            256
+        } else {
+            16
+        },
     );
     let prefix_cache_slots: usize = parse_flag(args, "--prefix-cache-slots", 4);
     let pfx_dir_str: String = parse_flag(args, "--prefix-cache-dir", String::new());

@@ -1,3 +1,5 @@
+mod prefill;
+
 use super::{config::ExpertKind, state::PartialGroup, weights::*, *};
 use crate::nemotron_h::weights::upload_slice;
 use m3tis_cuda::{
@@ -696,7 +698,7 @@ impl Block<'_> {
         w: &Layer,
         state: &State,
         images: bool,
-        draft: Option<&dspark::Dspark>,
+        draft: Option<(&dspark::Dspark, &DeviceBuf, usize)>,
     ) -> Result<()> {
         let b = self.b;
         let c = self.c;
@@ -725,13 +727,14 @@ impl Block<'_> {
                 c.eps,
             )?;
         }
-        if let Some(d) = draft {
+        if let Some((d, taps, start)) = draft {
             let targets = &d.config().target_layers;
             if let Ok(slot) = targets.binary_search(&l) {
+                let width = targets.len() * c.h;
                 ops.stream_mean_tap(
                     s,
                     view(&b.h)?,
-                    view(&d.taps)?,
+                    Bf16::new(taps)?.slice(start * width, n * width)?,
                     n as u32,
                     c.h as u32,
                     targets.len() as u32,
@@ -820,14 +823,22 @@ impl Block<'_> {
     }
 }
 
-enum MxBatch {
+enum MxBatch<'a> {
     Resident,
     Staged(usize),
-    Calibrate { row: usize, pick: usize },
+    Calibrate {
+        row: usize,
+        pick: usize,
+    },
+    Prefill {
+        staged: bool,
+        weights: Option<F32<'a>>,
+        out: Bf16<'a>,
+    },
 }
 
 impl Block<'_> {
-    fn mx(&self, pool: &TieredExpertPool, batch: MxBatch) -> Result<()> {
+    fn mx(&self, pool: &TieredExpertPool, batch: MxBatch<'_>) -> Result<()> {
         let c = self.c;
         let b = self.b;
         let s = self.s;
@@ -835,6 +846,7 @@ impl Block<'_> {
             MxBatch::Resident => (0, self.rows, c.topk, 0),
             MxBatch::Staged(row) => (row, 1, c.topk, 0),
             MxBatch::Calibrate { row, pick } => (row, 1, 1, pick),
+            MxBatch::Prefill { .. } => (0, self.rows, 1, 0),
         };
         let slots = I32::new(&b.slots)?.slice(start, rows * k)?;
         let inters = I32::new(&b.inters)?.slice(start, rows * k)?;
@@ -846,12 +858,17 @@ impl Block<'_> {
         };
         let (i, h) = (c.inter, c.h);
         let matrix = |p: usize, n: usize, k: usize| {
-            let (slab, split) = if matches!(batch, MxBatch::Resident) {
+            let (slab, split) = if matches!(
+                batch,
+                MxBatch::Resident | MxBatch::Prefill { staged: false, .. }
+            ) {
                 let (hot, cold) = pool.vram_hot_cold_slots();
                 (
                     pool.vram_slab(p),
                     (cold != 0).then(|| (hot, pool.cold_stride(p))),
                 )
+            } else if matches!(batch, MxBatch::Prefill { .. }) {
+                (pool.pf_stage_vram(p), None)
             } else {
                 (&b.stage[p], None)
             };
@@ -870,7 +887,9 @@ impl Block<'_> {
         let down = matrix(2, h, i)?;
         let x = Bf16::new(&b.x)?.slice(row * h, rows * h)?;
         let mid = view(&b.mid)?;
-        let (weights, out) = if matches!(batch, MxBatch::Calibrate { .. }) {
+        let (weights, out) = if let MxBatch::Prefill { weights, out, .. } = batch {
+            (weights, out)
+        } else if matches!(batch, MxBatch::Calibrate { .. }) {
             (None, view(&b.route)?)
         } else {
             let weights = F32::new(&b.weights)?.slice(row * k, rows * k)?;
@@ -921,25 +940,19 @@ impl Block<'_> {
         self.mx(pool, MxBatch::Resident)?;
         self.finish()
     }
-    fn streamed(
+    fn routes(
         &self,
         l: usize,
-        w: &Layer,
-        pool: &mut TieredExpertPool,
-        mut exl: Option<&mut Exl3Weight>,
-        mut reap: Option<&mut ReapProfile>,
+        need_weights: bool,
         traces: Option<&mut TraceFiles>,
-    ) -> Result<()> {
-        let b = self.b;
-        let s = self.s;
-        let c = self.c;
-        let k = c.topk;
-        let h = c.h;
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        let (b, s, c) = (self.b, self.s, self.c);
+        let (k, h) = (c.topk, c.h);
         let ids = download::<i32>(s, &b.ids, self.rows * k)?;
         if ids.iter().any(|&id| id as usize >= c.experts) {
             return Err("invalid expert route".into());
         }
-        let weights = if reap.is_some() || traces.is_some() {
+        let weights = if need_weights || traces.is_some() {
             download::<f32>(s, &b.weights, self.rows * k)?
         } else {
             vec![]
@@ -956,6 +969,23 @@ impl Block<'_> {
             };
             m3tis_format::reap::write_trace_frame(file, l, h, k, &x, &ids, &weights)?;
         }
+        Ok((ids, weights))
+    }
+    fn streamed(
+        &self,
+        l: usize,
+        w: &Layer,
+        pool: &mut TieredExpertPool,
+        mut exl: Option<&mut Exl3Weight>,
+        mut reap: Option<&mut ReapProfile>,
+        traces: Option<&mut TraceFiles>,
+    ) -> Result<()> {
+        let b = self.b;
+        let s = self.s;
+        let c = self.c;
+        let k = c.topk;
+        let h = c.h;
+        let (ids, weights) = self.routes(l, reap.is_some(), traces)?;
         let base = l * c.experts;
         for (row, picks) in ids.chunks_exact(k).enumerate() {
             let mut slots = vec![];
@@ -995,41 +1025,17 @@ impl Block<'_> {
                     Ok(())
                 };
                 if let Some(tmp) = exl.as_deref_mut() {
-                    let (ex, sc) = self.k.exl.as_ref().unwrap();
-                    let mut proj = |p: usize, x, y| -> Result<()> {
-                        let (a, z) = w.scales[id as usize][p]
-                            .as_ref()
-                            .ok_or("missing MUL1 scales")?;
-                        tmp.k = a.len() / 2;
-                        tmp.n = z.len() / 2;
-                        tmp.k2 = entry.components[p].k2 as i32;
-                        copy(p, tmp.trellis.ptr())?;
-                        s.dtod_async(tmp.suh.ptr(), a.ptr(), a.len())?;
-                        s.dtod_async(tmp.svh.ptr(), z.ptr(), z.len())?;
-                        ex.linear_exl3(s, sc, x, tmp.k, tmp, y, tmp.n, 1, false)?;
-                        Ok(())
-                    };
-                    proj(0, b.x.at(row * h * 2), b.gate.ptr())?;
-                    proj(1, b.x.at(row * h * 2), b.up.ptr())?;
-                    let mut run = |weight| -> Result<()> {
-                        self.k.ops.swiglu_clamped_bf16(
-                            s,
-                            view(&b.gate)?,
-                            view(&b.up)?,
-                            weight,
-                            view(&b.mid)?,
-                            1,
-                            c.inter as u32,
-                            c.limit,
-                        )?;
-                        proj(2, b.mid.ptr(), b.route.ptr())
-                    };
-                    if let Some(profile) = reap.as_deref_mut() {
-                        run(None)?;
-                        self.observe(profile, key, weights[row * k + j])?;
-                    }
-                    run(Some(F32::new(&b.weights)?.slice(row * k + j, 1)?))?;
-                    s.dtod_async(b.combined.at((row * k + j) * h * 2), b.route.ptr(), h * 2)?;
+                    let route = row * k + j;
+                    Block { rows: 1, ..*self }.exl_routes(
+                        w,
+                        entry,
+                        tmp,
+                        copy,
+                        b.x.at(row * h * 2),
+                        F32::new(&b.weights)?.slice(route, 1)?,
+                        reap.as_deref_mut().map(|p| (p, &weights[route..=route])),
+                    )?;
+                    s.dtod_async(b.combined.at(route * h * 2), b.y.ptr(), h * 2)?;
                 } else {
                     for p in 0..3 {
                         copy(p, b.stage[p].at(j * pool.catalog.max_strides[p]))?
@@ -1047,7 +1053,12 @@ impl Block<'_> {
                 if let Some(profile) = reap.as_deref_mut() {
                     for (j, &id) in picks.iter().enumerate() {
                         self.mx(pool, MxBatch::Calibrate { row, pick: j })?;
-                        self.observe(profile, base + id as usize, weights[row * k + j])?;
+                        self.observe(
+                            profile,
+                            base + id as usize,
+                            &b.route,
+                            &[weights[row * k + j]],
+                        )?;
                     }
                 }
                 self.mx(pool, MxBatch::Staged(row))?;
@@ -1055,15 +1066,87 @@ impl Block<'_> {
         }
         self.finish()
     }
-    fn observe(&self, profile: &mut ReapProfile, key: usize, weight: f32) -> Result<()> {
-        let mut sq = 0.;
-        let mut max = f32::NEG_INFINITY;
-        for bits in download::<u16>(self.s, &self.b.route, self.c.h)? {
-            let x = f32::from_bits((bits as u32) << 16);
-            sq += x * x;
-            max = max.max(x)
+    #[allow(clippy::too_many_arguments)]
+    fn exl_routes(
+        &self,
+        w: &Layer,
+        entry: &m3tis_format::ExpertEntry,
+        tmp: &mut Exl3Weight,
+        copy: impl Fn(usize, u64) -> Result<()>,
+        x: u64,
+        weights: F32<'_>,
+        reap: Option<(&mut ReapProfile, &[f32])>,
+    ) -> Result<()> {
+        let (s, b, c, n) = (self.s, self.b, self.c, self.rows);
+        let (ex, sc) = self.k.exl.as_ref().unwrap();
+        let mut proj = |p: usize, x, y| -> Result<()> {
+            let (a, z) = w.scales[entry.expert as usize][p]
+                .as_ref()
+                .ok_or("missing MUL1 scales")?;
+            tmp.k = a.len() / 2;
+            tmp.n = z.len() / 2;
+            tmp.k2 = entry.components[p].k2 as i32;
+            copy(p, tmp.trellis.ptr())?;
+            s.dtod_async(tmp.suh.ptr(), a.ptr(), a.len())?;
+            s.dtod_async(tmp.svh.ptr(), z.ptr(), z.len())?;
+            ex.linear_exl3(s, sc, x, tmp.k, tmp, y, tmp.n, n, false)?;
+            Ok(())
+        };
+        proj(0, x, b.gate.ptr())?;
+        proj(1, x, b.up.ptr())?;
+        let mut run = |weight| -> Result<()> {
+            self.k.ops.swiglu_clamped_bf16(
+                s,
+                view(&b.gate)?,
+                view(&b.up)?,
+                weight,
+                view(&b.mid)?,
+                n as u32,
+                c.inter as u32,
+                c.limit,
+            )?;
+            proj(2, b.mid.ptr(), b.y.ptr())
+        };
+        if let Some((profile, host_weights)) = reap {
+            run(None)?;
+            self.observe(profile, entry.key, &b.y, host_weights)?;
         }
-        profile.observe(key, weight, sq.sqrt(), max);
+        run(Some(weights))
+    }
+    fn observe(
+        &self,
+        profile: &mut ReapProfile,
+        key: usize,
+        output: &DeviceBuf,
+        weights: &[f32],
+    ) -> Result<()> {
+        let h = self.c.h;
+        let rows = download::<u16>(self.s, output, weights.len() * h)?;
+        for (&weight, row) in weights.iter().zip(rows.chunks_exact(h)) {
+            let mut sq = 0.;
+            let mut max = f32::NEG_INFINITY;
+            for &bits in row {
+                let x = f32::from_bits((bits as u32) << 16);
+                sq += x * x;
+                max = max.max(x)
+            }
+            profile.observe(key, weight, sq.sqrt(), max);
+        }
+        Ok(())
+    }
+}
+
+struct Tile {
+    images: bool,
+    engram: Vec<engram::EngramRows>,
+}
+
+impl Tile {
+    fn upload_engram(&self, s: &Stream, b: &Scratch, w: &Layer) -> Result<()> {
+        if let Some(e) = &w.engram {
+            upload(s, &b.ew, &self.engram[e.layer].weights)?;
+            upload(s, &b.es, &self.engram[e.layer].scales)?;
+        }
         Ok(())
     }
 }
@@ -1080,6 +1163,16 @@ impl DeepseekV4Engine {
         if self.state.pos + tokens.len() > self.state.max_ctx {
             return Err("DeepSeek context full".into());
         }
+        if tokens.len() > self.chunk_rows && self.prefill_batch > self.chunk_rows {
+            let result = self.prefill_batches(tokens, spans);
+            if result.is_err() {
+                self.reset_after_error();
+            }
+            return result;
+        }
+        self.ingest_chunks(tokens, spans)
+    }
+    fn ingest_chunks(&mut self, tokens: &[i32], spans: &[VisionEmbedSpan<'_>]) -> Result<()> {
         for chunk in tokens.chunks(self.chunk_rows) {
             let mut tmp = self.scratch.exl.take();
             let result = self.chunk(chunk, tmp.as_mut(), None, spans);
@@ -1134,19 +1227,48 @@ impl DeepseekV4Engine {
         }
         Ok((matched, predictions.get(matched).copied()))
     }
-    fn chunk(
+    fn project_logits(&self, block: &Block<'_>, row: usize) -> Result<()> {
+        let (s, b, c, h) = (&self.stream, &self.scratch, &self.cfg, self.cfg.h);
+        let res = Bf16::new(&b.h)?.slice(row * 4 * h, 4 * h)?;
+        if let Some(head) = &self.weights.hc {
+            self.kernels.ops.hc_head_norm(
+                s,
+                res,
+                view(&head.projection)?,
+                view(&head.scale)?,
+                view(&head.base)?,
+                view(&self.weights.norm)?,
+                view(&b.x)?,
+                1,
+                h as u32,
+                c.eps,
+                c.hc_eps,
+            )?
+        } else {
+            self.kernels.ops.mhc_pre_norm(
+                s,
+                res,
+                F32::new(&b.pre)?.slice(row * 4, 4)?,
+                Some(view(&self.weights.norm)?),
+                view(&b.x)?,
+                1,
+                h as u32,
+                c.eps,
+            )?
+        }
+        block.project(&self.weights.head, &b.x, &self.state.last_logits, 1, true)
+    }
+    fn init_tile(
         &mut self,
         chunk: &[i32],
-        mut tmp: Option<&mut Exl3Weight>,
-        mut predictions: Option<(&mut Vec<i32>, Option<(&GenerateRequest<'_>, usize)>)>,
+        pos: usize,
         spans: &[VisionEmbedSpan<'_>],
-    ) -> Result<()> {
+    ) -> Result<Tile> {
         let b = &self.scratch;
         let s = &self.stream;
         let c = &self.cfg;
         let n = chunk.len();
         let h = c.h;
-        let pos = self.state.pos;
         let mut embeddings = vec![];
         self.weights.embed.gather_into(chunk, &mut embeddings)?;
         let mut image_mask = None;
@@ -1199,6 +1321,20 @@ impl DeepseekV4Engine {
         } else {
             vec![]
         };
+        Ok(Tile {
+            images: image_mask.is_some(),
+            engram,
+        })
+    }
+    fn chunk(
+        &mut self,
+        chunk: &[i32],
+        mut tmp: Option<&mut Exl3Weight>,
+        mut predictions: Option<(&mut Vec<i32>, Option<(&GenerateRequest<'_>, usize)>)>,
+        spans: &[VisionEmbedSpan<'_>],
+    ) -> Result<()> {
+        let tile = self.init_tile(chunk, self.state.pos, spans)?;
+        let (s, b, c, n) = (&self.stream, &self.scratch, &self.cfg, chunk.len());
         let reap_active = self.reap_active();
         let block = Block {
             expert_inters: &self.expert_inters,
@@ -1209,20 +1345,17 @@ impl DeepseekV4Engine {
             rows: n,
         };
         for (l, w) in self.weights.layers.iter().enumerate() {
-            if let Some(e) = &w.engram {
-                upload(s, &b.ew, &engram[e.layer].weights)?;
-                upload(s, &b.es, &engram[e.layer].scales)?
-            }
+            tile.upload_engram(s, b, w)?;
             let resident = b.maps[l].is_some() && !reap_active && self.all_resident;
-            let graph = (self.graphs_enabled && n == 1 && image_mask.is_none() && !reap_active)
+            let graph = (self.graphs_enabled && n == 1 && !tile.images && !reap_active)
                 .then(|| &mut self.graphs[l]);
             decode_graph::launch(graph, s, || {
                 block.before_experts(
                     l,
                     w,
                     &self.state,
-                    image_mask.is_some(),
-                    self.dspark.as_ref(),
+                    tile.images,
+                    self.dspark.as_ref().map(|d| (d, &d.taps, 0)),
                 )?;
                 if resident {
                     block.resident(l, &self.pool)?
@@ -1250,34 +1383,7 @@ impl DeepseekV4Engine {
         }
         let first = if predictions.is_some() { 0 } else { n - 1 };
         for row in first..n {
-            let res = Bf16::new(&b.h)?.slice(row * 4 * h, 4 * h)?;
-            if let Some(head) = &self.weights.hc {
-                self.kernels.ops.hc_head_norm(
-                    s,
-                    res,
-                    view(&head.projection)?,
-                    view(&head.scale)?,
-                    view(&head.base)?,
-                    view(&self.weights.norm)?,
-                    view(&b.x)?,
-                    1,
-                    h as u32,
-                    c.eps,
-                    c.hc_eps,
-                )?
-            } else {
-                self.kernels.ops.mhc_pre_norm(
-                    s,
-                    res,
-                    F32::new(&b.pre)?.slice(row * 4, 4)?,
-                    Some(view(&self.weights.norm)?),
-                    view(&b.x)?,
-                    1,
-                    h as u32,
-                    c.eps,
-                )?
-            }
-            block.project(&self.weights.head, &b.x, &self.state.last_logits, 1, true)?;
+            self.project_logits(&block, row)?;
             if row + 1 < n
                 && let Some((out, sample)) = predictions.as_mut()
             {
