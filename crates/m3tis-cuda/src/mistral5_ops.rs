@@ -9,6 +9,9 @@ const MISTRAL5_OPS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mist
 
 pub struct Mistral5Ops {
     _module: CudaModule,
+    /// Use the parallel router top-k, and let decode waves launch the compact kernels.
+    /// Off restores the serial kernels. Output bits are the same either way.
+    pub fast_kernels: bool,
     wide_init: CudaFunction,
     wide_read_norm: CudaFunction,
     wide_read2_norm: CudaFunction,
@@ -19,10 +22,13 @@ pub struct Mistral5Ops {
     mtp_concat_norm: CudaFunction,
     add_rmsnorm_bf16: CudaFunction,
     router_topk: CudaFunction,
+    router_topk_par: CudaFunction,
     mxfp4_w1_act: CudaFunction,
     mxfp4_w2_reduce: CudaFunction,
     mxfp4_w1_act_masked: CudaFunction,
     mxfp4_w2_route_dots: CudaFunction,
+    mxfp4_w1_act_compact: CudaFunction,
+    mxfp4_w2_route_dots_compact: CudaFunction,
     mxfp4_reduce_route_dots: CudaFunction,
     mxfp4_pf_w1_act: CudaFunction,
     mxfp4_pf_w2: CudaFunction,
@@ -53,6 +59,7 @@ impl Mistral5Ops {
     pub fn load(ctx: &Arc<CudaContext>) -> Result<Self> {
         let module = ctx.load_module(MISTRAL5_OPS_CUBIN)?;
         Ok(Self {
+            fast_kernels: true,
             wide_init: module.function("m3tis_m5_wide_init")?,
             wide_read_norm: module.function("m3tis_m5_wide_read_norm")?,
             wide_read2_norm: module.function("m3tis_m5_wide_read2_norm")?,
@@ -63,10 +70,14 @@ impl Mistral5Ops {
             mtp_concat_norm: module.function("m3tis_m5_mtp_concat_norm")?,
             add_rmsnorm_bf16: module.function("m3tis_m5_add_rmsnorm_bf16")?,
             router_topk: module.function("m3tis_m5_router_topk")?,
+            router_topk_par: module.function("m3tis_m5_router_topk_par")?,
             mxfp4_w1_act: module.function("m3tis_m5_mxfp4_w1_act")?,
             mxfp4_w2_reduce: module.function("m3tis_m5_mxfp4_w2_reduce")?,
             mxfp4_w1_act_masked: module.function("m3tis_m5_mxfp4_w1_act_masked")?,
             mxfp4_w2_route_dots: module.function("m3tis_m5_mxfp4_w2_route_dots")?,
+            mxfp4_w1_act_compact: module.function("m3tis_m5_mxfp4_w1_act_compact")?,
+            mxfp4_w2_route_dots_compact: module
+                .function("m3tis_m5_mxfp4_w2_route_dots_compact")?,
             mxfp4_reduce_route_dots: module.function("m3tis_m5_mxfp4_reduce_route_dots")?,
             mxfp4_pf_w1_act: module.function("m3tis_m5_mxfp4_pf_w1_act")?,
             mxfp4_pf_w2: module.function("m3tis_m5_mxfp4_pf_w2")?,
@@ -382,6 +393,11 @@ impl Mistral5Ops {
         }
     }
 
+    /// The parallel kernel holds 4 keys per thread and 32 picked scores.
+    fn router_topk_par_supports(num_experts: usize, topk: usize) -> bool {
+        num_experts <= 1024 && (1..=num_experts.min(32)).contains(&topk)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn router_topk(
         &self,
@@ -413,10 +429,12 @@ impl Mistral5Ops {
             &mut routed_scale as *mut _ as *mut c_void,
             &mut bol_i as *mut _ as *mut c_void,
         ];
-        unsafe {
-            self.router_topk
-                .launch((t_count as u32, 1, 1), (256, 1, 1), 0, s, &mut args)
-        }
+        let kernel = if self.fast_kernels && Self::router_topk_par_supports(num_experts, topk) {
+            &self.router_topk_par
+        } else {
+            &self.router_topk
+        };
+        unsafe { kernel.launch((t_count as u32, 1, 1), (256, 1, 1), 0, s, &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -628,6 +646,113 @@ impl Mistral5Ops {
         unsafe {
             self.mxfp4_w2_route_dots.launch(
                 ((n / 4) as u32, routes as u32, 1),
+                (128, 1, 1),
+                0,
+                s,
+                &mut args,
+            )
+        }
+    }
+
+    /// [`Self::mxfp4_w1_act_masked`] for the `nact` routes listed in `act`, launching `tiles` blocks.
+    /// Every listed route needs a valid slot and `16 <= half_n <= max_half_n`. `tile0[i]` is the
+    /// sum of `half_n / 2` over `act[..i]`, and `tiles` is the full sum.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp4_w1_act_compact(
+        &self,
+        s: &Stream,
+        mut x: CuDevicePtr,
+        mut w1_lo: CuDevicePtr,
+        mut w1_hi: CuDevicePtr,
+        mut slots: CuDevicePtr,
+        mut route_half_ns: CuDevicePtr,
+        mut act: CuDevicePtr,
+        mut tile0: CuDevicePtr,
+        mut mid: CuDevicePtr,
+        nact: usize,
+        tiles: usize,
+        max_half_n: usize,
+        k: usize,
+        topk: usize,
+        hot_slots: usize,
+        mut hot_stride: usize,
+        mut cold_stride: usize,
+        mut clamp_scale: f32,
+    ) -> Result<()> {
+        if nact == 0 {
+            return Ok(());
+        }
+        assert!(max_half_n % 4 == 0 && k % 32 == 0 && tiles <= nact * max_half_n / 2);
+        let mut na_i = nact as i32;
+        let mut hn_i = max_half_n as i32;
+        let mut k_i = k as i32;
+        let mut tk_i = topk as i32;
+        let mut hot_i = hot_slots as i32;
+        let mut args: [*mut c_void; 16] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut w1_lo as *mut _ as *mut c_void,
+            &mut w1_hi as *mut _ as *mut c_void,
+            &mut slots as *mut _ as *mut c_void,
+            &mut route_half_ns as *mut _ as *mut c_void,
+            &mut act as *mut _ as *mut c_void,
+            &mut tile0 as *mut _ as *mut c_void,
+            &mut na_i as *mut _ as *mut c_void,
+            &mut mid as *mut _ as *mut c_void,
+            &mut hn_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+            &mut tk_i as *mut _ as *mut c_void,
+            &mut hot_i as *mut _ as *mut c_void,
+            &mut hot_stride as *mut _ as *mut c_void,
+            &mut cold_stride as *mut _ as *mut c_void,
+            &mut clamp_scale as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.mxfp4_w1_act_compact
+                .launch((tiles as u32, 1, 1), (128, 1, 1), 0, s, &mut args)
+        }
+    }
+
+    /// [`Self::mxfp4_w2_route_dots`] for the `nact` routes listed in `act`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp4_w2_route_dots_compact(
+        &self,
+        s: &Stream,
+        mut mid: CuDevicePtr,
+        mut w2: CuDevicePtr,
+        mut slots: CuDevicePtr,
+        mut route_half_ns: CuDevicePtr,
+        mut act: CuDevicePtr,
+        mut route_dots: CuDevicePtr,
+        nact: usize,
+        n: usize,
+        max_k: usize,
+        hot_slots: usize,
+        mut hot_stride: usize,
+        mut cold_stride: usize,
+    ) -> Result<()> {
+        if nact == 0 {
+            return Ok(());
+        }
+        assert!(n % 4 == 0 && max_k % 32 == 0);
+        let mut n_i = n as i32;
+        let mut k_i = max_k as i32;
+        let mut hot_i = hot_slots as i32;
+        let mut args: [*mut c_void; 11] = [
+            &mut mid as *mut _ as *mut c_void,
+            &mut w2 as *mut _ as *mut c_void,
+            &mut slots as *mut _ as *mut c_void,
+            &mut route_half_ns as *mut _ as *mut c_void,
+            &mut act as *mut _ as *mut c_void,
+            &mut route_dots as *mut _ as *mut c_void,
+            &mut n_i as *mut _ as *mut c_void,
+            &mut k_i as *mut _ as *mut c_void,
+            &mut hot_i as *mut _ as *mut c_void,
+            &mut hot_stride as *mut _ as *mut c_void,
+            &mut cold_stride as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            self.mxfp4_w2_route_dots_compact.launch(
+                ((n / 4) as u32, nact as u32, 1),
                 (128, 1, 1),
                 0,
                 s,
@@ -2386,6 +2511,265 @@ mod tests {
                 assert!((gp - wd).abs() <= tol, "variable-width prefill mismatch ({t},{r}): {gp} vs {wd}");
             }
         }
+    }
+
+    #[test]
+    fn mistral5_parallel_router_topk_matches_serial_kernel() {
+        assert!(Mistral5Ops::router_topk_par_supports(512, 10)); // Nano and Flash
+        assert!(Mistral5Ops::router_topk_par_supports(1024, 32));
+        for (num_experts, topk) in [(1025, 8), (1024, 33), (8, 9), (8, 0)] {
+            assert!(!Mistral5Ops::router_topk_par_supports(num_experts, topk));
+        }
+
+        let ctx = CudaContext::new(0).expect("CUDA ctx");
+        let s = ctx.stream().expect("stream");
+        let mut ops = Mistral5Ops::load(&ctx).expect("load Mistral5Ops");
+        let (max_rows, max_experts, max_topk) = (4usize, 1024usize, 33usize);
+        let d_logits = ctx.alloc_device(max_rows * max_experts * 4).unwrap();
+        let d_bias = ctx.alloc_device(max_experts * 4).unwrap();
+        let d_ids = ctx.alloc_device(max_rows * max_topk * 4).unwrap();
+        let d_wts = ctx.alloc_device(max_rows * max_topk * 4).unwrap();
+
+        // The last geometry is outside the guard, so both settings must run the serial kernel.
+        let geometries = [
+            (512usize, 10usize), (8, 2), (32, 16), (257, 10), (1000, 31), (1024, 32), (2, 2), (64, 33),
+        ];
+        let mut compared = 0usize;
+        for (gi, &(num_experts, topk)) in geometries.iter().enumerate() {
+            let random: Vec<f32> = (0..max_rows * num_experts)
+                .map(|i| det_val(i + 7919 * gi) * 6.0)
+                .collect();
+            // Few distinct values, so most picks are decided by the lowest index.
+            let ties: Vec<f32> = random.iter().map(|v| (v * 0.5).round()).collect();
+            let flat = vec![0.25f32; random.len()];
+            let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1e30, -1e30];
+            let mut extreme = random.clone();
+            for (i, v) in extreme.iter_mut().enumerate().filter(|(i, _)| i % 3 == 0) {
+                *v = specials[(i / 3) % specials.len()];
+            }
+            let small_bias: Vec<f32> = (0..num_experts).map(|e| det_val(e + 31) * 0.1).collect();
+            // REAP masks: this many live experts, spread over the whole range.
+            let masked = |live: usize| -> Vec<f32> {
+                let mut bias = vec![f32::NEG_INFINITY; num_experts];
+                for i in 0..live {
+                    bias[(i * num_experts / live + 1) % num_experts] = 0.05;
+                }
+                bias
+            };
+            let biases = [
+                None,
+                Some(vec![0.0; num_experts]),
+                Some(small_bias),
+                Some(masked(num_experts.div_ceil(2).max(topk))),
+                Some(masked(topk)),
+                // Fewer live experts than picks: the rest are masked, lowest index first.
+                Some(masked(topk - 1)),
+                Some(masked(1)),
+                Some(vec![f32::NEG_INFINITY; num_experts]),
+            ];
+            for logits in [&random, &ties, &flat, &extreme] {
+                copy_slice_htod(&d_logits, logits, &s).unwrap();
+                for bias in &biases {
+                    if let Some(bias) = bias {
+                        copy_slice_htod(&d_bias, bias, &s).unwrap();
+                    }
+                    for (rows, on_logits) in (1..=max_rows).flat_map(|r| [(r, false), (r, true)]) {
+                        let mut run = |fast: bool| {
+                            ops.fast_kernels = fast;
+                            for d in [&d_ids, &d_wts] {
+                                s.memset_d32_async(d.ptr(), 0xDEAD_BEEF, d.len() / 4).unwrap();
+                            }
+                            ops.router_topk(
+                                &s,
+                                d_logits.ptr(),
+                                bias.as_ref().map_or(0, |_| d_bias.ptr()),
+                                d_ids.ptr(),
+                                d_wts.ptr(),
+                                rows,
+                                num_experts,
+                                topk,
+                                2.5,
+                                on_logits,
+                            )
+                            .unwrap();
+                            // Whole buffers, so a write past `rows * topk` also shows up.
+                            let ids: Vec<u32> =
+                                copy_slice_dtoh(&d_ids, max_rows * max_topk, &s).unwrap();
+                            let wts: Vec<u32> =
+                                copy_slice_dtoh(&d_wts, max_rows * max_topk, &s).unwrap();
+                            (ids, wts)
+                        };
+                        let serial = run(false);
+                        assert!(serial.0[..rows * topk].iter().all(|&e| (e as usize) < num_experts));
+                        assert_eq!(
+                            run(true),
+                            serial,
+                            "E={num_experts} K={topk} rows={rows} on_logits={on_logits} bias={bias:?}"
+                        );
+                        compared += rows * topk;
+                    }
+                }
+            }
+        }
+        eprintln!("router top-k: {compared} picks compared, 0 mismatches");
+    }
+
+    #[test]
+    fn mistral5_compact_wave_kernels_match_masked_kernels() {
+        let ctx = CudaContext::new(0).expect("CUDA ctx");
+        let s = ctx.stream().expect("stream");
+        let ops = Mistral5Ops::load(&ctx).expect("load Mistral5Ops");
+
+        // `2 * half_n` lands on both sides of the 256- and 512-column strides of the paired loop.
+        let slot_half_ns = [320usize, 16, 128, 144, 256, 272, 240, 48];
+        let (max_rows, topk, hot_slots) = (4usize, 10usize, 3usize);
+        let (mut compared, mut launches) = (0usize, 0usize);
+        for lat in [256usize, 288, 1536] {
+            // Real MXFP4 sizes: W2 is twice W1, in units of 128 and 256 bytes.
+            let w1_len = |hn: usize| hn * (lat / 2 + lat / 32);
+            let strided = |sl: usize, hot: usize, cold: usize| {
+                if sl < hot_slots { sl * hot } else { hot_slots * hot + (sl - hot_slots) * cold }
+            };
+            let max_len = |r: &[usize]| r.iter().map(|&h| w1_len(h)).max().unwrap().next_multiple_of(4096);
+            let (hot, cold) = (max_len(&slot_half_ns[..hot_slots]), max_len(&slot_half_ns[hot_slots..]));
+            for packed in [false, true] {
+                // (kernel slot index, W1 byte offset) of every expert.
+                let mut next_block = 0usize;
+                let place: Vec<(i32, usize)> = slot_half_ns
+                    .iter()
+                    .enumerate()
+                    .map(|(sl, &hn)| {
+                        if packed {
+                            let block = next_block;
+                            next_block += w1_len(hn).div_ceil(128) + 3;
+                            (block as i32, block * 128)
+                        } else {
+                            (sl as i32, strided(sl, hot, cold))
+                        }
+                    })
+                    .collect();
+                let (cap, hot_n, w1_strides, w2_strides) = if packed {
+                    (next_block, 0, (0, 128), (0, 256))
+                } else {
+                    (slot_half_ns.len(), hot_slots, (hot, cold), (2 * hot, 2 * cold))
+                };
+                let w1_bytes = if packed { next_block * 128 } else { strided(slot_half_ns.len(), hot, cold) };
+                // 0xFF slack is a NaN block scale: a read past an expert's width poisons the dot.
+                let slab = |scale: usize, seed: usize| {
+                    let mut slab = vec![0xFFu8; w1_bytes * scale];
+                    for (&(_, off), &hn) in place.iter().zip(&slot_half_ns) {
+                        let (off, len) = (off * scale, w1_len(hn) * scale);
+                        let nibbles = len / 17 * 16;
+                        for i in 0..len {
+                            let h = (i + seed).wrapping_mul(0x9E37_79B1) >> 13;
+                            slab[off + i] = if i < nibbles { h as u8 } else { 122 + (h % 5) as u8 };
+                        }
+                    }
+                    slab
+                };
+                let upload = |bytes: &[u8]| {
+                    let d = ctx.alloc_device(bytes.len()).unwrap();
+                    copy_slice_htod(&d, bytes, &s).unwrap();
+                    d
+                };
+                let (w1_lo, w1_hi, w2) = (upload(&slab(1, 17)), upload(&slab(1, 89)), upload(&slab(2, 223)));
+
+                let max_routes = max_rows * topk;
+                let x: Vec<u16> = (0..max_rows * lat).map(|i| f32_to_bf16(det_val(i + 41) * 0.4)).collect();
+                let d_x = ctx.alloc_device(x.len() * 2).unwrap();
+                copy_slice_htod(&d_x, &x, &s).unwrap();
+                let d_desc = ctx.alloc_device(4 * max_routes * 4).unwrap();
+                let max_full = 2 * slot_half_ns.iter().max().unwrap();
+                let d_mid = ctx.alloc_device(max_routes * max_full * 2).unwrap();
+                let d_dots = ctx.alloc_device(max_routes * lat * 4).unwrap();
+
+                for rows in 1..=max_rows {
+                    let routes = rows * topk;
+                    let expert = |r: usize| (r * 5 + r / topk) % slot_half_ns.len();
+                    let half_ns: Vec<i32> = (0..routes).map(|r| slot_half_ns[expert(r)] as i32).collect();
+                    let max_half_n = *half_ns.iter().max().unwrap() as usize;
+                    // No route, first, last, sparse, contiguous middle, all.
+                    let subsets: [&dyn Fn(usize) -> bool; 6] = [
+                        &|_| false,
+                        &|r| r == 0,
+                        &|r| r + 1 == routes,
+                        &|r| r % 3 == 1,
+                        &|r| (routes / 4..routes / 2).contains(&r),
+                        &|_| true,
+                    ];
+                    for (si, active) in subsets.iter().enumerate() {
+                        let slots: Vec<i32> = (0..routes)
+                            .map(|r| if active(r) { place[expert(r)].0 } else { -1 })
+                            .collect();
+                        let act: Vec<i32> = (0..routes as i32).filter(|&r| slots[r as usize] >= 0).collect();
+                        let mut tiles = 0i32;
+                        let tile0: Vec<i32> = act
+                            .iter()
+                            .map(|&r| {
+                                let first = tiles;
+                                tiles += half_ns[r as usize] / 2;
+                                first
+                            })
+                            .collect();
+                        let at = |i: usize| d_desc.at(i * max_routes * 4);
+                        for (i, v) in [&slots, &half_ns, &act, &tile0].into_iter().enumerate() {
+                            unsafe { s.htod_async(at(i), v.as_ptr().cast(), v.len() * 4) }.unwrap();
+                        }
+                        s.synchronize().unwrap();
+
+                        let run = |compact: bool| {
+                            // NaN sentinels: a stale or stray element cannot pass as a result.
+                            s.memset_d32_async(d_mid.ptr(), 0x7FC1_7FC1, d_mid.len() / 4).unwrap();
+                            s.memset_d32_async(d_dots.ptr(), 0x7FC0_1234, d_dots.len() / 4).unwrap();
+                            let (mid, dots) = (d_mid.ptr(), d_dots.ptr());
+                            let (lo, hi, down) = (w1_lo.ptr(), w1_hi.ptr(), w2.ptr());
+                            if compact {
+                                ops.mxfp4_w1_act_compact(
+                                    &s, d_x.ptr(), lo, hi, at(0), at(1), at(2), at(3), mid, act.len(),
+                                    tiles as usize, max_half_n, lat, topk, hot_n, w1_strides.0,
+                                    w1_strides.1, 16.0,
+                                )
+                                .unwrap();
+                                ops.mxfp4_w2_route_dots_compact(
+                                    &s, mid, down, at(0), at(1), at(2), dots, act.len(), lat,
+                                    2 * max_half_n, hot_n, w2_strides.0, w2_strides.1,
+                                )
+                                .unwrap();
+                            } else {
+                                ops.mxfp4_w1_act_masked(
+                                    &s, d_x.ptr(), lo, hi, at(0), at(1), mid, rows, max_half_n, lat,
+                                    topk, cap, hot_n, w1_strides.0, w1_strides.1, 16.0,
+                                )
+                                .unwrap();
+                                ops.mxfp4_w2_route_dots(
+                                    &s, mid, down, at(0), at(1), dots, routes, lat, 2 * max_half_n,
+                                    cap, hot_n, w2_strides.0, w2_strides.1,
+                                )
+                                .unwrap();
+                            }
+                            let mid: Vec<u16> = copy_slice_dtoh(&d_mid, d_mid.len() / 2, &s).unwrap();
+                            let dots: Vec<u32> = copy_slice_dtoh(&d_dots, d_dots.len() / 4, &s).unwrap();
+                            (mid, dots)
+                        };
+                        let masked = run(false);
+                        let compact = run(true);
+                        let tag = format!("lat={lat} packed={packed} rows={rows} subset={si}");
+                        for r in 0..routes {
+                            let dots = &masked.1[r * lat..(r + 1) * lat];
+                            assert!(
+                                dots.iter().all(|&b| f32::from_bits(b).is_finite() == active(r)),
+                                "{tag}: masked reference is wrong at route {r}"
+                            );
+                        }
+                        assert!(masked.0 == compact.0, "{tag}: W1 bits differ");
+                        assert!(masked.1 == compact.1, "{tag}: W2 dot bits differ");
+                        compared += act.len() * lat + act.iter().map(|&r| 2 * half_ns[r as usize] as usize).sum::<usize>();
+                        launches += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("compact waves: {launches} waves, {compared} live values compared, 0 bit differences");
     }
 
     #[test]

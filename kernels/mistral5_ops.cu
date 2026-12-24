@@ -361,6 +361,90 @@ KERNEL m3tis_m5_router_topk(const float *logits, const float *bias, int *topk_id
     }
 }
 
+// `m3tis_m5_router_topk` with every thread scanning, for `num_experts <= 1024` and
+// `topk <= min(32, num_experts)`. Picks, order and weight bits match the serial kernel.
+// A masked expert keeps a unique key below every live key, so when fewer than `topk` experts are
+// live, the masked picks still go to one thread each, lowest index first.
+// grid = (T, 1, 1), block = 256.
+KERNEL m3tis_m5_router_topk_par(const float *logits, const float *bias, int *topk_ids,
+                                float *topk_weights, int num_experts, int topk, float routed_scale,
+                                int bias_on_logits) {
+    constexpr int M = 4;
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
+    const float *row = logits + size_t(t) * num_experts;
+    int *out_ids = topk_ids + size_t(t) * topk;
+    float *out_w = topk_weights + size_t(t) * topk;
+
+    int64_t key[M];
+    float score[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const int e = tid + m * 256;
+        key[m] = INT64_MIN;
+        score[m] = 0.0f;
+        if (e >= num_experts)
+            continue;
+        const float b = bias ? bias[e] : 0.0f;
+        if (b == -CUDART_INF_F) {
+            key[m] = INT64_MIN + (num_experts - e);
+        } else {
+            const float l = row[e];
+            const float s = sigmoidf_exact(l);
+            score[m] = s;
+            key[m] = router_rank_key(bias_on_logits ? (l + b) : (s + b), e, num_experts);
+        }
+    }
+
+    __shared__ int64_t warp_best[8];
+    __shared__ int64_t block_best;
+    __shared__ float picked[32];
+    for (int k = 0; k < topk; ++k) {
+        int64_t best = key[0];
+#pragma unroll
+        for (int m = 1; m < M; ++m)
+            best = key[m] > best ? key[m] : best;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const int64_t other = __shfl_xor_sync(~0u, best, o);
+            best = other > best ? other : best;
+        }
+        if (lane == 0)
+            warp_best[tid >> 5] = best;
+        __syncthreads();
+        if (tid < 32) {
+            best = tid < 8 ? warp_best[tid] : INT64_MIN;
+#pragma unroll
+            for (int o = 4; o; o >>= 1) {
+                const int64_t other = __shfl_xor_sync(~0u, best, o);
+                best = other > best ? other : best;
+            }
+            if (tid == 0)
+                block_best = best;
+        }
+        __syncthreads();
+        best = block_best;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            // Keys are unique, so exactly one thread owns the pick.
+            if (key[m] == best && tid + m * 256 < num_experts) {
+                out_ids[k] = tid + m * 256;
+                picked[k] = score[m];
+                key[m] = INT64_MIN;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float sum_s = 0.0f;
+        for (int k = 0; k < topk; ++k)
+            sum_s += picked[k];
+        const float inv = sum_s > 0.0f ? (routed_scale / sum_s) : 0.0f;
+        for (int k = 0; k < topk; ++k)
+            out_w[k] = picked[k] * inv;
+    }
+}
+
 static __device__ __forceinline__ uint32_t m5_lop3_ea(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t d;
     asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
@@ -402,6 +486,25 @@ static __device__ __forceinline__ uint4 m5_e2m1_unpack8_bf16x8(uint32_t packed, 
     );
 }
 
+// FP32 dot of 8 BF16 inputs with 8 packed E2M1 weights, before the block scale.
+static __device__ __forceinline__ float m5_mx_chunk(uint4 v, uint32_t packed) {
+    __half2 h0, h1, h2, h3;
+    m5_e2m1_unpack4_half2(packed, h0, h1);
+    m5_e2m1_unpack4_half2(packed >> 16, h2, h3);
+    float2 p0 = __half22float2(h0);
+    float2 p1 = __half22float2(h1);
+    float2 p2 = __half22float2(h2);
+    float2 p3 = __half22float2(h3);
+    float chunk = __uint_as_float(v.x << 16) * p0.x;
+    chunk = fmaf(__uint_as_float(v.x & 0xffff0000u), p0.y, chunk);
+    chunk = fmaf(__uint_as_float(v.y << 16), p1.x, chunk);
+    chunk = fmaf(__uint_as_float(v.y & 0xffff0000u), p1.y, chunk);
+    chunk = fmaf(__uint_as_float(v.z << 16), p2.x, chunk);
+    chunk = fmaf(__uint_as_float(v.z & 0xffff0000u), p2.y, chunk);
+    chunk = fmaf(__uint_as_float(v.w << 16), p3.x, chunk);
+    return fmaf(__uint_as_float(v.w & 0xffff0000u), p3.y, chunk);
+}
+
 static __device__ __forceinline__ float m5_mx_dot(const bf *x, const byte *w, int n, int k, int row) {
     float sum = 0.0f;
     const byte *w_row = w + (size_t(row) * k >> 1);
@@ -409,22 +512,33 @@ static __device__ __forceinline__ float m5_mx_dot(const bf *x, const byte *w, in
     for (int col = (threadIdx.x & 31) * 8; col < k; col += 256) {
         uint4 v = *reinterpret_cast<const uint4 *>(x + col);
         uint32_t packed = *reinterpret_cast<const uint32_t *>(w_row + (col >> 1));
-        __half2 h0, h1, h2, h3;
-        m5_e2m1_unpack4_half2(packed, h0, h1);
-        m5_e2m1_unpack4_half2(packed >> 16, h2, h3);
-        float2 p0 = __half22float2(h0);
-        float2 p1 = __half22float2(h1);
-        float2 p2 = __half22float2(h2);
-        float2 p3 = __half22float2(h3);
-        float chunk = __uint_as_float(v.x << 16) * p0.x;
-        chunk = fmaf(__uint_as_float(v.x & 0xffff0000u), p0.y, chunk);
-        chunk = fmaf(__uint_as_float(v.y << 16), p1.x, chunk);
-        chunk = fmaf(__uint_as_float(v.y & 0xffff0000u), p1.y, chunk);
-        chunk = fmaf(__uint_as_float(v.z << 16), p2.x, chunk);
-        chunk = fmaf(__uint_as_float(v.z & 0xffff0000u), p2.y, chunk);
-        chunk = fmaf(__uint_as_float(v.w << 16), p3.x, chunk);
-        chunk = fmaf(__uint_as_float(v.w & 0xffff0000u), p3.y, chunk);
-        sum = fmaf(chunk, __uint_as_float(unsigned(s_row[col >> 5]) << 23), sum);
+        sum = fmaf(m5_mx_chunk(v, packed), __uint_as_float(unsigned(s_row[col >> 5]) << 23), sum);
+    }
+    return warp_sum(sum);
+}
+
+// Same per-lane FP32 order as `m5_mx_dot`, so the same bits. Loads for two strides are issued
+// before the first is used, which hides one of the two load latencies.
+static __device__ __forceinline__ float m5_mx_dot_x2(const bf *x, const byte *w, int n, int k,
+                                                     int row) {
+    float sum = 0.0f;
+    const byte *w_row = w + (size_t(row) * k >> 1);
+    const byte *s_row = w + size_t(n) * (k >> 1) + size_t(row) * (k >> 5);
+    int col = (threadIdx.x & 31) * 8;
+    for (const int paired = k & ~511; col < paired; col += 512) {
+        uint4 v0 = *reinterpret_cast<const uint4 *>(x + col);
+        uint32_t w0 = *reinterpret_cast<const uint32_t *>(w_row + (col >> 1));
+        unsigned s0 = s_row[col >> 5];
+        uint4 v1 = *reinterpret_cast<const uint4 *>(x + col + 256);
+        uint32_t w1 = *reinterpret_cast<const uint32_t *>(w_row + ((col + 256) >> 1));
+        unsigned s1 = s_row[(col + 256) >> 5];
+        sum = fmaf(m5_mx_chunk(v0, w0), __uint_as_float(s0 << 23), sum);
+        sum = fmaf(m5_mx_chunk(v1, w1), __uint_as_float(s1 << 23), sum);
+    }
+    for (; col < k; col += 256) {
+        uint4 v = *reinterpret_cast<const uint4 *>(x + col);
+        uint32_t packed = *reinterpret_cast<const uint32_t *>(w_row + (col >> 1));
+        sum = fmaf(m5_mx_chunk(v, packed), __uint_as_float(unsigned(s_row[col >> 5]) << 23), sum);
     }
     return warp_sum(sum);
 }
@@ -532,6 +646,57 @@ KERNEL m3tis_m5_mxfp4_w2_route_dots(const bf *mid, const byte *w2, const int *sl
         return;
     const byte *slab = w2 + m5_slot_offset(slot, hot_slots, hot_stride, cold_stride);
     float dot = m5_mx_dot(mid + size_t(route) * max_k, slab, n, e_k, row);
+    if ((threadIdx.x & 31) == 0)
+        route_dots[size_t(route) * n + row] = dot;
+}
+
+// `m3tis_m5_mxfp4_w1_act_masked` over live tiles only: no block launches for an idle route or past
+// an expert's pruned width. `act[0..nact]` lists the routes in this wave (each with a valid slot
+// and `16 <= half_n <= max_half_n`), and `tile0[i]` counts the 4-row tiles before `act[i]`, where a
+// route has `half_n / 2` tiles: `half_n / 4` for w1_lo, then as many for w1_hi.
+// grid = (total tiles, 1, 1), block = 128.
+KERNEL m3tis_m5_mxfp4_w1_act_compact(const bf *x, const byte *w1_lo, const byte *w1_hi,
+                                     const int *slots, const int *route_half_ns, const int *act,
+                                     const int *tile0, int nact, bf *mid, int max_half_n, int k,
+                                     int topk, int hot_slots, size_t hot_stride, size_t cold_stride,
+                                     float clamp_scale) {
+    const int tile = blockIdx.x;
+    int lo = 0, hi = nact;
+    while (hi - lo > 1) {
+        const int m = (lo + hi) >> 1;
+        if (tile0[m] <= tile)
+            lo = m;
+        else
+            hi = m;
+    }
+    const int route = act[lo];
+    const int e_half_n = route_half_ns[route];
+    const int full_row = (tile - tile0[lo]) * 4 + (threadIdx.x >> 5);
+    const bool upper = full_row >= e_half_n;
+    const int row = upper ? full_row - e_half_n : full_row;
+    if (row >= e_half_n)
+        return;
+    const byte *slab = (upper ? w1_hi : w1_lo) +
+                       m5_slot_offset(slots[route], hot_slots, hot_stride, cold_stride);
+    const float dot = m5_mx_dot_x2(x + size_t(route / topk) * k, slab, e_half_n, k, row);
+    const bf y = clamped_relu2_bf16_val(dot, clamp_scale);
+    if ((threadIdx.x & 31) == 0)
+        mid[size_t(route) * (2 * max_half_n) + full_row] = y;
+}
+
+// `m3tis_m5_mxfp4_w2_route_dots` for the routes in `act` only.
+// grid = (n / 4, nact, 1), block = 128.
+KERNEL m3tis_m5_mxfp4_w2_route_dots_compact(const bf *mid, const byte *w2, const int *slots,
+                                            const int *route_half_ns, const int *act,
+                                            float *route_dots, int n, int max_k, int hot_slots,
+                                            size_t hot_stride, size_t cold_stride) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= n)
+        return;
+    const int route = act[blockIdx.y];
+    const byte *slab = w2 + m5_slot_offset(slots[route], hot_slots, hot_stride, cold_stride);
+    const float dot =
+        m5_mx_dot_x2(mid + size_t(route) * max_k, slab, n, 2 * route_half_ns[route], row);
     if ((threadIdx.x & 31) == 0)
         route_dots[size_t(route) * n + row] = dot;
 }

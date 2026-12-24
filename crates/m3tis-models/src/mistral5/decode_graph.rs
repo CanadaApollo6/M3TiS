@@ -8,7 +8,10 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Default)]
 pub(super) struct BlockGraphs {
-    /// Mixer + router (+ shortcut down_proj) captured together.
+    /// Router (+ shortcut down_proj) captured alone. Used only by a split MoE block.
+    pub(super) router: Option<CudaGraphExec>,
+    /// Mixer, preceded by the router in an unsplit MoE block and followed by the shared experts in
+    /// a split one.
     pub(super) mixer: Option<CudaGraphExec>,
     /// Shared expert FFN + routed experts + up_proj + wide_write captured together (when experts staged).
     pub(super) moe_tail: Option<CudaGraphExec>,
@@ -18,6 +21,8 @@ pub(super) struct BlockGraphs {
     pub(super) dsa_cap: usize,
     /// Whether GDP snapshot pointer was enabled during capture (`rows > 1`).
     pub(super) snap_mode: bool,
+    /// `(split router, fast kernels)` of the captured `router` and `mixer`.
+    pub(super) moe_mode: (bool, bool),
 }
 
 impl BlockGraphs {
@@ -38,6 +43,16 @@ impl BlockGraphs {
         if self.snap_mode != snap {
             self.mixer = None;
             self.snap_mode = snap;
+        }
+    }
+
+    /// Both switches change which kernels the router and mixer graphs hold.
+    pub(super) fn sync_moe_mode(&mut self, split_router: bool, fast_kernels: bool) {
+        let mode = (split_router, fast_kernels);
+        if self.moe_mode != mode {
+            self.router = None;
+            self.mixer = None;
+            self.moe_mode = mode;
         }
     }
 }

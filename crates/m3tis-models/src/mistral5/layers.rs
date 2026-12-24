@@ -22,6 +22,15 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const IDX_SCORE_BYTES_CAP: usize = 32 << 20; // 32 MiB -> 8M float scores
 const IDX_AMAX_FLOOR: f32 = 0.0;
 
+/// i32 values per route in one decode wave's descriptor: slot, active route, first tile.
+const WAVE_WORDS: usize = 3;
+
+/// Descriptor words for every wave of the widest decode batch: VRAM hits, then RAM misses.
+fn decode_wave_words(topk: usize) -> usize {
+    let routes = MTP_MAX_VERIFY * topk;
+    (1 + routes.div_ceil(PF_WAVE_SLOTS)) * routes * WAVE_WORDS
+}
+
 pub(super) struct Scratch {
     pub(super) positions: DeviceBuf,       // [max_rows] i32
     pub(super) streams: DeviceBuf,         // [max_rows, 3, dim] bf16
@@ -76,7 +85,7 @@ pub(super) struct Scratch {
     pub(super) expert_mid: DeviceBuf,      // [max_rows * topk, expert_hidden] bf16
     pub(super) expert_out: DeviceBuf,      // [max_rows * topk, expert_latent] bf16
     pub(super) decode_route_dots: DeviceBuf, // [MTP_MAX_VERIFY * topk, expert_latent] f32
-    pub(super) decode_wave_slots: DeviceBuf, // [max_decode_waves * MTP_MAX_VERIFY * topk] i32
+    pub(super) decode_waves: DeviceBuf,    // [decode_wave_words(topk)] i32, see DecodeWave
 
     // Output / sampling
     pub(super) verify_logits: DeviceBuf,   // [MTP_MAX_VERIFY, vocab_size] f32
@@ -169,12 +178,7 @@ impl Scratch {
             expert_mid: a(routes * cfg.expert_hidden_dim * 2)?,
             expert_out: a(routes * cfg.expert_latent_dim * 2)?,
             decode_route_dots: a(MTP_MAX_VERIFY * cfg.num_experts_per_tok * cfg.expert_latent_dim * 4)?,
-            decode_wave_slots: a(
-                (1 + (MTP_MAX_VERIFY * cfg.num_experts_per_tok).div_ceil(PF_WAVE_SLOTS))
-                    * MTP_MAX_VERIFY
-                    * cfg.num_experts_per_tok
-                    * 4,
-            )?,
+            decode_waves: a(decode_wave_words(cfg.num_experts_per_tok) * 4)?,
 
             verify_logits: a(MTP_MAX_VERIFY * cfg.vocab_size * 4)?,
             filtered_logits: a(MTP_MAX_VERIFY * cfg.vocab_size * 4)?,
@@ -188,7 +192,7 @@ pub(super) struct RouteIo {
     pub(super) ids: PinnedHostBuf,
     pub(super) weights: PinnedHostBuf,
     pub(super) slots: PinnedHostBuf,
-    pub(super) wave_slots: PinnedHostBuf,
+    pub(super) waves: PinnedHostBuf,
     pub(super) half_ns: PinnedHostBuf,
     pub(super) ready: Event,
     pub(super) recent: Vec<Vec<usize>>,
@@ -202,13 +206,11 @@ impl RouteIo {
         pack_layers: usize,
     ) -> Result<Self> {
         let routes = (max_rows * topk).max(MTP_MAX_VERIFY * topk);
-        let decode_routes = MTP_MAX_VERIFY * topk;
-        let max_decode_waves = 1 + decode_routes.div_ceil(PF_WAVE_SLOTS);
         Ok(Self {
             ids: ctx.alloc_pinned(routes * 4)?,
             weights: ctx.alloc_pinned(routes * 4)?,
             slots: ctx.alloc_pinned(routes * 4)?,
-            wave_slots: ctx.alloc_pinned(max_decode_waves * decode_routes * 4)?,
+            waves: ctx.alloc_pinned(decode_wave_words(topk) * 4)?,
             half_ns: ctx.alloc_pinned(routes * 4)?,
             ready: ctx.event()?,
             recent: vec![Vec::new(); pack_layers],
@@ -642,19 +644,31 @@ impl Mistral5Engine {
         Ok(())
     }
 
-    /// Run `1..=chunk_rows` rows through the MTP layer (used for prefill catch-up, drafting, and commit).
+    /// Write the MTP KV and indexer rows for committed tokens. The hidden state is discarded: the
+    /// caller overwrites `mtp.last_h` from the trunk, and the next draft starts from that. So the
+    /// final FFN is skipped unless `M3TIS_M5_SKIP_COMMIT_MOE=0`.
+    pub(crate) fn commit_mtp_rows(
+        &mut self,
+        rows: usize,
+        start_pos: usize,
+        emb_ptr: CuDevicePtr,
+        h_ptr: CuDevicePtr,
+    ) -> Result<()> {
+        self.run_mtp_rows_inner(rows, start_pos, emb_ptr, h_ptr, false, self.skip_commit_moe)
+    }
+
+    /// Run `1..=chunk_rows` rows through the MTP layer (used for drafting).
     /// `emb_ptr`: `[rows, dim]` BF16, `h_ptr`: `[rows, dim]` BF16.
-    /// Outputs post-`mtp_norm` hidden states in `scratch.x_attn[0..rows, dim]` BF16, and if
-    /// `compute_logits` is true, computes FP32 logits for row `rows - 1` into `scratch.verify_logits[0]`.
+    /// Outputs post-`mtp_norm` hidden states in `scratch.x_attn[0..rows, dim]` BF16 and FP32 logits
+    /// for row `rows - 1` in `scratch.verify_logits[0]`.
     pub(crate) fn run_mtp_rows(
         &mut self,
         rows: usize,
         start_pos: usize,
         emb_ptr: CuDevicePtr,
         h_ptr: CuDevicePtr,
-        compute_logits: bool,
     ) -> Result<()> {
-        self.run_mtp_rows_inner(rows, start_pos, emb_ptr, h_ptr, compute_logits, false)
+        self.run_mtp_rows_inner(rows, start_pos, emb_ptr, h_ptr, true, false)
     }
 
     fn run_mtp_rows_inner(
@@ -777,7 +791,7 @@ impl Mistral5Engine {
                 )?;
             }
 
-            // Final MTP FFN/MoE output is unused during prefill catch-up (`skip_unused_final_ffn`).
+            // Prefill catch-up and commit only need the KV and indexer rows written above.
             if skip_final_ffn {
                 skipped_final = true;
                 break;
@@ -888,7 +902,7 @@ impl Mistral5Engine {
             }
         }
 
-        // 3. Final MTP RMSNorm + logits (skipped only when prefill catch-up bypassed the final FFN)
+        // 3. Final MTP RMSNorm + logits (skipped along with the final FFN)
         if !skipped_final {
             let mtp_w = self.weights.mtp.as_ref().unwrap();
             self.glm.rmsnorm_bf16(
@@ -1887,7 +1901,11 @@ impl Mistral5Engine {
         let topk = self.cfg.num_experts_per_tok;
         let routes = rows * topk;
 
-        // Phase 1 (Graphable): wide_read2_norm + gate + router_topk + down_proj + mixer + wide_write(attn) + wide_read_norm(ffn)
+        // Phase 1. The router reads the pre-mixer residual and nothing in the mixer or the shared
+        // experts touches its outputs (`router_ids`, `router_weights`, `latent_in`). So with
+        // `early_router` the router runs and downloads first, and the host plans the expert waves
+        // while the GPU works on the mixer and shared experts.
+        let use_cpu = self.use_cpu_mxfp4(decode, rows);
         let pack_layer = {
             let cfg = &self.cfg;
             let ops = &self.ops;
@@ -1899,12 +1917,7 @@ impl Mistral5Engine {
             let BlockFfnWeights::Moe { norm, conn, moe } = &block.ffn else {
                 unreachable!()
             };
-            let graph = use_graph
-                .then(|| self.decode_graphs.block(rows, block_idx))
-                .flatten()
-                .map(|b| &mut b.mixer);
-
-            decode_graph::launch(graph, stream, || {
+            let route = || -> Result<()> {
                 let s_read = moe
                     .shortcut_reader_logit
                     .as_ref()
@@ -1927,7 +1940,6 @@ impl Mistral5Engine {
                     cfg.num_residuals,
                     cfg.norm_eps,
                 )?;
-                // Compute router immediately from pre-mixer shortcut state
                 linear.linear_bf16(
                     stream,
                     scratch.x_moe_pre.ptr(),
@@ -1961,7 +1973,9 @@ impl Mistral5Engine {
                     cfg.expert_latent_dim,
                     rows,
                     false,
-                )?;
+                )
+            };
+            let mix = || -> Result<()> {
                 Self::run_mixer_inner(
                     ops,
                     linear,
@@ -1998,64 +2012,86 @@ impl Mistral5Engine {
                     cfg.norm_eps,
                 )?;
                 Ok(())
-            })?;
+            };
+            let shared_experts = || -> Result<()> {
+                let shared_h = moe.shared_w1.n();
+                moe.shared_w1.project(
+                    stream,
+                    linear,
+                    scratch.x_shared.ptr(),
+                    cfg.dim,
+                    scratch.dense_ffn_mid.ptr(),
+                    shared_h,
+                    rows,
+                    false,
+                )?;
+                ops.clamped_relu2_bf16(
+                    stream,
+                    scratch.dense_ffn_mid.ptr(),
+                    scratch.dense_ffn_mid.ptr(),
+                    rows * shared_h,
+                    cfg.clamp_scale,
+                )?;
+                moe.shared_w2.project(
+                    stream,
+                    linear,
+                    scratch.dense_ffn_mid.ptr(),
+                    shared_h,
+                    scratch.shared.ptr(),
+                    cfg.dim,
+                    rows,
+                    false,
+                )
+            };
+
+            let early_router = self.early_router;
+            let mut graphs = use_graph
+                .then(|| self.decode_graphs.block(rows, block_idx))
+                .flatten();
+            if let Some(g) = &mut graphs {
+                g.sync_moe_mode(early_router, ops.fast_kernels);
+            }
+            if early_router {
+                decode_graph::launch(graphs.as_mut().map(|g| &mut g.router), stream, route)?;
+            } else {
+                decode_graph::launch(graphs.as_mut().map(|g| &mut g.mixer), stream, || {
+                    route()?;
+                    mix()
+                })?;
+            }
+
+            unsafe {
+                stream.dtoh_async(
+                    self.route_io.ids.as_mut_ptr(),
+                    scratch.router_ids.ptr(),
+                    routes * 4,
+                )?;
+                stream.dtoh_async(
+                    self.route_io.weights.as_mut_ptr(),
+                    scratch.router_weights.ptr(),
+                    routes * 4,
+                )?;
+            }
+            if use_cpu {
+                self.cpu_route.as_mut().unwrap().download(
+                    stream,
+                    scratch.latent_in.ptr(),
+                    rows * cfg.expert_latent_dim,
+                )?;
+            }
+            self.route_io.ready.record(stream)?;
+
+            // Enqueued before the host waits on `ready`, so the GPU stays busy during expert demand.
+            if early_router {
+                decode_graph::launch(graphs.map(|g| &mut g.mixer), stream, || {
+                    mix()?;
+                    shared_experts()
+                })?;
+            } else {
+                shared_experts()?;
+            }
             moe.pack_layer
         };
-
-        // Async DtoH router IDs/weights, then enqueue shared_experts while host syncs router + demands experts!
-        unsafe {
-            self.stream.dtoh_async(
-                self.route_io.ids.as_mut_ptr(),
-                self.scratch.router_ids.ptr(),
-                routes * 4,
-            )?;
-            self.stream.dtoh_async(
-                self.route_io.weights.as_mut_ptr(),
-                self.scratch.router_weights.ptr(),
-                routes * 4,
-            )?;
-        }
-        if self.use_cpu_mxfp4(decode, rows) {
-            self.cpu_route.as_mut().unwrap().download(
-                &self.stream, self.scratch.latent_in.ptr(), rows * self.cfg.expert_latent_dim,
-            )?;
-        }
-        self.route_io.ready.record(&self.stream)?;
-
-        // Enqueue shared experts BEFORE syncing `route_io.ready` -> overlaps PCIe DtoH + CPU cache/NVMe demand!
-        {
-            let BlockFfnWeights::Moe { moe, .. } = &self.weights.blocks[block_idx].ffn else {
-                unreachable!()
-            };
-            let shared_h = moe.shared_w1.n();
-            moe.shared_w1.project(
-                &self.stream,
-                &self.linear,
-                self.scratch.x_shared.ptr(),
-                self.cfg.dim,
-                self.scratch.dense_ffn_mid.ptr(),
-                shared_h,
-                rows,
-                false,
-            )?;
-            self.ops.clamped_relu2_bf16(
-                &self.stream,
-                self.scratch.dense_ffn_mid.ptr(),
-                self.scratch.dense_ffn_mid.ptr(),
-                rows * shared_h,
-                self.cfg.clamp_scale,
-            )?;
-            moe.shared_w2.project(
-                &self.stream,
-                &self.linear,
-                self.scratch.dense_ffn_mid.ptr(),
-                shared_h,
-                self.scratch.shared.ptr(),
-                self.cfg.dim,
-                rows,
-                false,
-            )?;
-        }
 
         self.route_io.ready.synchronize()?;
 
@@ -2661,6 +2697,15 @@ impl Mistral5Engine {
                 let cpu_batch = (!cpu_jobs.is_empty()).then(|| unsafe {
                     self.cpu_route.as_mut().unwrap().submit(&cpu_jobs, &self.cfg, rows)
                 });
+                // Fill the stage ring now, so PCIe runs alongside the VRAM wave and any mixer work
+                // still queued on the compute stream.
+                let staged_early = if self.early_router { PF_RING_BUFS } else { 0 };
+                for (buf, chunk) in stream_keys.chunks(PF_WAVE_SLOTS).take(staged_early).enumerate() {
+                    for &ck in chunk {
+                        self.pool.ram_cache.touch_hit(ck);
+                    }
+                    self.pool.pf_copy_wave_raw(buf, chunk, true)?;
+                }
                 let half_ns = &mut self.route_io.half_ns.as_i32_mut()[..routes];
                 let mut step_max_half_n = 16usize;
                 for (dst_h, &id) in half_ns.iter_mut().zip(tags_owned.iter()) {
@@ -2739,125 +2784,53 @@ impl Mistral5Engine {
                 {
                     self.exclusive_staged_dispatches += 1;
                 }
-                let mut covered_routes = 0usize;
-                let mut any_vram = false;
-                {
-                    let w0 = &mut self.route_io.wave_slots.as_i32_mut()[..routes];
-                    for (dst_s, &id) in w0.iter_mut().zip(tags_owned.iter()) {
-                        let key = base + id as usize;
-                        if let Some(vslot) = self.pool.vram_cache.peek(key) {
-                            *dst_s = self.pool.vram_block(vslot) as i32;
-                            covered_routes += 1;
-                            any_vram = true;
-                        } else {
-                            *dst_s = -1;
-                        }
-                    }
-                }
-                if any_vram {
-                    unsafe {
-                        self.stream.htod_async(
-                            self.scratch.decode_wave_slots.ptr(),
-                            self.route_io.wave_slots.as_ptr(),
-                            routes * 4,
-                        )?;
-                    }
-                    self.ops.mxfp4_w1_act_masked(
-                        &self.stream,
-                        self.scratch.latent_in.ptr(),
-                        self.pool.vram_slab(0).ptr(),
-                        self.pool.vram_slab(1).ptr(),
-                        self.scratch.decode_wave_slots.ptr(),
-                        self.scratch.expert_half_ns.ptr(),
-                        self.scratch.expert_mid.ptr(),
-                        rows,
-                        step_max_half_n,
-                        lat,
-                        topk,
-                        cap,
-                        hot_slots,
-                        w1_hot,
-                        w1_cold,
-                        self.cfg.clamp_scale,
-                    )?;
-                    self.ops.mxfp4_w2_route_dots(
-                        &self.stream,
-                        self.scratch.expert_mid.ptr(),
-                        self.pool.vram_slab(2).ptr(),
-                        self.scratch.decode_wave_slots.ptr(),
-                        self.scratch.expert_half_ns.ptr(),
-                        self.scratch.decode_route_dots.ptr(),
-                        routes,
-                        lat,
-                        2 * step_max_half_n,
-                        cap,
-                        hot_slots,
-                        w2_hot,
-                        w2_cold,
-                    )?;
-                }
+                let wave = DecodeWave {
+                    ops: &self.ops,
+                    stream: &self.stream,
+                    scratch: &self.scratch,
+                    tags: &tags_owned,
+                    base,
+                    topk,
+                    lat,
+                    max_half_n: step_max_half_n,
+                    clamp_scale: self.cfg.clamp_scale,
+                };
+                let vram = WaveSlabs {
+                    slabs: std::array::from_fn(|p| self.pool.vram_slab(p).ptr()),
+                    cap,
+                    hot_slots,
+                    w1_strides: (w1_hot, w1_cold),
+                    w2_strides: (w2_hot, w2_cold),
+                };
+                let stage = WaveSlabs {
+                    slabs: std::array::from_fn(|p| self.pool.pf_stage_vram(p).ptr()),
+                    cap: PF_STAGE_SLOTS,
+                    hot_slots: PF_STAGE_SLOTS,
+                    w1_strides: (w1_hot, 0),
+                    w2_strides: (w2_hot, 0),
+                };
+                let mut covered_routes = wave.run(&mut self.route_io, 0, &vram, |key| {
+                    let slot = self.pool.vram_cache.peek(key)?;
+                    Some(self.pool.vram_block(slot) as i32)
+                })?;
 
                 for (wi, chunk) in stream_keys.chunks(PF_WAVE_SLOTS).enumerate() {
                     let buf = wi % PF_RING_BUFS;
-                    for &ck in chunk {
-                        self.pool.ram_cache.touch_hit(ck);
+                    #[cfg(test)]
+                    if self.fail_ram_wave.take_if(|w| *w == wi).is_some() {
+                        return Err(format!("injected failure at RAM wave {wi}").into());
                     }
-                    self.pool
-                        .pf_stage_htod_wave_raw(&self.stream, buf, chunk, true)?;
-                    let wave_byte_off = (wi + 1) * routes * 4;
-                    {
-                        let wslice = &mut self.route_io.wave_slots.as_i32_mut()
-                            [(wi + 1) * routes..(wi + 2) * routes];
-                        for (dst_s, &id) in wslice.iter_mut().zip(tags_owned.iter()) {
-                            let key = base + id as usize;
-                            if let Some(pos) = chunk.iter().position(|&ck| ck == key) {
-                                *dst_s = (buf * PF_WAVE_SLOTS + pos) as i32;
-                                covered_routes += 1;
-                            } else {
-                                *dst_s = -1;
-                            }
+                    if wi >= staged_early {
+                        for &ck in chunk {
+                            self.pool.ram_cache.touch_hit(ck);
                         }
+                        self.pool.pf_copy_wave_raw(buf, chunk, true)?;
                     }
-                    unsafe {
-                        self.stream.htod_async(
-                            self.scratch.decode_wave_slots.at(wave_byte_off),
-                            self.route_io.wave_slots.as_ptr().add(wave_byte_off),
-                            routes * 4,
-                        )?;
-                    }
-                    self.ops.mxfp4_w1_act_masked(
-                        &self.stream,
-                        self.scratch.latent_in.ptr(),
-                        self.pool.pf_stage_vram(0).ptr(),
-                        self.pool.pf_stage_vram(1).ptr(),
-                        self.scratch.decode_wave_slots.at(wave_byte_off),
-                        self.scratch.expert_half_ns.ptr(),
-                        self.scratch.expert_mid.ptr(),
-                        rows,
-                        step_max_half_n,
-                        lat,
-                        topk,
-                        PF_STAGE_SLOTS,
-                        PF_STAGE_SLOTS,
-                        w1_hot,
-                        0,
-                        self.cfg.clamp_scale,
-                    )?;
-                    self.ops.mxfp4_w2_route_dots(
-                        &self.stream,
-                        self.scratch.expert_mid.ptr(),
-                        self.pool.pf_stage_vram(2).ptr(),
-                        self.scratch.decode_wave_slots.at(wave_byte_off),
-                        self.scratch.expert_half_ns.ptr(),
-                        self.scratch.decode_route_dots.ptr(),
-                        routes,
-                        lat,
-                        2 * step_max_half_n,
-                        PF_STAGE_SLOTS,
-                        PF_STAGE_SLOTS,
-                        w2_hot,
-                        0,
-                    )?;
+                    self.pool.pf_wait_wave_copy(&self.stream, buf)?;
+                    covered_routes += wave.run(&mut self.route_io, wi + 1, &stage, |key| {
+                        let pos = chunk.iter().position(|&ck| ck == key)?;
+                        Some((buf * PF_WAVE_SLOTS + pos) as i32)
+                    })?;
                     self.pool.pf_mark_wave_compute_done(&self.stream, buf)?;
                 }
 
@@ -2887,7 +2860,19 @@ impl Mistral5Engine {
                 self.pool.mark_compute_done(&self.stream)?;
                 Ok(false)
             })();
-            self.pool.vram_cache.release();
+            if res.is_err() {
+                // The CPU batch joined when the closure returned. A copy or launch may still be in
+                // flight without a recorded event, so drain both streams before a slot or a pinned
+                // buffer can be reused.
+                let copy = self.pool.copy_stream.synchronize();
+                let compute = self.stream.synchronize();
+                self.pool.vram_cache.release();
+                copy?;
+                compute?;
+                self.pool.pf_end()?;
+            } else {
+                self.pool.vram_cache.release();
+            }
             return res;
         }
 
@@ -3356,6 +3341,152 @@ fn vram_layout(pool: &TieredExpertPool) -> (usize, usize, usize, usize) {
         (pool.vram_blocks(), 0, 128, 256)
     } else {
         (pool.vram_slots(), pool.vram_hot_slots(), pool.cold_stride(0), pool.cold_stride(2))
+    }
+}
+
+/// Expert slabs one decode wave reads. Strides are `(hot, cold)`.
+struct WaveSlabs {
+    slabs: [CuDevicePtr; 3],
+    cap: usize,
+    hot_slots: usize,
+    w1_strides: (usize, usize),
+    w2_strides: (usize, usize),
+}
+
+/// The parts of an exclusive decode dispatch shared by its VRAM wave and its RAM waves.
+struct DecodeWave<'a> {
+    ops: &'a m3tis_cuda::mistral5_ops::Mistral5Ops,
+    stream: &'a Stream,
+    scratch: &'a Scratch,
+    tags: &'a [i32],
+    base: usize,
+    topk: usize,
+    lat: usize,
+    max_half_n: usize,
+    clamp_scale: f32,
+}
+
+impl DecodeWave<'_> {
+    /// Write FP32 `decode_route_dots` for each route whose expert `slot_of` finds in `slabs`, and
+    /// return how many there were. Other routes belong to another wave or to the CPU batch.
+    ///
+    /// Wave `index` owns `[slot; routes] [active route; routes] [first tile; routes]` in
+    /// `route_io.waves`. The masked kernels read only the slots.
+    fn run(
+        &self,
+        io: &mut RouteIo,
+        index: usize,
+        w: &WaveSlabs,
+        slot_of: impl Fn(usize) -> Option<i32>,
+    ) -> Result<usize> {
+        let routes = self.tags.len();
+        let start = index * routes * WAVE_WORDS;
+        let half_ns = &io.half_ns.as_i32_mut()[..routes];
+        let desc = &mut io.waves.as_i32_mut()[start..start + routes * WAVE_WORDS];
+        let (slots, rest) = desc.split_at_mut(routes);
+        let (act, tile0) = rest.split_at_mut(routes);
+        let (mut nact, mut tiles) = (0usize, 0usize);
+        for (r, (slot, &id)) in slots.iter_mut().zip(self.tags).enumerate() {
+            let Some(found) = slot_of(self.base + id as usize) else {
+                *slot = -1;
+                continue;
+            };
+            *slot = found;
+            act[nact] = r as i32;
+            tile0[nact] = tiles as i32;
+            nact += 1;
+            tiles += half_ns[r] as usize / 2;
+        }
+        if nact == 0 {
+            return Ok(0);
+        }
+
+        let compact = self.ops.fast_kernels;
+        let words = if compact { routes * WAVE_WORDS } else { routes };
+        let at = |word: usize| self.scratch.decode_waves.at((start + word) * 4);
+        let (d_slots, d_act, d_tile0) = (at(0), at(routes), at(2 * routes));
+        unsafe {
+            self.stream
+                .htod_async(d_slots, io.waves.as_ptr().add(start * 4), words * 4)?;
+        }
+        let (x, half_ns, mid, dots) = (
+            self.scratch.latent_in.ptr(),
+            self.scratch.expert_half_ns.ptr(),
+            self.scratch.expert_mid.ptr(),
+            self.scratch.decode_route_dots.ptr(),
+        );
+        if compact {
+            self.ops.mxfp4_w1_act_compact(
+                self.stream,
+                x,
+                w.slabs[0],
+                w.slabs[1],
+                d_slots,
+                half_ns,
+                d_act,
+                d_tile0,
+                mid,
+                nact,
+                tiles,
+                self.max_half_n,
+                self.lat,
+                self.topk,
+                w.hot_slots,
+                w.w1_strides.0,
+                w.w1_strides.1,
+                self.clamp_scale,
+            )?;
+            self.ops.mxfp4_w2_route_dots_compact(
+                self.stream,
+                mid,
+                w.slabs[2],
+                d_slots,
+                half_ns,
+                d_act,
+                dots,
+                nact,
+                self.lat,
+                2 * self.max_half_n,
+                w.hot_slots,
+                w.w2_strides.0,
+                w.w2_strides.1,
+            )?;
+        } else {
+            self.ops.mxfp4_w1_act_masked(
+                self.stream,
+                x,
+                w.slabs[0],
+                w.slabs[1],
+                d_slots,
+                half_ns,
+                mid,
+                routes / self.topk,
+                self.max_half_n,
+                self.lat,
+                self.topk,
+                w.cap,
+                w.hot_slots,
+                w.w1_strides.0,
+                w.w1_strides.1,
+                self.clamp_scale,
+            )?;
+            self.ops.mxfp4_w2_route_dots(
+                self.stream,
+                mid,
+                w.slabs[2],
+                d_slots,
+                half_ns,
+                dots,
+                routes,
+                self.lat,
+                2 * self.max_half_n,
+                w.cap,
+                w.hot_slots,
+                w.w2_strides.0,
+                w.w2_strides.1,
+            )?;
+        }
+        Ok(nact)
     }
 }
 

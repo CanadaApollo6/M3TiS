@@ -78,10 +78,17 @@ pub struct Mistral5Engine {
     pub(super) layer_major_batches: usize,
     #[cfg(test)]
     pub(super) mtp_moe_dispatches: usize,
+    /// Make the next exclusive dispatch fail before it runs this RAM wave.
+    #[cfg(test)]
+    pub(super) fail_ram_wave: Option<usize>,
     pub(crate) expert_half_ns: Vec<i32>,
     scratch: Scratch,
     route_io: RouteIo,
     cpu_route: Option<cpu_mxfp4::CpuRoute>,
+    /// Run and download each trunk router before its mixer, and stage RAM waves before the VRAM wave.
+    early_router: bool,
+    /// Skip the MTP FFN when a commit only needs its KV and indexer rows.
+    skip_commit_moe: bool,
     decode_graphs: decode_graph::DecodeGraphs,
     prefix_cache: PrefixCache,
     vision: Option<VisionSpec>,
@@ -94,6 +101,9 @@ pub struct Mistral5Engine {
     use_ngram_lookup: bool,
     #[cfg(test)]
     lookup_rounds: usize,
+    /// MTP rounds that kept some of their drafts but not all.
+    #[cfg(test)]
+    partial_mtp_rounds: usize,
     reap_traces: Option<TraceFiles>,
     pub(super) reap_profile: Option<ReapProfile>,
     pub(super) reap_bufs: Option<(DeviceBuf, DeviceBuf)>,
@@ -149,6 +159,11 @@ impl Mistral5Engine {
         setting: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
         let start = Instant::now();
+        // Each switch restores the previous path. None of them changes GPU output bits.
+        let on = |key: &str| setting(key).as_deref() != Some("0");
+        let early_router = on("M3TIS_M5_EARLY_ROUTER");
+        let skip_commit_moe = on("M3TIS_M5_SKIP_COMMIT_MOE");
+        let fast_kernels = on("M3TIS_M5_FAST_KERNELS");
         let params_raw = std::fs::read(ckpt_dir.join("params.json"))?;
         let cfg = Mistral5Config::parse(&params_raw)?;
         let pack_meta = (opts.prefix_cache_slots != 0 && opts.prefix_cache_dir.is_some())
@@ -193,7 +208,8 @@ impl Mistral5Engine {
             && catalog.layers >= cfg.total_pack_layers_with_mtp();
 
         let stream = ctx.stream()?;
-        let ops = Mistral5Ops::load(ctx)?;
+        let mut ops = Mistral5Ops::load(ctx)?;
+        ops.fast_kernels = fast_kernels;
         let glm = GlmOpsKernels::load(ctx)?;
         let linear = LinearKernels::load(ctx)?;
         let dice = DiceOpsKernels::load(ctx)?;
@@ -332,10 +348,14 @@ impl Mistral5Engine {
             layer_major_batches: 0,
             #[cfg(test)]
             mtp_moe_dispatches: 0,
+            #[cfg(test)]
+            fail_ram_wave: None,
             expert_half_ns,
             scratch,
             route_io,
             cpu_route: cpu_mxfp4::CpuRoute::new(ctx, &cfg, all_experts_in_vram_plus_ram, setting)?,
+            early_router,
+            skip_commit_moe,
             decode_graphs: decode_graph::DecodeGraphs::new(cfg.blocks.len()),
             prefix_cache,
             vision,
@@ -348,6 +368,8 @@ impl Mistral5Engine {
             use_ngram_lookup: !crate::ngram_index::ngram_disabled_from_env(),
             #[cfg(test)]
             lookup_rounds: 0,
+            #[cfg(test)]
+            partial_mtp_rounds: 0,
             reap_traces: None,
             reap_profile: None,
             reap_bufs: None,
@@ -527,7 +549,7 @@ impl Mistral5Engine {
         // Step 0: `(emb(tok_0), mtp.last_h = h[L - 1])` at MTP pos `L - 1` -> predicts pos `L + 1`
         self.upload_embeddings(&[tok_0], 0, &[], self.scratch.mtp_emb.ptr())?;
         let h0_ptr = self.state.mtp.as_ref().unwrap().last_h.ptr();
-        self.run_mtp_rows(1, base_state_pos - 1, self.scratch.mtp_emb.ptr(), h0_ptr, true)?;
+        self.run_mtp_rows(1, base_state_pos - 1, self.scratch.mtp_emb.ptr(), h0_ptr)?;
         let (d0, p0) = if is_greedy {
             self.argmax_prob_first_row()?
         } else {
@@ -568,7 +590,6 @@ impl Mistral5Engine {
                 base_state_pos - 1 + step,
                 self.scratch.mtp_emb.ptr(),
                 self.scratch.mtp_h_in.ptr(),
-                true,
             )?;
             let (dk, pk) = if is_greedy {
                 self.argmax_prob_first_row()?
@@ -1050,12 +1071,11 @@ impl Mistral5Engine {
                     {
                         self.upload_embeddings(&[cur_tok], 0, &[], self.scratch.mtp_emb.ptr())?;
                         let prev_h = self.state.mtp.as_ref().unwrap().last_h.ptr();
-                        self.run_mtp_rows(
+                        self.commit_mtp_rows(
                             1,
                             start_pos - 1,
                             self.scratch.mtp_emb.ptr(),
                             prev_h,
-                            false,
                         )?;
                         let dst_lh = self.state.mtp.as_ref().unwrap().last_h.ptr();
                         self.stream.dtod_async(
@@ -1177,6 +1197,10 @@ impl Mistral5Engine {
                 spec_stats.rounds += 1;
                 spec_stats.total_drafted += actual_drafts;
                 spec_stats.total_accepted += accepted;
+                #[cfg(test)]
+                if !used_lookup && (1..actual_drafts).contains(&accepted) {
+                    self.partial_mtp_rounds += 1;
+                }
 
                 // Roll back GDP recurrent state & finalize `last_h`/`last_logits` + MTP catch-up
                 let t_commit = Instant::now();
@@ -1199,12 +1223,11 @@ impl Mistral5Engine {
                 if used_lookup && self.state.mtp.is_some() {
                     self.upload_embeddings(&verify_toks[..1], 0, &[], self.scratch.mtp_emb.ptr())?;
                     let prev_h = self.state.mtp.as_ref().unwrap().last_h.ptr();
-                    self.run_mtp_rows(
+                    self.commit_mtp_rows(
                         1,
                         base_pos - 1,
                         self.scratch.mtp_emb.ptr(),
                         prev_h,
-                        false,
                     )?;
                 }
                 // Overwrite provisional positions `base_pos .. base_pos + accepted`
@@ -1217,7 +1240,7 @@ impl Mistral5Engine {
                         self.scratch.mtp_emb.ptr(),
                     )?;
                     let vh_ptr = self.state.mtp.as_ref().unwrap().verify_h.ptr();
-                    self.run_mtp_rows(accepted, base_pos, self.scratch.mtp_emb.ptr(), vh_ptr, false)?;
+                    self.commit_mtp_rows(accepted, base_pos, self.scratch.mtp_emb.ptr(), vh_ptr)?;
                 } else if let Some(m) = &mut self.state.mtp {
                     m.pos = base_pos;
                 }
@@ -2003,6 +2026,88 @@ mod tests {
         }
     }
 
+    /// Trunk position, MTP position, and every live GDP, DSA, MTP KV/indexer, hidden and logits byte.
+    fn dump_state_bytes(eng: &Mistral5Engine) -> (usize, Option<usize>, Vec<u8>) {
+        let mut out = Vec::new();
+        let mut push_prefix = |buf: &m3tis_cuda::DeviceBuf, len: usize| {
+            if len == 0 {
+                return;
+            }
+            let mut tmp = vec![0u8; len];
+            unsafe {
+                eng.stream
+                    .dtoh_async(tmp.as_mut_ptr(), buf.ptr(), len)
+                    .unwrap();
+            }
+            eng.stream.synchronize().unwrap();
+            out.extend_from_slice(&tmp);
+        };
+        let max_ctx = eng.state.max_ctx;
+        let trunk_pos = eng.state.pos;
+        for g in &eng.state.gdp_layers {
+            push_prefix(&g.conv_state, g.conv_state.len());
+            push_prefix(&g.ssm_state, g.ssm_state.len());
+        }
+        for d in &eng.state.dsa_layers {
+            let kv_row = d.kv_cache.len() / max_ctx;
+            let idx_row = d.idx_k_cache.len() / max_ctx;
+            push_prefix(&d.kv_cache, trunk_pos * kv_row);
+            push_prefix(&d.idx_k_cache, trunk_pos * idx_row);
+        }
+        let mtp_pos = eng.state.mtp.as_ref().map(|m| m.pos);
+        if let Some(m) = &eng.state.mtp {
+            let kv_row = m.dsa.kv_cache.len() / max_ctx;
+            let idx_row = m.dsa.idx_k_cache.len() / max_ctx;
+            push_prefix(&m.dsa.kv_cache, m.pos * kv_row);
+            push_prefix(&m.dsa.idx_k_cache, m.pos * idx_row);
+            push_prefix(&m.last_h, m.last_h.len());
+        }
+        push_prefix(&eng.state.last_h, eng.state.last_h.len());
+        push_prefix(&eng.state.last_logits, eng.state.last_logits.len());
+        (trunk_pos, mtp_pos, out)
+    }
+
+    /// A prompt whose first round takes a >=6-gram lookup draft (`[70, 71, 72]`) that differs from
+    /// the model's next token, so `cur_tok` after verify differs from `verify_toks[0]`.
+    fn lookup_prompt(probe: &mut Mistral5Engine) -> Vec<i32> {
+        let anchor = [21i32, 22, 23, 24, 25];
+        let mut seen: Vec<i32> = Vec::new();
+        let mut prompt = Vec::new();
+        probe.use_ngram_lookup = false;
+        for _ in 0..16 {
+            prompt.clear();
+            for &t in &seen {
+                prompt.extend_from_slice(&anchor);
+                prompt.push(t);
+                prompt.extend_from_slice(&[70, 71, 72, 73]);
+            }
+            prompt.extend_from_slice(&anchor);
+            let r = probe
+                .generate_stream(
+                    &GenerateRequest {
+                        prompt_tokens: &prompt,
+                        max_tokens: 1,
+                        max_drafts: 0,
+                        conf_threshold: 0.0,
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        min_p: 0.0,
+                        seed: 7,
+                        fwd_opts: ForwardOpts::default(),
+                        vision_spans: &[],
+                    },
+                    &mut |_| true,
+                )
+                .unwrap();
+            let t0 = r.generated_tokens[0];
+            if seen.contains(&t0) {
+                return prompt;
+            }
+            seen.push(t0);
+        }
+        panic!("no lookup-triggering prompt after 16 probes")
+    }
+
     fn ragged_mxfp4_fixture(dir: &Path, flash: bool) -> (PathBuf, PathBuf) {
         write_mistral5_fixture_with_widths(dir, flash, 64, 8, 256, |k| {
             [256, 224, 192, 160][k % 4]
@@ -2417,46 +2522,6 @@ mod tests {
     fn gpu_mistral5_layer_major_prefill_matches_chunked_nano_flash_and_reap() {
         let ctx = CudaContext::new(0).expect("RTX 3090");
 
-        let dump_state_bytes = |eng: &Mistral5Engine| -> (usize, Option<usize>, Vec<u8>) {
-            let mut out = Vec::new();
-            let mut push_prefix = |buf: &m3tis_cuda::DeviceBuf, len: usize| {
-                if len == 0 {
-                    return;
-                }
-                let mut tmp = vec![0u8; len];
-                unsafe {
-                    eng.stream
-                        .dtoh_async(tmp.as_mut_ptr(), buf.ptr(), len)
-                        .unwrap();
-                }
-                eng.stream.synchronize().unwrap();
-                out.extend_from_slice(&tmp);
-            };
-            let max_ctx = eng.state.max_ctx;
-            let trunk_pos = eng.state.pos;
-            for g in &eng.state.gdp_layers {
-                push_prefix(&g.conv_state, g.conv_state.len());
-                push_prefix(&g.ssm_state, g.ssm_state.len());
-            }
-            for d in &eng.state.dsa_layers {
-                let kv_row = d.kv_cache.len() / max_ctx;
-                let idx_row = d.idx_k_cache.len() / max_ctx;
-                push_prefix(&d.kv_cache, trunk_pos * kv_row);
-                push_prefix(&d.idx_k_cache, trunk_pos * idx_row);
-            }
-            let mtp_pos = eng.state.mtp.as_ref().map(|m| m.pos);
-            if let Some(m) = &eng.state.mtp {
-                let kv_row = m.dsa.kv_cache.len() / max_ctx;
-                let idx_row = m.dsa.idx_k_cache.len() / max_ctx;
-                push_prefix(&m.dsa.kv_cache, m.pos * kv_row);
-                push_prefix(&m.dsa.idx_k_cache, m.pos * idx_row);
-                push_prefix(&m.last_h, m.last_h.len());
-            }
-            push_prefix(&eng.state.last_h, eng.state.last_h.len());
-            push_prefix(&eng.state.last_logits, eng.state.last_logits.len());
-            (trunk_pos, mtp_pos, out)
-        };
-
         for flash_mode in [false, true] {
             let tag = if flash_mode { "lm_flash" } else { "lm_nano" };
             let dir = temp_dir(tag);
@@ -2699,51 +2764,9 @@ mod tests {
                 ..LoadOptions::default()
             };
 
-            // Build a prompt that deterministically triggers a >=6-gram lookup hit on Round 1
-            // where the lookup draft (`[70, 71, 72]`) differs from the model's next token, so
-            // `cur_tok` after verify differs from `verify_toks[0]` (catching S1 immediately!).
-            let anchor = [21i32, 22, 23, 24, 25];
-            let mut seen: Vec<i32> = Vec::new();
-            let mut prompt = Vec::new();
-            {
-                let mut probe = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
-                probe.use_ngram_lookup = false;
-                for _ in 0..16 {
-                    prompt.clear();
-                    for &t in &seen {
-                        prompt.extend_from_slice(&anchor);
-                        prompt.push(t);
-                        prompt.extend_from_slice(&[70, 71, 72, 73]);
-                    }
-                    prompt.extend_from_slice(&anchor);
-                    let r = probe
-                        .generate_stream(
-                            &GenerateRequest {
-                                prompt_tokens: &prompt,
-                                max_tokens: 1,
-                                max_drafts: 0,
-                                conf_threshold: 0.0,
-                                temperature: 0.0,
-                                top_p: 1.0,
-                                min_p: 0.0,
-                                seed: 7,
-                                fwd_opts: ForwardOpts::default(),
-                                vision_spans: &[],
-                            },
-                            &mut |_| true,
-                        )
-                        .unwrap();
-                    let t0 = r.generated_tokens[0];
-                    if seen.contains(&t0) {
-                        break;
-                    }
-                    seen.push(t0);
-                }
-            }
-            assert!(
-                !seen.is_empty(),
-                "{tag}: failed to construct lookup-triggering prompt"
-            );
+            let mut probe = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            let prompt = lookup_prompt(&mut probe);
+            drop(probe);
 
             let base_req = GenerateRequest {
                 prompt_tokens: &prompt,
@@ -2869,6 +2892,367 @@ mod tests {
             );
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The three `M3TIS_M5_*` switches.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Switches {
+        early_router: bool,
+        skip_commit_moe: bool,
+        fast_kernels: bool,
+    }
+
+    const ALL_OFF: Switches =
+        Switches { early_router: false, skip_commit_moe: false, fast_kernels: false };
+    const ALL_ON: Switches =
+        Switches { early_router: true, skip_commit_moe: true, fast_kernels: true };
+    const SWITCH_TOPK: usize = 10;
+
+    /// Real routing geometry (512 experts, top-10), a 512-wide latent so the paired-load loop runs,
+    /// ragged widths, and one expert in eleven REAP-pruned.
+    fn switch_fixture(tag: &str, flash: bool) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = temp_dir(tag);
+        let (ckpt, pack) =
+            write_mistral5_fixture_with_widths(&dir, flash, 512, SWITCH_TOPK, 512, |k| {
+                [224, 160, 64, 32][k % 4]
+            });
+        let live: Vec<_> = (0..1024).map(|k| k % 11 != 5).collect();
+        let ranks: Vec<_> = (0..1024).map(|k| k * 73 % 1024).collect();
+        let pruned = dir.join("pruned.m3tis");
+        PackCatalog::write_pruned_copy(&pack, &pruned, &live, Some(&ranks)).unwrap();
+        std::fs::remove_file(pack).unwrap();
+        (dir, ckpt, pruned)
+    }
+
+    /// `vram_mib` of 16 leaves most of the fixture's experts in RAM, or on disk when `ram_mib` is 0.
+    fn switch_opts(vram_mib: f64, ram_mib: f64) -> LoadOptions {
+        LoadOptions {
+            vram_gib: Some(vram_mib / 1024.),
+            ram_gib: ram_mib / 1024.,
+            max_ctx: 256,
+            max_chunk_rows: 8,
+            prefill_batch: 16,
+            prefix_cache_slots: 0,
+            ..LoadOptions::default()
+        }
+    }
+
+    fn load_switched(
+        ctx: &Arc<CudaContext>, ckpt: &Path, pack: &Path, opts: &LoadOptions,
+        sw: Switches, packed: bool, cpu: bool,
+    ) -> Mistral5Engine {
+        let flag = |on: bool| Some(u8::from(on).to_string());
+        let eng = Mistral5Engine::load_with_settings(ctx, ckpt, pack, opts, 0, |k| match k {
+            "M3TIS_M5_EARLY_ROUTER" => flag(sw.early_router),
+            "M3TIS_M5_SKIP_COMMIT_MOE" => flag(sw.skip_commit_moe),
+            "M3TIS_M5_FAST_KERNELS" => flag(sw.fast_kernels),
+            "M3TIS_PACKED_VRAM" => flag(packed),
+            "M3TIS_CPU_MXFP4" => flag(cpu),
+            "M3TIS_CPU_MXFP4_MAX_ROWS" => Some("4".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!((eng.early_router, eng.skip_commit_moe, eng.ops.fast_kernels),
+            (sw.early_router, sw.skip_commit_moe, sw.fast_kernels));
+        assert_eq!(eng.pool.vram_is_packed(), packed);
+        assert_eq!(eng.cpu_route.is_some(), cpu);
+        eng
+    }
+
+    fn verify_logit_bits(eng: &Mistral5Engine, rows: usize) -> Vec<u32> {
+        let mut bits = vec![0u32; rows * eng.cfg.vocab_size];
+        unsafe {
+            eng.stream
+                .dtoh_async(bits.as_mut_ptr().cast(), eng.scratch.verify_logits.ptr(), bits.len() * 4)
+                .unwrap();
+        }
+        eng.stream.synchronize().unwrap();
+        assert!(bits.iter().all(|&b| f32::from_bits(b).is_finite()) && bits.iter().any(|&b| b != 0));
+        bits
+    }
+
+    fn switch_request(prompt: &[i32]) -> GenerateRequest<'_> {
+        GenerateRequest {
+            prompt_tokens: prompt, vision_spans: &[], max_tokens: 40, temperature: 0., top_p: 1.,
+            min_p: 0., seed: 7, max_drafts: 3, conf_threshold: 0.,
+            fwd_opts: ForwardOpts { spec_prefetch_p: 0, ..Default::default() },
+        }
+    }
+
+    /// One generation: tokens, `[rounds, drafted, accepted, partial MTP rounds, lookup rounds]`,
+    /// and the final engine state.
+    #[derive(PartialEq)]
+    struct Generation {
+        tokens: Vec<i32>,
+        rounds: [usize; 5],
+        state: (usize, Option<usize>, Vec<u8>),
+    }
+
+    fn generate_observed(
+        eng: &mut Mistral5Engine, req: &GenerateRequest<'_>, lookup: bool,
+    ) -> (Generation, usize) {
+        eng.use_ngram_lookup = lookup;
+        let before = (eng.partial_mtp_rounds, eng.lookup_rounds, eng.mtp_moe_dispatches);
+        let out = eng.generate_stream(req, &mut |_| true).unwrap();
+        let s = &out.spec_stats;
+        let rounds = [s.rounds, s.total_drafted, s.total_accepted,
+            eng.partial_mtp_rounds - before.0, eng.lookup_rounds - before.1];
+        (Generation { tokens: out.generated_tokens, rounds, state: dump_state_bytes(eng) },
+            eng.mtp_moe_dispatches - before.2)
+    }
+
+    #[test]
+    fn gpu_mistral5_speed_switches_change_no_bits() {
+        let ctx = CudaContext::new(0).unwrap();
+        for flash in [false, true] {
+            let (dir, ckpt, pack) = switch_fixture("switches", flash);
+            let mut probe = load_switched(
+                &ctx, &ckpt, &pack, &switch_opts(256., 128.), ALL_ON, true, false);
+            let prompt = lookup_prompt(&mut probe);
+            drop(probe);
+
+            // Exclusive VRAM+RAM (staged waves), everything in VRAM, and NVMe demand.
+            let one = |early_router, skip_commit_moe, fast_kernels| {
+                Switches { early_router, skip_commit_moe, fast_kernels }
+            };
+            let alone = [one(true, false, false), one(false, true, false), one(false, false, true)];
+            let cases = [
+                ("vram+ram", 16., 128., true, &[ALL_ON, alone[0], alone[1], alone[2]][..]),
+                ("vram+ram", 16., 128., false, &[ALL_ON][..]),
+                ("vram", 256., 128., true, &[ALL_ON][..]),
+                // Packed VRAM needs every unpinned expert in RAM.
+                ("nvme", 16., 0., false, &[ALL_ON][..]),
+            ];
+            for (tier, vram_mib, ram_mib, packed, variants) in cases {
+                let mut opts = switch_opts(vram_mib, ram_mib);
+                if tier == "nvme" {
+                    opts.prefill_batch = opts.max_chunk_rows; // the chunk-major prefill path
+                }
+                let run = |sw: Switches| {
+                    let tag = format!("flash={flash} {tier} packed={packed} {sw:?}");
+                    let mut eng = load_switched(&ctx, &ckpt, &pack, &opts, sw, packed, false);
+                    assert_eq!(eng.all_experts_in_vram_plus_ram, tier == "vram+ram", "{tag}");
+
+                    eng.forward_prefill(&prompt, &[]).unwrap();
+                    assert_eq!(eng.layer_major_batches > 0, tier != "nvme", "{tag}");
+                    let mut states = vec![dump_state_bytes(&eng)];
+                    let mut logits = Vec::new();
+                    // Capture, then replay, each row count.
+                    for tokens in [&[7][..], &[9], &[1, 7, 13, 21], &[5, 19, 3, 20], &[4, 8], &[2, 6, 11]] {
+                        eng.forward_decode_rows(tokens, tokens.len() > 1).unwrap();
+                        logits.extend(verify_logit_bits(&eng, tokens.len()));
+                        eng.state.pos += tokens.len();
+                    }
+                    states.push(dump_state_bytes(&eng));
+
+                    let greedy = switch_request(&prompt);
+                    // DICE shares its noise between draft and target, so even this fixture's random
+                    // MTP head gets real accepts, including partial ones.
+                    let dice = GenerateRequest { temperature: 0.1, seed: 8, ..greedy };
+                    let adaptive = GenerateRequest {
+                        fwd_opts: ForwardOpts { adaptive_draft: true, ..greedy.fwd_opts }, ..greedy
+                    };
+                    let (gens, ffn_runs): (Vec<_>, Vec<_>) = [
+                        (GenerateRequest { max_drafts: 0, ..greedy }, false),
+                        (greedy, false),
+                        (greedy, true),
+                        (dice, false),
+                        (adaptive, false),
+                    ]
+                    .iter()
+                    .map(|(req, lookup)| generate_observed(&mut eng, req, *lookup))
+                    .unzip();
+                    if tier == "vram+ram" {
+                        assert!(eng.exclusive_staged_dispatches > 0, "{tag}");
+                    }
+                    (logits, states, gens, ffn_runs, eng.pool.stats)
+                };
+
+                let (logits, states, gens, ffn_runs, stats) = run(ALL_OFF);
+                let [serial, mtp, lookup, dice, _] = &gens[..] else { unreachable!() };
+                assert_eq!(serial.tokens, mtp.tokens);
+                assert_eq!(serial.tokens, lookup.tokens);
+                assert!(serial.state == mtp.state && serial.state == lookup.state);
+                assert!(mtp.rounds[0] >= 2, "MTP rounds {:?}", mtp.rounds);
+                assert!(lookup.rounds[4] >= 1, "lookup rounds {:?}", lookup.rounds);
+                assert!(dice.rounds[0] >= 2 && dice.rounds[3] >= 1, "DICE rounds {:?}", dice.rounds);
+                for &sw in variants {
+                    let tag = format!("flash={flash} {tier} packed={packed} {sw:?}");
+                    let got = run(sw);
+                    assert!(got.0 == logits, "{tag}: logits differ");
+                    assert!(got.1 == states, "{tag}: prefill or decode state differs");
+                    for (i, (a, b)) in got.2.iter().zip(&gens).enumerate() {
+                        assert_eq!(a.tokens, b.tokens, "{tag}: generation {i}");
+                        assert_eq!(a.rounds, b.rounds, "{tag}: generation {i}");
+                        assert!(a.state == b.state, "{tag}: generation {i} state differs");
+                    }
+                    if sw.skip_commit_moe {
+                        assert_eq!(got.3[0], 0, "{tag}: a serial step ran the MTP FFN");
+                        assert!(got.3.iter().zip(&ffn_runs).all(|(a, b)| a <= b) && got.3[3] < ffn_runs[3],
+                            "{tag}: {:?} vs {ffn_runs:?}", got.3);
+                    } else {
+                        assert_eq!(got.3, ffn_runs, "{tag}");
+                        // Same experts touched in the same order, so the same residency.
+                        assert_eq!(format!("{:?}", got.4), format!("{stats:?}"), "{tag}");
+                    }
+                    eprintln!(
+                        "{tag}: 0 bit differences in {} logits and {} state bytes; [rounds, drafted, accepted, partial, lookup] mtp={:?} lookup={:?} dice={:?}; MTP FFN runs {ffn_runs:?} -> {:?}",
+                        logits.len(),
+                        states.iter().chain(gens.iter().map(|g| &g.state)).map(|s| s.2.len()).sum::<usize>(),
+                        mtp.rounds, lookup.rounds, dice.rounds, got.3,
+                    );
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Captured graphs must follow the switches, and a dispatch that fails between RAM waves must
+    /// leave the engine usable.
+    #[test]
+    fn gpu_mistral5_speed_switches_flip_live_and_survive_a_failed_wave() {
+        let ctx = CudaContext::new(0).unwrap();
+        for flash in [false, true] {
+            let (dir, ckpt, pack) = switch_fixture("switch_flip", flash);
+            let opts = switch_opts(16., 128.);
+            let prompt: Vec<i32> = (0..20).map(|i| (i * 37 + 13) % 240 + 1).collect();
+            let load = |sw, cpu| load_switched(&ctx, &ckpt, &pack, &opts, sw, true, cpu);
+
+            let steps = |eng: &mut Mistral5Engine, flip: bool| {
+                eng.forward_prefill(&prompt, &[]).unwrap();
+                let mut logits = Vec::new();
+                // Two passes per setting: the first captures its graphs, the second replays them.
+                for i in 0..16 {
+                    if flip {
+                        eng.early_router = i / 2 % 2 == 1;
+                        eng.ops.fast_kernels = i / 4 % 2 == 1;
+                    }
+                    for tokens in [&[i + 1][..], &[i + 3, 7, 13, 21]] {
+                        eng.forward_decode_rows(tokens, tokens.len() > 1).unwrap();
+                        logits.extend(verify_logit_bits(eng, tokens.len()));
+                        eng.state.pos += tokens.len();
+                    }
+                }
+                (logits, dump_state_bytes(eng))
+            };
+            let want = steps(&mut load(ALL_OFF, false), false);
+            assert!(steps(&mut load(ALL_OFF, false), true) == want, "flash={flash}: live flip");
+
+            // Hot sampling keeps the tokens, and so the experts, varied enough to fill several waves.
+            let req = GenerateRequest { temperature: 3., seed: 8, ..switch_request(&prompt) };
+            let all_off = generate_observed(&mut load(ALL_OFF, false), &req, false).0;
+            for sw in [ALL_OFF, ALL_ON] {
+                for (cpu, waves) in [(false, 3), (true, 2)] {
+                    let want = generate_observed(&mut load(sw, cpu), &req, false).0;
+                    assert!(cpu || want == all_off, "flash={flash} {sw:?}: wrapped stage ring");
+                    // The early path stages waves 0 and 1 up front and wave 2 in the loop.
+                    for wave in 0..waves {
+                        let mut eng = load(sw, cpu);
+                        let disk = eng.pool.stats.disk_misses;
+                        eng.fail_ram_wave = Some(wave);
+                        let err = eng.generate_stream(&req, &mut |_| true).unwrap_err().to_string();
+                        assert_eq!(err, format!("injected failure at RAM wave {wave}"));
+                        assert!(eng.pool.vram_cache.current_keys().is_empty());
+                        assert!(eng.all_experts_in_vram_plus_ram && eng.pool.all_experts_resident());
+                        let got = generate_observed(&mut eng, &req, false).0;
+                        assert_eq!(got.tokens, want.tokens, "flash={flash} {sw:?} cpu={cpu}");
+                        // The CPU and GPU kernels round differently, and which expert runs where
+                        // depends on what the failed call promoted.
+                        assert!(cpu || got == want, "flash={flash} {sw:?}: state after recovery");
+                        assert_eq!(eng.pool.stats.disk_misses, disk);
+                    }
+                    eprintln!("flash={flash} cpu={cpu} {sw:?}: recovered from a failure at each of RAM waves 0..{waves}");
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn gpu_mistral5_speed_switches_with_cpu_experts() {
+        let ctx = CudaContext::new(0).unwrap();
+        for flash in [false, true] {
+            let (dir, ckpt, pack) = switch_fixture("switch_cpu", flash);
+            let opts = switch_opts(16., 128.);
+            let prompt: Vec<i32> = (0..20).map(|i| (i * 37 + 13) % 240 + 1).collect();
+            let run = |sw: Switches, cpu: bool| {
+                let mut eng = load_switched(&ctx, &ckpt, &pack, &opts, sw, true, cpu);
+                assert!(eng.all_experts_in_vram_plus_ram);
+                let before = eng.pool.stats;
+                let greedy = switch_request(&prompt);
+                let gens = [GenerateRequest { max_drafts: 0, ..greedy }, greedy]
+                    .map(|req| generate_observed(&mut eng, &req, false).0);
+                let stats = eng.pool.stats;
+                assert_eq!(stats.disk_misses, before.disk_misses);
+                assert_eq!(stats.cpu_hits > before.cpu_hits, cpu);
+                eprintln!("flash={flash} cpu={cpu} {sw:?}: cpu_hits={} disk_misses={} rounds={:?}",
+                    stats.cpu_hits - before.cpu_hits, stats.disk_misses - before.disk_misses, gens[1].rounds);
+                (gens, stats)
+            };
+            let (gpu, _) = run(ALL_OFF, false);
+            let (off, off_stats) = run(ALL_OFF, true);
+            let (on, _) = run(ALL_ON, true);
+            for (i, g) in gpu.iter().enumerate() {
+                assert_eq!(off[i].tokens, g.tokens, "flash={flash}");
+                assert_eq!(on[i].tokens, g.tokens, "flash={flash}");
+            }
+            // Commit skipping changes which experts look hot, and so which ones the CPU gets. The
+            // other two switches leave the split alone, so even hybrid output keeps its bits.
+            let (same_split, stats) = run(Switches { skip_commit_moe: false, ..ALL_ON }, true);
+            assert!(same_split == off, "flash={flash}: hybrid bits");
+            assert_eq!(format!("{stats:?}"), format!("{off_stats:?}"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn gpu_mistral5_speed_switches_keep_reap_profile_and_traces() {
+        let ctx = CudaContext::new(0).unwrap();
+        for flash in [false, true] {
+            let (dir, ckpt, pack) = switch_fixture("switch_reap", flash);
+            let prompt: Vec<i32> = (0..20).map(|i| (i * 37 + 13) % 240 + 1).collect();
+            for calibrate in [false, true] {
+                let run = |sw: Switches| {
+                    let mut eng = load_switched(
+                        &ctx, &ckpt, &pack, &switch_opts(16., 128.), sw, true, false);
+                    let traces = dir.join(format!("trace-{calibrate}-{}", sw.early_router));
+                    eng.set_reap_trace_dir(Some(&traces)).unwrap();
+                    eng.set_reap_calibration(calibrate).unwrap();
+                    let (gen_, ffn_runs) = generate_observed(&mut eng, &switch_request(&prompt), false);
+                    eng.set_reap_trace_dir(None).unwrap();
+                    let mut files: Vec<_> = std::fs::read_dir(&traces).unwrap()
+                        .map(|f| f.unwrap().path())
+                        .map(|p| (p.file_name().unwrap().to_owned(), std::fs::read(&p).unwrap()))
+                        .collect();
+                    files.sort();
+                    assert!(!files.is_empty() && files.iter().all(|(_, bytes)| !bytes.is_empty()));
+                    (gen_, ffn_runs, eng.take_reap_profile(), files)
+                };
+                let (off, on) = (run(ALL_OFF), run(ALL_ON));
+                let tag = format!("flash={flash} calibrate={calibrate}");
+                assert!(on.0 == off.0 && on.1 == off.1, "{tag}: generation differs");
+                assert!(on.3 == off.3, "{tag}: trace files differ");
+                if calibrate {
+                    let (a, b) = (on.2.unwrap(), off.2.unwrap());
+                    assert!(a.total_tokens > 0 && b.stats.iter().any(|s| s.count > 0));
+                    assert_eq!((a.total_tokens, a.stats.len()), (b.total_tokens, b.stats.len()));
+                    // The calibration kernel sums each L2 norm with atomicAdd, so two identical runs
+                    // already differ in the last bit. Everything else must match exactly.
+                    let near = |x: f64, y: f64| (x - y).abs() <= 1e-6 * y.abs();
+                    for (k, (a, b)) in a.stats.iter().zip(&b.stats).enumerate() {
+                        assert_eq!(
+                            (a.count, a.weighted_freq_sum.to_bits(), a.max_activation.to_bits()),
+                            (b.count, b.weighted_freq_sum.to_bits(), b.max_activation.to_bits()),
+                            "{tag}: expert {k}");
+                        assert!(near(a.ean_sum, b.ean_sum) && near(a.weighted_ean_sum, b.weighted_ean_sum),
+                            "{tag}: expert {k}: {a:?} vs {b:?}");
+                    }
+                }
+                eprintln!("{tag}: {} identical trace files, {} bytes",
+                    off.3.len(), off.3.iter().map(|f| f.1.len()).sum::<usize>());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 }
