@@ -37,6 +37,17 @@ pub(crate) fn write_mistral5_fixture(
     topk: usize,
     exp_lat: usize,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
+    write_mistral5_fixture_with_widths(dir, flash_mode, num_exp, topk, exp_lat, |_| 256)
+}
+
+pub(crate) fn write_mistral5_fixture_with_widths(
+    dir: &Path,
+    flash_mode: bool,
+    num_exp: usize,
+    topk: usize,
+    exp_lat: usize,
+    width: impl Fn(usize) -> usize,
+) -> (std::path::PathBuf, std::path::PathBuf) {
     let dim = 256usize;
     let hidden = 512usize;
     let vocab = 256usize;
@@ -47,7 +58,6 @@ pub(crate) fn write_mistral5_fixture(
     let dsa_hd = 128usize;
     let dsa_topk = 4usize;
     let exp_h = 256usize;
-    let half_h = exp_h / 2;
 
     let lower_bound = if flash_mode { "-20.0" } else { "null" };
     let bias_space = if flash_mode { "logit" } else { "score" };
@@ -688,14 +698,8 @@ pub(crate) fn write_mistral5_fixture(
     // Write M3TISPK4 pack for 2 MoE layers (trunk + MTP) x 8 experts
     let pack_path = dir.join("experts.m3tis");
     let layers = 2usize;
-    let w1_half_w = half_h * (exp_lat / 2);
-    let w1_half_s = half_h * (exp_lat / 32);
-    let w1_len = (w1_half_w + w1_half_s) as u64;
-    let w2_w = exp_lat * (exp_h / 2);
-    let w2_s = exp_lat * (exp_h / 32);
-    let w2_len = (w2_w + w2_s) as u64;
     let align4k = |n: u64| (n + 4095) & !4095;
-    let strides = [align4k(w1_len), align4k(w1_len), align4k(w2_len)];
+    let mut max_strides = [0u64; 3];
     let zeros = [0u8; 4096];
 
     let mut pf = std::fs::File::create(&pack_path).unwrap();
@@ -705,10 +709,15 @@ pub(crate) fn write_mistral5_fixture(
 
     for key in 0..(layers * num_exp) {
         let mut rec = [0u8; 64];
-        let lens = [w1_len, w1_len, w2_len];
-        let w_bytes = [w1_half_w, w1_half_w, w2_w];
-        let s_bytes = [w1_half_s, w1_half_s, w2_s];
+        let inter = width(key);
+        assert!(inter > 0 && inter <= exp_h && inter % 32 == 0);
+        let w2 = exp_lat * inter / 2;
+        let w_bytes = [w2 / 2, w2 / 2, w2];
+        let s_bytes = w_bytes.map(|w| w / 16);
+        let lens = w_bytes.map(|w| (w + w / 16) as u64);
+        let strides = lens.map(align4k);
         for p in 0..3 {
+            max_strides[p] = max_strides[p].max(strides[p]);
             let mut wb = vec![0u8; w_bytes[p]];
             for b in &mut wb {
                 rng.0 = rng.0.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -737,7 +746,7 @@ pub(crate) fn write_mistral5_fixture(
     header[12..16].copy_from_slice(&(num_exp as u32).to_le_bytes());
     for (i, v) in [toc_offset, toc.len() as u64]
         .iter()
-        .chain(&strides)
+        .chain(&max_strides)
         .enumerate()
     {
         header[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());

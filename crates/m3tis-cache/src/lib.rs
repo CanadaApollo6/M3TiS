@@ -20,6 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub mod cpu_exl3;
+pub mod cpu_mxfp4;
 pub mod ddr5_kv;
 pub mod kv_pool;
 mod layer_lru;

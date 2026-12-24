@@ -45,6 +45,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     build_unit("kernels/exl3_cpu.cpp", "exl3_cpu.o", "m3tis_exl3_cpu");
+    build_unit("kernels/mxfp4_cpu.cpp", "mxfp4_cpu.o", "m3tis_mxfp4_cpu");
     build_unit("kernels/ddr5_kv_cpu.cpp", "ddr5_kv_cpu.o", "m3tis_ddr5_kv_cpu");
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=pthread");

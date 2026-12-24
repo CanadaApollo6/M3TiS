@@ -10,6 +10,7 @@
 //! - RAM + `M3TISPFX` v2 persistent NVMe disk prefix cache + `M3TISWGT` v1 dense weight cache
 
 pub mod config;
+mod cpu_mxfp4;
 mod decode_graph;
 mod layers;
 mod prefix_cache;
@@ -80,6 +81,7 @@ pub struct Mistral5Engine {
     pub(crate) expert_half_ns: Vec<i32>,
     scratch: Scratch,
     route_io: RouteIo,
+    cpu_route: Option<cpu_mxfp4::CpuRoute>,
     decode_graphs: decode_graph::DecodeGraphs,
     prefix_cache: PrefixCache,
     vision: Option<VisionSpec>,
@@ -321,6 +323,9 @@ impl Mistral5Engine {
             expert_half_ns,
             scratch,
             route_io,
+            cpu_route: cpu_mxfp4::CpuRoute::new(ctx, &cfg, all_experts_in_vram_plus_ram, |k| {
+                std::env::var(k).ok()
+            })?,
             decode_graphs: decode_graph::DecodeGraphs::new(cfg.blocks.len()),
             prefix_cache,
             vision,
@@ -1985,6 +1990,85 @@ mod tests {
             );
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn ragged_mxfp4_fixture(dir: &Path, flash: bool) -> (PathBuf, PathBuf) {
+        write_mistral5_fixture_with_widths(dir, flash, 64, 8, 256, |k| {
+            [256, 224, 192, 160][k % 4]
+        })
+    }
+
+    #[test]
+    fn cpu_mxfp4_fixture_geometry() {
+        for flash in [false, true] {
+            let dir = temp_dir("cpu_mxfp4_preflight");
+            let (ckpt, pack) = ragged_mxfp4_fixture(&dir, flash);
+            Mistral5Engine::preflight_cpu(&ckpt, &pack).unwrap();
+            let cat = PackCatalog::open(&pack).unwrap();
+            let widths = validate_mxfp4_geometry(&cat, 256, 256, 1, 64, 8).unwrap();
+            assert!(widths.chunks_exact(4).all(|half| half == [128, 112, 96, 80]));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn gpu_mistral5_cpu_mxfp4_ragged_parity() {
+        let ctx = CudaContext::new(0).unwrap();
+        for flash in [false, true] {
+            let dir = temp_dir("cpu_mxfp4");
+            let (ckpt, pack) = ragged_mxfp4_fixture(&dir, flash);
+            let opts = LoadOptions {
+                vram_gib: Some(0.0001),
+                ram_gib: 0.125,
+                max_ctx: 64,
+                max_chunk_rows: 16,
+                prefill_batch: 16,
+                ..LoadOptions::default()
+            };
+            for n in [1, 4] {
+                let run = |flag: &str| {
+                    let mut eng = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts).unwrap();
+                    assert!(eng.all_experts_in_vram_plus_ram);
+                    // Inject the environment lookup locally. Changing the process environment
+                    // while other CUDA tests and worker threads are live would be unsound.
+                    eng.cpu_route = cpu_mxfp4::CpuRoute::new(&ctx, &eng.cfg, true, |k| {
+                        (k == "M3TIS_CPU_MXFP4").then(|| flag.to_owned())
+                    }).unwrap();
+                    assert_eq!(eng.cpu_route.is_some(), flag == "1");
+                    let before = eng.pool.stats;
+                    eng.forward_decode_rows(&[1, 7, 13, 21][..n], n == 4).unwrap();
+                    let mut logits = vec![0f32; n * eng.cfg.vocab_size];
+                    unsafe {
+                        eng.stream.dtoh_async(
+                            logits.as_mut_ptr().cast(), eng.scratch.verify_logits.ptr(), logits.len() * 4,
+                        ).unwrap();
+                    }
+                    eng.stream.synchronize().unwrap();
+                    let stats = eng.pool.stats;
+                    assert_eq!(stats.disk_misses, before.disk_misses);
+                    assert_eq!(stats.ram_hits - before.ram_hits, stats.vram_misses - before.vram_misses);
+                    assert_eq!(stats.cpu_hits > before.cpu_hits, flag == "1");
+                    (logits, stats.ram_to_vram_bytes - before.ram_to_vram_bytes)
+                };
+                let (gpu, gpu_bytes) = run("0");
+                let (hybrid, hybrid_bytes) = run("1");
+                assert!(hybrid_bytes < gpu_bytes, "flash={flash} n={n}: {hybrid_bytes} >= {gpu_bytes}");
+                let vocab = gpu.len() / n;
+                let greedy = |row: &[f32]| {
+                    row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
+                };
+                for (a, b) in gpu.chunks_exact(vocab).zip(hybrid.chunks_exact(vocab)) {
+                    assert_eq!(greedy(a), greedy(b));
+                    let dot = |x: &[f32], y: &[f32]| {
+                        x.iter().zip(y).map(|(&u, &v)| u as f64 * v as f64).sum::<f64>()
+                    };
+                    let cos = dot(a, b) / (dot(a, a) * dot(b, b)).sqrt();
+                    assert!(cos > 0.99999, "flash={flash} n={n} cos={cos}");
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 

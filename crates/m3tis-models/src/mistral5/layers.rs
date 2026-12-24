@@ -921,6 +921,12 @@ impl Mistral5Engine {
         Ok(())
     }
 
+    fn use_cpu_mxfp4(&self, decode: bool, rows: usize) -> bool {
+        decode && rows <= MTP_MAX_VERIFY && self.cpu_route.is_some()
+            && self.all_experts_in_vram_plus_ram
+            && self.reap_profile.is_none() && self.reap_traces.is_none()
+    }
+
     fn run_mtp_moe(
         &mut self,
         layer_idx: usize,
@@ -937,6 +943,7 @@ impl Mistral5Engine {
         let num_experts = self.cfg.num_experts;
         let topk = self.cfg.num_experts_per_tok;
 
+        let use_cpu = self.use_cpu_mxfp4(use_decode_moe, rows);
         // Compute router + down_proj + shared_experts
         let pack_layer = {
             let moe = self.weights.mtp.as_ref().unwrap().layers[layer_idx]
@@ -981,7 +988,9 @@ impl Mistral5Engine {
                     routes * 4,
                 )?;
             }
-            self.route_io.ready.record(&self.stream)?;
+            if !use_cpu {
+                self.route_io.ready.record(&self.stream)?;
+            }
             moe.down_proj.project(
                 &self.stream,
                 &self.linear,
@@ -992,6 +1001,12 @@ impl Mistral5Engine {
                 rows,
                 false,
             )?;
+            if use_cpu {
+                self.cpu_route.as_mut().unwrap().download(
+                    &self.stream, self.scratch.latent_in.ptr(), rows * lat,
+                )?;
+                self.route_io.ready.record(&self.stream)?;
+            }
             moe.shared_w1.project(
                 &self.stream,
                 &self.linear,
@@ -2000,6 +2015,11 @@ impl Mistral5Engine {
                 routes * 4,
             )?;
         }
+        if self.use_cpu_mxfp4(decode, rows) {
+            self.cpu_route.as_mut().unwrap().download(
+                &self.stream, self.scratch.latent_in.ptr(), rows * self.cfg.expert_latent_dim,
+            )?;
+        }
         self.route_io.ready.record(&self.stream)?;
 
         // Enqueue shared experts BEFORE syncing `route_io.ready` -> overlaps PCIe DtoH + CPU cache/NVMe demand!
@@ -2602,7 +2622,7 @@ impl Mistral5Engine {
             let (_vram_hits, ram_misses) =
                 self.pool.prepare_exclusive_demand_raw(&self.stream, &keys)?;
             let res = (|| -> Result<bool> {
-                let stream_keys = if ram_misses.is_empty() {
+                let mut stream_keys = if ram_misses.is_empty() {
                     Vec::new()
                 } else if !can_promote {
                     #[cfg(test)]
@@ -2622,6 +2642,17 @@ impl Mistral5Engine {
                         }
                     }
                 };
+                let mut cpu_jobs = Vec::new();
+                if !stream_keys.is_empty() && self.use_cpu_mxfp4(decode, rows) {
+                    cpu_jobs = self.cpu_route.as_ref().unwrap().partition(
+                        &mut self.pool, &mut stream_keys, base, &tags_owned, &self.expert_half_ns, topk,
+                    );
+                }
+                // Staging below reads only the remaining stream_keys; the Batch guard joins
+                // on every error before any RAM slot or pinned buffer can be reused.
+                let cpu_batch = (!cpu_jobs.is_empty()).then(|| unsafe {
+                    self.cpu_route.as_mut().unwrap().submit(&cpu_jobs, &self.cfg, rows)
+                });
                 let half_ns = &mut self.route_io.half_ns.as_i32_mut()[..routes];
                 let mut step_max_half_n = 16usize;
                 for (dst_h, &id) in half_ns.iter_mut().zip(tags_owned.iter()) {
@@ -2645,7 +2676,7 @@ impl Mistral5Engine {
                 let cap = self.pool.vram_slots();
                 let hot_slots = self.pool.vram_hot_slots();
 
-                if stream_keys.is_empty() {
+                if stream_keys.is_empty() && cpu_batch.is_none() {
                     let slots = &mut self.route_io.slots.as_i32_mut()[..routes];
                     for (dst_s, &id) in slots.iter_mut().zip(tags_owned.iter()) {
                         let key = base + id as usize;
@@ -2702,9 +2733,8 @@ impl Mistral5Engine {
                     return Ok(true);
                 }
 
-                // Zero-sync, 0-ULP bit-exact staged exclusive decode: compute per-route FP32 dots
-                // across Wave 0 (VRAM) + Wave 1..W (async Tier-2 RAM stage), then reduce in exact
-                // original `0..topk` route order via `mxfp4_reduce_route_dots`.
+                // Each GPU wave and the CPU batch write disjoint FP32 picks.
+                // Keep the original top-k reduction order for all three sources.
                 #[cfg(test)]
                 {
                     self.exclusive_staged_dispatches += 1;
@@ -2831,6 +2861,13 @@ impl Mistral5Engine {
                     self.pool.pf_mark_wave_compute_done(&self.stream, buf)?;
                 }
 
+                if !cpu_jobs.is_empty() {
+                    cpu_batch.unwrap().wait_async();
+                    covered_routes += self.cpu_route.as_ref().unwrap().upload(
+                        &self.stream, self.scratch.decode_route_dots.ptr(), lat, &cpu_jobs,
+                    )?;
+                    self.pool.stats.cpu_hits += cpu_jobs.len() as u64;
+                }
                 if covered_routes != routes {
                     self.all_experts_in_vram_plus_ram = false;
                     return Err(format!(
