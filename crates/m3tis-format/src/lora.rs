@@ -4,7 +4,12 @@
 //! PEFT directories and `vllm/` subdirectories), resolves canonical checkpoint aliases (e.g.
 //! `language_model.layers.N.self_attn.q_proj.linear` <-> `llm.layers.N.attn.wq_du`), and yields
 //! FP32 `(lora_A [r, K], lora_B [N, r], scale)` tensors for in-place GPU fusion before quantization.
+//!
+//! Full weights that PEFT saves for `modules_to_save` are kept next to the pairs as
+//! [`FullOverride`]s. Every tensor in the file must be one or the other: anything else is an error,
+//! and [`PeftLoraAdapter::unmatched_keys`] reports both kinds, so an engine cannot drop one silently.
 
+use crate::exl3_ref::f32_to_bf16;
 use crate::json::{parse_json, JsonVal};
 use crate::safetensors::{fast_digest_bytes, SafetensorsIndex};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +28,14 @@ pub struct LoraPair {
     pub in_features: usize,
 }
 
+/// A whole replacement weight for one module, saved by PEFT for `modules_to_save`.
+#[derive(Debug, Clone)]
+pub struct FullOverride {
+    pub module_key: String,
+    pub tensor: String,
+    pub shape: Vec<usize>,
+}
+
 pub struct PeftLoraAdapter {
     pub dir: PathBuf,
     pub default_rank: usize,
@@ -32,6 +45,8 @@ pub struct PeftLoraAdapter {
     cfg_digest: u64,
     index: SafetensorsIndex,
     pairs: HashMap<String, LoraPair>,
+    full: HashMap<String, FullOverride>,
+    full_digest: u64,
 }
 
 impl PeftLoraAdapter {
@@ -57,7 +72,7 @@ impl PeftLoraAdapter {
         };
 
         let cfg_text = fs::read_to_string(resolved_dir.join("adapter_config.json"))?;
-        let cfg_digest = fast_digest_bytes(0xcbf2_9ce4_8422_2325, cfg_text.as_bytes());
+        let mut cfg_digest = fast_digest_bytes(0xcbf2_9ce4_8422_2325, cfg_text.as_bytes());
         let cfg = parse_json(cfg_text.as_bytes()).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -94,12 +109,42 @@ impl PeftLoraAdapter {
 
         let mut a_map: HashMap<String, String> = HashMap::new();
         let mut b_map: HashMap<String, String> = HashMap::new();
-        for name in index.tensors.keys() {
-            if let Some(mod_key) = strip_lora_suffix(name, "lora_A") {
-                a_map.insert(mod_key, name.clone());
-            } else if let Some(mod_key) = strip_lora_suffix(name, "lora_B") {
-                b_map.insert(mod_key, name.clone());
+        let mut full: HashMap<String, FullOverride> = HashMap::new();
+        // `(role, canonical module)` -> tensor. Two spellings of one tensor would otherwise leave the
+        // winner to map order. A full weight clashes with a LoRA pair on the same module as well.
+        let mut claimed: HashMap<(&str, String), &str> = HashMap::new();
+        let mut names: Vec<&String> = index.tensors.keys().collect();
+        names.sort_unstable();
+        for name in names {
+            let (roles, mod_key): (&[&str], String) = if let Some(key) = strip_lora_suffix(name, "lora_A") {
+                a_map.insert(key.clone(), name.clone());
+                (&["A"], key)
+            } else if let Some(key) = strip_lora_suffix(name, "lora_B") {
+                b_map.insert(key.clone(), name.clone());
+                (&["B"], key)
+            } else if let Some(key) = strip_full_suffix(name) {
+                let shape = index.get(name)?.shape.clone();
+                full.insert(key.clone(), FullOverride { module_key: key.clone(), tensor: name.clone(), shape });
+                (&["A", "B"], key)
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unrecognized tensor '{name}' in LoRA adapter {}", resolved_dir.display()),
+                ));
+            };
+            let canonical = canonical_module_key(&mod_key);
+            for &role in roles {
+                if let Some(other) = claimed.insert((role, canonical.clone()), name) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("LoRA tensors '{other}' and '{name}' both target module '{canonical}'"),
+                    ));
+                }
             }
+        }
+        let full_digest = digest_full_overrides(&full);
+        if !full.is_empty() {
+            cfg_digest = fast_digest_bytes(cfg_digest, &full_digest.to_le_bytes());
         }
 
         let mut pairs = HashMap::with_capacity(a_map.len());
@@ -173,6 +218,8 @@ impl PeftLoraAdapter {
             cfg_digest,
             index,
             pairs,
+            full,
+            full_digest,
         })
     }
 
@@ -206,6 +253,18 @@ impl PeftLoraAdapter {
         self.pairs.is_empty()
     }
 
+    /// Number of [`FullOverride`]s, which [`Self::len`] does not count.
+    #[inline]
+    pub fn full_len(&self) -> usize {
+        self.full.len()
+    }
+
+    /// Digest of the full overrides' modules and shapes. 0 when the adapter has none.
+    #[inline]
+    pub fn full_digest(&self) -> u64 {
+        self.full_digest
+    }
+
     /// Maximum `(lora_A elements, lora_B elements)` across all pairs, accounting for per-module rank overrides.
     pub fn max_ab_elems(&self) -> (usize, usize) {
         let mut max_a = 0usize;
@@ -226,18 +285,17 @@ impl PeftLoraAdapter {
     /// Look up the LoRA pair targeting `base_weight_name` (e.g. `model.llm.layers.0.attn.wq_du.weight`).
     /// Tries exact match first, then canonical HuggingFace/vLLM naming aliases.
     pub fn find_for_weight(&self, base_weight_name: &str) -> Option<&LoraPair> {
-        let stem = base_weight_name
-            .strip_suffix(".weight")
-            .unwrap_or(base_weight_name);
-        if let Some(p) = self.pairs.get(stem) {
-            return Some(p);
-        }
-        for cand in canonical_aliases(stem) {
-            if let Some(p) = self.pairs.get(&cand) {
-                return Some(p);
-            }
-        }
-        None
+        find_by_alias(&self.pairs, base_weight_name)
+    }
+
+    /// Look up the full override of `weight_name`, given with or without its `.weight` suffix.
+    pub fn find_full_for_weight(&self, weight_name: &str) -> Option<&FullOverride> {
+        find_by_alias(&self.full, weight_name)
+    }
+
+    /// Read a full override as BF16, rounding F32 and F16 sources to nearest even.
+    pub fn load_full_bf16(&self, ov: &FullOverride) -> io::Result<Vec<u16>> {
+        Ok(read_tensor_f32(&self.index, &ov.tensor)?.into_iter().map(f32_to_bf16).collect())
     }
 
     /// Read `(lora_A [r, K], lora_B [N, r])` as contiguous FP32 vectors.
@@ -247,11 +305,12 @@ impl PeftLoraAdapter {
         Ok((a, b))
     }
 
-    /// Return module keys in this adapter that were NOT present in `applied`.
+    /// Return module keys in this adapter, LoRA pairs and full overrides, that were NOT present in `applied`.
     pub fn unmatched_keys(&self, applied: &HashSet<String>) -> Vec<String> {
         let mut out: Vec<String> = self
             .pairs
             .keys()
+            .chain(self.full.keys())
             .filter(|k| !applied.contains(*k))
             .cloned()
             .collect();
@@ -279,11 +338,16 @@ fn match_pattern(patterns: &[(String, f32)], module_key: &str) -> Option<f32> {
     None
 }
 
-fn strip_lora_suffix(name: &str, kind: &str) -> Option<String> {
+fn strip_peft_prefix(name: &str) -> &str {
     let mut s = name;
     while let Some(rest) = s.strip_prefix("base_model.model.") {
         s = rest;
     }
+    s
+}
+
+fn strip_lora_suffix(name: &str, kind: &str) -> Option<String> {
+    let s = strip_peft_prefix(name);
     for suffix in [
         format!(".{kind}.weight"),
         format!(".{kind}.default.weight"),
@@ -295,6 +359,81 @@ fn strip_lora_suffix(name: &str, kind: &str) -> Option<String> {
     None
 }
 
+/// Module of a full `modules_to_save` weight: `<mod>.weight`, or the wrapper spellings
+/// `<mod>.modules_to_save.weight` and `<mod>.modules_to_save.default.weight`.
+///
+/// Names that still carry a PEFT wrapper after that are not plain module weights: another adapter
+/// name, the frozen `original_module` or `base_layer` copy, or a LoRA variant this reader lacks.
+fn strip_full_suffix(name: &str) -> Option<String> {
+    let s = strip_peft_prefix(name).strip_suffix(".weight")?;
+    let stem = s
+        .strip_suffix(".modules_to_save")
+        .or_else(|| s.strip_suffix(".modules_to_save.default"))
+        .unwrap_or(s);
+    let wrapped = stem.split('.').any(|part| {
+        matches!(part, "" | "modules_to_save" | "original_module" | "base_layer" | "base_model")
+            || part.starts_with("lora_")
+    });
+    (!wrapped).then(|| stem.to_string())
+}
+
+/// Order-independent digest of which modules `full` replaces, and with what shapes.
+fn digest_full_overrides(full: &HashMap<String, FullOverride>) -> u64 {
+    if full.is_empty() {
+        return 0;
+    }
+    let mut entries: Vec<String> = full
+        .values()
+        .map(|ov| format!("{}|{:?};", canonical_module_key(&ov.module_key), ov.shape))
+        .collect();
+    entries.sort_unstable();
+    fast_digest_bytes(0x6d6f_6475_6c65_7332, entries.concat().as_bytes())
+}
+
+fn find_by_alias<'a, T>(map: &'a HashMap<String, T>, weight_name: &str) -> Option<&'a T> {
+    let stem = weight_name.strip_suffix(".weight").unwrap_or(weight_name);
+    map.get(stem)
+        .or_else(|| canonical_aliases(stem).iter().find_map(|cand| map.get(cand)))
+}
+
+/// One name per module for every spelling that [`canonical_aliases`] treats as the same.
+fn canonical_module_key(stem: &str) -> String {
+    let rest = if let Some(rest) = stem.strip_prefix("model.llm.") {
+        INKLING2_ATTN_ALIASES
+            .iter()
+            .find_map(|(ckpt_sub, hf_sub)| Some(format!("{}{hf_sub}", rest.strip_suffix(ckpt_sub)?)))
+            .unwrap_or_else(|| rest.to_string())
+    } else if let Some(rest) = stem
+        .strip_prefix("model.language_model.")
+        .or_else(|| stem.strip_prefix("model."))
+    {
+        rest.to_string()
+    } else {
+        return stem.to_string();
+    };
+    // Inkling-2 adapters name one projection with or without its inner `.linear`.
+    let has_inner_linear = INKLING2_ATTN_ALIASES
+        .iter()
+        .any(|(_, hf_sub)| hf_sub.ends_with(".linear") && rest.ends_with(hf_sub));
+    let short = if has_inner_linear { rest.trim_end_matches(".linear") } else { &rest };
+    format!("model.{short}")
+}
+
+/// Inkling-2 checkpoint attention names and the HF module names an adapter may use for them.
+const INKLING2_ATTN_ALIASES: [(&str, &str); 11] = [
+    (".attn.wq_du", ".self_attn.q_proj.linear"),
+    (".attn.wk_dv", ".self_attn.k_proj.linear"),
+    (".attn.wv_dv", ".self_attn.v_proj.linear"),
+    (".attn.wo_ud", ".self_attn.o_proj.linear"),
+    (".attn.wq_du", ".self_attn.q_proj"),
+    (".attn.wk_dv", ".self_attn.k_proj"),
+    (".attn.wv_dv", ".self_attn.v_proj"),
+    (".attn.wo_ud", ".self_attn.o_proj"),
+    (".attn.gate_attn", ".self_attn.o_proj.gate_proj"),
+    (".attn.wr_du", ".self_attn.relative_position_bias.linear"),
+    (".attn.attn_sink_proj", ".self_attn.sink_proj"),
+];
+
 fn canonical_aliases(stem: &str) -> Vec<String> {
     let mut cands = Vec::new();
 
@@ -302,19 +441,7 @@ fn canonical_aliases(stem: &str) -> Vec<String> {
     if let Some(rest) = stem.strip_prefix("model.llm.") {
         cands.push(format!("model.language_model.{rest}"));
         cands.push(format!("model.{rest}"));
-        for (ckpt_sub, hf_sub) in [
-            (".attn.wq_du", ".self_attn.q_proj.linear"),
-            (".attn.wk_dv", ".self_attn.k_proj.linear"),
-            (".attn.wv_dv", ".self_attn.v_proj.linear"),
-            (".attn.wo_ud", ".self_attn.o_proj.linear"),
-            (".attn.wq_du", ".self_attn.q_proj"),
-            (".attn.wk_dv", ".self_attn.k_proj"),
-            (".attn.wv_dv", ".self_attn.v_proj"),
-            (".attn.wo_ud", ".self_attn.o_proj"),
-            (".attn.gate_attn", ".self_attn.o_proj.gate_proj"),
-            (".attn.wr_du", ".self_attn.relative_position_bias.linear"),
-            (".attn.attn_sink_proj", ".self_attn.sink_proj"),
-        ] {
+        for (ckpt_sub, hf_sub) in INKLING2_ATTN_ALIASES {
             if let Some(head) = rest.strip_suffix(ckpt_sub) {
                 cands.push(format!("model.language_model.{head}{hf_sub}"));
                 cands.push(format!("model.{head}{hf_sub}"));
@@ -334,17 +461,54 @@ fn canonical_aliases(stem: &str) -> Vec<String> {
 
 fn read_tensor_f32(index: &SafetensorsIndex, name: &str) -> io::Result<Vec<f32>> {
     let loc = index.get(name)?;
+    let elem_bytes: usize = match loc.dtype.as_str() {
+        "F32" => 4,
+        "BF16" | "F16" => 2,
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported LoRA tensor dtype '{other}' for {name}"),
+            ));
+        }
+    };
+    let expected_elems = loc.shape.iter().try_fold(1usize, |acc, &dim| acc.checked_mul(dim)).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LoRA tensor {name} shape {:?} overflows usize", loc.shape),
+        )
+    })?;
+    let expected_bytes = expected_elems.checked_mul(elem_bytes).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LoRA tensor {name} byte size overflows usize (shape {:?}, dtype {})", loc.shape, loc.dtype),
+        )
+    })?;
+    if loc.nbytes != expected_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "LoRA tensor {name} byte length mismatch: header has {} bytes, shape {:?} ({}) requires {expected_bytes}",
+                loc.nbytes, loc.shape, loc.dtype
+            ),
+        ));
+    }
     let raw = index.read_vec(name)?;
+    if raw.len() != expected_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LoRA tensor {name} read {} bytes, expected {expected_bytes}", raw.len()),
+        ));
+    }
     match loc.dtype.as_str() {
         "F32" => {
-            let mut out = Vec::with_capacity(raw.len() / 4);
+            let mut out = Vec::with_capacity(expected_elems);
             for c in raw.chunks_exact(4) {
                 out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
             }
             Ok(out)
         }
         "BF16" => {
-            let mut out = Vec::with_capacity(raw.len() / 2);
+            let mut out = Vec::with_capacity(expected_elems);
             for c in raw.chunks_exact(2) {
                 let u16v = u16::from_le_bytes([c[0], c[1]]);
                 out.push(f32::from_bits((u16v as u32) << 16));
@@ -352,17 +516,14 @@ fn read_tensor_f32(index: &SafetensorsIndex, name: &str) -> io::Result<Vec<f32>>
             Ok(out)
         }
         "F16" => {
-            let mut out = Vec::with_capacity(raw.len() / 2);
+            let mut out = Vec::with_capacity(expected_elems);
             for c in raw.chunks_exact(2) {
                 let h = u16::from_le_bytes([c[0], c[1]]);
                 out.push(f16_to_f32(h));
             }
             Ok(out)
         }
-        other => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("unsupported LoRA tensor dtype '{other}' for {name}"),
-        )),
+        _ => unreachable!(),
     }
 }
 
@@ -411,6 +572,221 @@ mod tests {
             .as_deref(),
             Some("model.language_model.layers.0.mlp.gate_proj")
         );
+    }
+
+    /// A directory with one adapter in it, removed on drop.
+    struct TempAdapter(PathBuf);
+
+    impl Drop for TempAdapter {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl TempAdapter {
+        /// Writes an adapter whose tensors are `(name, dtype, shape, bytes)`.
+        fn new(tag: &str, tensors: &[(&str, &str, &[usize], Vec<u8>)]) -> Self {
+            let dir = std::env::temp_dir().join(format!("m3tis_lora_{}_{tag}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("adapter_config.json"), r#"{"r":2,"lora_alpha":4}"#).unwrap();
+            let (mut header, mut data) = (Vec::new(), Vec::new());
+            for (name, dtype, shape, bytes) in tensors {
+                let start = data.len();
+                data.extend_from_slice(bytes);
+                header.push(format!(
+                    r#""{name}":{{"dtype":"{dtype}","shape":{shape:?},"data_offsets":[{start},{}]}}"#,
+                    data.len()
+                ));
+            }
+            let header = format!("{{{}}}", header.join(","));
+            let mut file = (header.len() as u64).to_le_bytes().to_vec();
+            file.extend_from_slice(header.as_bytes());
+            file.extend_from_slice(&data);
+            fs::write(dir.join("adapter_model.safetensors"), file).unwrap();
+            Self(dir)
+        }
+
+        fn open(&self) -> io::Result<PeftLoraAdapter> {
+            PeftLoraAdapter::open(&self.0)
+        }
+    }
+
+    fn f32s(vals: &[f32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn u16s(vals: &[u16]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    const GATE: &str = "model.language_model.layers.0.mlp.gate";
+    const Q_PROJ: &str = "base_model.model.model.language_model.layers.0.self_attn.q_proj";
+
+    #[test]
+    fn full_override_spellings_resolve_and_load_as_bf16() {
+        for (i, spelling) in [
+            "base_model.model.model.language_model.layers.0.mlp.gate.weight",
+            "base_model.model.model.language_model.layers.0.mlp.gate.modules_to_save.weight",
+            "base_model.model.model.language_model.layers.0.mlp.gate.modules_to_save.default.weight",
+            "base_model.model.model.layers.0.mlp.gate.weight",
+            "model.language_model.layers.0.mlp.gate.weight",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = TempAdapter::new(&format!("spell{i}"), &[(spelling, "F32", &[2, 1], f32s(&[1.0, -2.0]))]);
+            let adapter = dir.open().unwrap();
+            assert_eq!((adapter.len(), adapter.full_len()), (0, 1), "{spelling}");
+            // Both checkpoint prefixes reach it, with and without `.weight`.
+            for name in [GATE, "model.layers.0.mlp.gate", "model.layers.0.mlp.gate.weight"] {
+                let ov = adapter.find_full_for_weight(name).unwrap_or_else(|| panic!("{spelling}: {name}"));
+                assert_eq!(ov.shape, [2, 1]);
+                assert_eq!(adapter.load_full_bf16(ov).unwrap(), [0x3f80, 0xc000]);
+            }
+            assert!(adapter.find_full_for_weight("model.layers.0.mlp.shared_expert_gate.weight").is_none());
+            assert!(adapter.find_for_weight(GATE).is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_mismatched_tensor_byte_length() {
+        let dir_full = TempAdapter::new(
+            "bad_nbytes_full",
+            &[("model.language_model.layers.0.mlp.gate.weight", "F32", &[2, 2], f32s(&[1.0, 2.0]))],
+        );
+        let ad = dir_full.open().unwrap();
+        let ov = ad.find_full_for_weight(GATE).unwrap();
+        let err = ad.load_full_bf16(ov).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("byte length mismatch"), "{err}");
+
+        let dir_ab = TempAdapter::new(
+            "bad_nbytes_ab",
+            &[
+                (&format!("{Q_PROJ}.lora_A.weight"), "F32", &[2, 2], f32s(&[1.0, 2.0])),
+                (&format!("{Q_PROJ}.lora_B.weight"), "F32", &[2, 2], f32s(&[1.0, 2.0, 3.0, 4.0])),
+            ],
+        );
+        let ad_ab = dir_ab.open().unwrap();
+        let pair = ad_ab.find_for_weight("model.language_model.layers.0.self_attn.q_proj").unwrap();
+        let err_ab = ad_ab.read_ab_f32(pair).unwrap_err();
+        assert_eq!(err_ab.kind(), io::ErrorKind::InvalidData);
+        assert!(err_ab.to_string().contains("byte length mismatch"), "{err_ab}");
+    }
+
+    #[test]
+    fn full_override_rounds_to_nearest_even() {
+        // Bits below the BF16 mantissa: a tie on an even value, a tie on an odd one, just over a tie.
+        let f32_vals = [0x3f80_8000u32, 0x3f81_8000, 0x3f80_8001].map(f32::from_bits);
+        // The same three as F16: 1 + 4/1024, 1 + 12/1024, 1 + 5/1024.
+        let f16_vals = [0x3c04u16, 0x3c0c, 0x3c05];
+        let raw = [0x3f80u16, 0x7f80, 0x0001];
+        for (tag, dtype, bytes, want) in [
+            ("rf32", "F32", f32s(&f32_vals), [0x3f80u16, 0x3f82, 0x3f81]),
+            ("rf16", "F16", u16s(&f16_vals), [0x3f80, 0x3f82, 0x3f81]),
+            ("rbf16", "BF16", u16s(&raw), raw),
+        ] {
+            let dir = TempAdapter::new(tag, &[("model.layers.0.mlp.gate.weight", dtype, &[3, 1], bytes)]);
+            let adapter = dir.open().unwrap();
+            let ov = adapter.find_full_for_weight(GATE).unwrap();
+            assert_eq!(adapter.load_full_bf16(ov).unwrap(), want, "{dtype}");
+        }
+        let dir = TempAdapter::new("ri8", &[("model.layers.0.mlp.gate.weight", "I8", &[2, 1], vec![1, 2])]);
+        let adapter = dir.open().unwrap();
+        let ov = adapter.find_full_for_weight(GATE).unwrap();
+        assert!(adapter.load_full_bf16(ov).unwrap_err().to_string().contains("I8"));
+    }
+
+    #[test]
+    fn duplicate_and_unrecognized_tensors_are_rejected() {
+        let pair = |stem: &str| [format!("{stem}.lora_A.weight"), format!("{stem}.lora_B.weight")];
+        let [a, b] = pair(Q_PROJ);
+        let gate = format!("base_model.model.{GATE}");
+        let open_err = |tag: &str, extra: &[String]| {
+            let mut names = vec![a.clone(), b.clone()];
+            names.extend_from_slice(extra);
+            let tensors: Vec<(&str, &str, &[usize], Vec<u8>)> =
+                names.iter().map(|n| (n.as_str(), "F32", &[2usize, 2][..], f32s(&[0.0; 4]))).collect();
+            match TempAdapter::new(tag, &tensors).open() {
+                Ok(_) => panic!("{extra:?} was accepted"),
+                Err(e) => e.to_string(),
+            }
+        };
+
+        let duplicates = [
+            vec![format!("{gate}.weight"), format!("{gate}.modules_to_save.weight")],
+            vec![format!("{gate}.modules_to_save.weight"), format!("{gate}.modules_to_save.default.weight")],
+            // The multimodal and text-only prefixes name the same layer.
+            vec![format!("{gate}.weight"), "model.layers.0.mlp.gate.weight".into()],
+            vec![format!("{Q_PROJ}.lora_A.default.weight")],
+            pair("model.layers.0.self_attn.q_proj").to_vec(),
+            // A pair and a whole replacement for the same module.
+            vec![format!("{Q_PROJ}.weight")],
+            // Inkling-2 checkpoint and HF spellings of the same projection.
+            [pair("model.llm.layers.3.attn.wq_du"), pair("model.language_model.layers.3.self_attn.q_proj.linear")].concat(),
+        ];
+        for (i, extra) in duplicates.iter().enumerate() {
+            let err = open_err(&format!("dup{i}"), extra);
+            assert!(err.contains("both target module"), "{extra:?}: {err}");
+        }
+
+        let strays = [
+            format!("{gate}.original_module.weight"),
+            format!("{gate}.modules_to_save.other.weight"),
+            format!("{gate}.modules_to_save.bias"),
+            format!("{gate}.bias"),
+            format!("{Q_PROJ}.base_layer.weight"),
+            format!("{Q_PROJ}.lora_A.other.weight"),
+            format!("{Q_PROJ}.lora_magnitude_vector.weight"),
+            format!("{Q_PROJ}.lora_magnitude_vector"),
+            "base_model.model.model.embed_tokens.lora_embedding_A".to_string(),
+        ];
+        for (i, stray) in strays.iter().enumerate() {
+            let err = open_err(&format!("stray{i}"), std::slice::from_ref(stray));
+            assert!(err.contains("unrecognized tensor") && err.contains(stray), "{stray}: {err}");
+        }
+    }
+
+    #[test]
+    fn unmatched_keys_and_digests_cover_full_overrides() {
+        let [a, b] = [format!("{Q_PROJ}.lora_A.weight"), format!("{Q_PROJ}.lora_B.weight")];
+        let make = |tag: &str, module: Option<&str>, shape: &[usize]| {
+            let name = module.map(|m| format!("{m}.weight"));
+            let mut tensors: Vec<(&str, &str, &[usize], Vec<u8>)> =
+                vec![(&a, "F32", &[2, 2], f32s(&[0.0; 4])), (&b, "F32", &[2, 2], f32s(&[0.0; 4]))];
+            if let Some(name) = &name {
+                tensors.push((name, "F32", shape, f32s(&vec![0.0; shape.iter().product()])));
+            }
+            TempAdapter::new(tag, &tensors)
+        };
+        let dirs = [
+            make("dig_none", None, &[]),
+            make("dig_gate", Some(GATE), &[4, 2]),
+            make("dig_shape", Some(GATE), &[2, 4]),
+            make("dig_layer", Some("model.language_model.layers.1.mlp.gate"), &[4, 2]),
+        ];
+        let adapters: Vec<_> = dirs.iter().map(|d| d.open().unwrap()).collect();
+        for (i, x) in adapters.iter().enumerate() {
+            for y in &adapters[..i] {
+                assert_ne!(x.cfg_digest, y.cfg_digest);
+                assert_ne!(x.full_digest(), y.full_digest());
+                assert_ne!(x.content_digest(), y.content_digest());
+                assert_ne!(x.meta_digest().unwrap(), y.meta_digest().unwrap());
+            }
+        }
+        // Without overrides the config digest is still the plain hash of the config text.
+        assert_eq!(adapters[0].full_digest(), 0);
+        assert_eq!(adapters[0].cfg_digest, fast_digest_bytes(0xcbf2_9ce4_8422_2325, br#"{"r":2,"lora_alpha":4}"#));
+
+        let q = adapters[1].find_for_weight("model.layers.0.self_attn.q_proj.weight").unwrap().module_key.clone();
+        let g = adapters[1].find_full_for_weight(GATE).unwrap().module_key.clone();
+        let unmatched = |keys: &[&String]| {
+            adapters[1].unmatched_keys(&keys.iter().map(|k| (*k).clone()).collect())
+        };
+        assert_eq!(unmatched(&[]), [g.clone(), q.clone()]);
+        assert_eq!(unmatched(&[&q]), [g.clone()]);
+        assert_eq!(unmatched(&[&g]), [q.clone()]);
+        assert!(unmatched(&[&q, &g]).is_empty());
     }
 
     #[test]

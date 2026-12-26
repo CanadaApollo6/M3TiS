@@ -36,6 +36,43 @@ impl Q3Weight {
     }
 }
 
+/// Element type codes of the typed runtime LoRA kernels (`m3tis_lora_*_ex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoraDtype {
+    F32 = 0,
+    F16 = 1,
+    Bf16 = 2,
+}
+
+impl LoraDtype {
+    #[inline]
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::Bf16 => 2,
+        }
+    }
+}
+
+/// Row-major device rows: row `i` starts at element `i * stride` past `ptr`.
+#[derive(Debug, Clone, Copy)]
+pub struct LoraRows {
+    pub ptr: CuDevicePtr,
+    pub stride: usize,
+    pub dtype: LoraDtype,
+}
+
+/// Runtime LoRA factors: `a` is `[rank, k]` and `b_t` is `[rank, n]`, already scaled by alpha / rank.
+#[derive(Debug, Clone, Copy)]
+pub struct LoraFactors {
+    pub a: CuDevicePtr,
+    pub b_t: CuDevicePtr,
+    pub dtype: LoraDtype,
+    pub rank: usize,
+    pub k: usize,
+    pub n: usize,
+}
+
 pub struct LinearKernels {
     _module: CudaModule,
     dequant_q4: CudaFunction,
@@ -60,6 +97,8 @@ pub struct LinearKernels {
     lora_merge_bf16: CudaFunction,
     lora_project_a: CudaFunction,
     lora_add_b: CudaFunction,
+    lora_project_a_ex: CudaFunction,
+    lora_add_b_ex: CudaFunction,
 }
 
 impl LinearKernels {
@@ -88,6 +127,8 @@ impl LinearKernels {
             lora_merge_bf16: module.function("m3tis_lora_merge_bf16")?,
             lora_project_a: module.function("m3tis_lora_project_a")?,
             lora_add_b: module.function("m3tis_lora_add_b")?,
+            lora_project_a_ex: module.function("m3tis_lora_project_a_ex")?,
+            lora_add_b_ex: module.function("m3tis_lora_add_b_ex")?,
             _module: module,
         })
     }
@@ -762,6 +803,55 @@ impl LinearKernels {
         unsafe {
             self.lora_add_b
                 .launch((gx_b, row_tiles, 1), (128, 1, 1), 0, stream, &mut args_b)
+        }
+    }
+
+    /// Typed, strided form of [`Self::lora_add_inplace`]: `y[row, ..n] += (x[row, ..k] * A^T) * B_t`.
+    ///
+    /// Columns outside `y.ptr[row][..n]` are never touched, so offsetting `y.ptr` and keeping the
+    /// full row stride updates one part of a stacked output in place. `d_mid` is FP32 scratch for
+    /// `rows * rank` values. A row's result does not depend on `rows`. CUDA-graph-safe.
+    pub fn lora_add_inplace_ex(
+        &self,
+        stream: &Stream,
+        x: LoraRows,
+        f: LoraFactors,
+        mut d_mid: CuDevicePtr,
+        y: LoraRows,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0 || f.k == 0 || f.n == 0 || f.rank == 0 {
+            return Ok(());
+        }
+        assert!(x.stride >= f.k && y.stride >= f.n, "LoRA row stride is narrower than its factors");
+        let (mut x_ptr, mut y_ptr) = (x.ptr, y.ptr);
+        let (mut a_ptr, mut b_ptr) = (f.a, f.b_t);
+        let mut rows_i = rows as i32;
+        let mut k_i = f.k as i32;
+        let mut n_i = f.n as i32;
+        let mut r_i = f.rank as i32;
+        let (mut xs_i, mut ys_i) = (x.stride as i32, y.stride as i32);
+        let (mut xd_i, mut yd_i) = (x.dtype as i32, y.dtype as i32);
+        let mut fd_i = f.dtype as i32;
+        let row_tiles = rows.div_ceil(4) as u32;
+
+        let mut args_a: [*mut c_void; 9] = [
+            (&raw mut x_ptr).cast(), (&raw mut a_ptr).cast(), (&raw mut d_mid).cast(),
+            (&raw mut rows_i).cast(), (&raw mut k_i).cast(), (&raw mut r_i).cast(),
+            (&raw mut xs_i).cast(), (&raw mut xd_i).cast(), (&raw mut fd_i).cast(),
+        ];
+        unsafe {
+            self.lora_project_a_ex
+                .launch((f.rank as u32, row_tiles, 1), (128, 1, 1), 0, stream, &mut args_a)?;
+        }
+        let mut args_b: [*mut c_void; 9] = [
+            (&raw mut d_mid).cast(), (&raw mut b_ptr).cast(), (&raw mut y_ptr).cast(),
+            (&raw mut rows_i).cast(), (&raw mut n_i).cast(), (&raw mut r_i).cast(),
+            (&raw mut ys_i).cast(), (&raw mut yd_i).cast(), (&raw mut fd_i).cast(),
+        ];
+        unsafe {
+            self.lora_add_b_ex
+                .launch((f.n.div_ceil(128) as u32, row_tiles, 1), (128, 1, 1), 0, stream, &mut args_b)
         }
     }
 }
@@ -1791,6 +1881,160 @@ mod tests {
                 max_err < tol,
                 "lora_add_inplace failed rows={rows} k={k} n={n} rank={rank} xf16={x_is_f16} yf16={y_is_f16}: max_err={max_err}"
             );
+        }
+
+        // Typed + strided path. BF16 everywhere (what qwen35_moe uses) at every row count.
+        use LoraDtype::{Bf16, F16, F32};
+        for (k, n, rank) in [(256, 384, 64), (384, 259, 160)] {
+            check_lora_ex(&ctx, &stream, &lin, [Bf16; 3], (k, n, rank), &[1, 5, 16, 64, 1024]);
+            check_lora_ex(&ctx, &stream, &lin, [Bf16, F32, Bf16], (k, n, rank), &[1, 5, 16, 64, 1024]);
+        }
+        for x in [F32, F16, Bf16] {
+            for y in [F32, F16, Bf16] {
+                for f in [F32, F16, Bf16] {
+                    check_lora_ex(&ctx, &stream, &lin, [x, y, f], (192, 131, 32), &[1, 6]);
+                }
+            }
+        }
+    }
+
+    /// Host copy of a matrix in one of the LoRA element types: raw little-endian bytes and the
+    /// exact values they hold.
+    fn typed_values(vals: &[f32], dtype: LoraDtype) -> (Vec<u8>, Vec<f32>) {
+        match dtype {
+            LoraDtype::F32 => (vals.iter().flat_map(|v| v.to_le_bytes()).collect(), vals.to_vec()),
+            LoraDtype::F16 => {
+                let h: Vec<u16> = vals.iter().map(|&v| f32_to_f16_bits(v)).collect();
+                (h.iter().flat_map(|v| v.to_le_bytes()).collect(), h.iter().map(|&v| f16_bits_to_f32(v)).collect())
+            }
+            LoraDtype::Bf16 => {
+                let h: Vec<u16> = vals.iter().map(|&v| f32_to_bf16(v)).collect();
+                (h.iter().flat_map(|v| v.to_le_bytes()).collect(), h.iter().map(|&v| bf16_to_f32(v)).collect())
+            }
+        }
+    }
+
+    fn upload_bytes(ctx: &Arc<CudaContext>, stream: &Stream, bytes: &[u8]) -> DeviceBuf {
+        let buf = ctx.alloc_device(bytes.len()).unwrap();
+        unsafe { stream.htod_async(buf.ptr(), bytes.as_ptr(), bytes.len()).unwrap() };
+        stream.synchronize().unwrap();
+        buf
+    }
+
+    /// Checks `lora_add_inplace_ex` with `[x, y, factor]` types against an FP64 reference, for a
+    /// delta written into the middle of wider rows. Also checks that every other column keeps its
+    /// bytes, that a row's bytes do not depend on `rows`, and that a captured graph replays them.
+    fn check_lora_ex(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        lin: &LinearKernels,
+        [xd, yd, fd]: [LoraDtype; 3],
+        (k, n, rank): (usize, usize, usize),
+        row_counts: &[usize],
+    ) {
+        let what = format!("x={xd:?} y={yd:?} f={fd:?} k={k} n={n} rank={rank}");
+        let max_rows = *row_counts.iter().max().unwrap();
+        let (x_stride, y_stride, col_off) = (k + 24, n + 141, 77usize);
+        let wave = |i: usize, mul: usize, add: usize, m: usize, scale: f32| {
+            (((i * mul + add) % m) as f32 - (m / 2) as f32) * scale
+        };
+        // NaN in the x padding turns any read past K into a visible failure.
+        let x_vals: Vec<f32> = (0..max_rows * x_stride)
+            .map(|i| if i % x_stride < k { wave(i, 19, 7, 1999, 0.0015) } else { f32::NAN })
+            .collect();
+        let y_vals: Vec<f32> = (0..max_rows * y_stride).map(|i| wave(i, 17, 5, 2111, 0.002)).collect();
+        let a_vals: Vec<f32> = (0..rank * k).map(|i| wave(i, 23, 3, 1301, 0.0008)).collect();
+        let b_vals: Vec<f32> = (0..rank * n).map(|i| wave(i, 31, 11, 1373, 0.0009)).collect();
+        let (x_bytes, x) = typed_values(&x_vals, xd);
+        let (y0_bytes, y0) = typed_values(&y_vals, yd);
+        let (a_bytes, a) = typed_values(&a_vals, fd);
+        let (b_bytes, b_t) = typed_values(&b_vals, fd);
+        let [d_x, d_a, d_b] = [&x_bytes, &a_bytes, &b_bytes].map(|v| upload_bytes(ctx, stream, v));
+        let d_mid = ctx.alloc_device(max_rows * rank * 4).unwrap();
+        let eb = yd.bytes();
+
+        let run = |rows: usize, graph: bool| -> Vec<u8> {
+            let d_y = upload_bytes(ctx, stream, &y0_bytes[..rows * y_stride * eb]);
+            let factors = LoraFactors { a: d_a.ptr(), b_t: d_b.ptr(), dtype: fd, rank, k, n };
+            let x = LoraRows { ptr: d_x.ptr(), stride: x_stride, dtype: xd };
+            let y = LoraRows { ptr: d_y.at(col_off * eb), stride: y_stride, dtype: yd };
+            if graph {
+                stream.begin_capture().unwrap();
+                lin.lora_add_inplace_ex(stream, x, factors, d_mid.ptr(), y, rows).unwrap();
+                stream.end_capture_instantiate().unwrap().launch(stream).unwrap();
+            } else {
+                lin.lora_add_inplace_ex(stream, x, factors, d_mid.ptr(), y, rows).unwrap();
+            }
+            let mut out = vec![0u8; rows * y_stride * eb];
+            unsafe { stream.dtoh_async(out.as_mut_ptr(), d_y.ptr(), out.len()).unwrap() };
+            stream.synchronize().unwrap();
+            out
+        };
+
+        let full = run(max_rows, false);
+        for &rows in row_counts {
+            assert!(run(rows, false) == full[..rows * y_stride * eb], "{what}: rows={rows} changed a row's bytes");
+        }
+        assert!(run(row_counts[0], true) == full[..row_counts[0] * y_stride * eb], "{what}: graph replay differs");
+
+        let value = |i: usize| match yd {
+            LoraDtype::F32 => f32::from_le_bytes(full[i * 4..i * 4 + 4].try_into().unwrap()),
+            LoraDtype::F16 => f16_bits_to_f32(u16::from_le_bytes([full[i * 2], full[i * 2 + 1]])),
+            LoraDtype::Bf16 => bf16_to_f32(u16::from_le_bytes([full[i * 2], full[i * 2 + 1]])),
+        };
+        // Half an output ULP for the final rounding, plus FP32 accumulation error.
+        let out_eps = match yd {
+            LoraDtype::F32 => 2.0f64.powi(-24),
+            LoraDtype::F16 => 2.0f64.powi(-11),
+            LoraDtype::Bf16 => 2.0f64.powi(-8),
+        };
+        for row in 0..max_rows {
+            let mut mid = vec![(0.0f64, 0.0f64); rank];
+            for (r, m) in mid.iter_mut().enumerate() {
+                for j in 0..k {
+                    let t = x[row * x_stride + j] as f64 * a[r * k + j] as f64;
+                    *m = (m.0 + t, m.1 + t.abs());
+                }
+            }
+            for col in 0..y_stride {
+                let i = row * y_stride + col;
+                if !(col_off..col_off + n).contains(&col) {
+                    assert_eq!(full[i * eb..(i + 1) * eb], y0_bytes[i * eb..(i + 1) * eb], "{what}: column {col} of row {row} was written");
+                    continue;
+                }
+                let (mut want, mut mass) = (y0[i] as f64, (y0[i] as f64).abs());
+                for (r, m) in mid.iter().enumerate() {
+                    let b = b_t[r * n + col - col_off] as f64;
+                    want += m.0 * b;
+                    mass += m.1 * b.abs();
+                }
+                let err = (value(i) as f64 - want).abs();
+                let tol = want.abs() * out_eps * 1.001 + mass * 8.0 * 2.0f64.powi(-24) + 2.0f64.powi(-25);
+                assert!(err <= tol, "{what}: row {row} col {col}: got {} want {want} err {err:.3e} tol {tol:.3e}", value(i));
+            }
+        }
+
+        // FP32 factors on packed rows reproduce the older kernels' bytes.
+        if fd == LoraDtype::F32 && xd != LoraDtype::Bf16 && yd != LoraDtype::Bf16 {
+            let (d_y_old, d_y_new) = (upload_bytes(ctx, stream, &y0_bytes[..2 * n * eb]), upload_bytes(ctx, stream, &y0_bytes[..2 * n * eb]));
+            let d_xp = upload_bytes(ctx, stream, &typed_values(&x_vals[..k].repeat(2), xd).0);
+            lin.lora_add_inplace(stream, d_xp.ptr(), xd == LoraDtype::F16, d_a.ptr(), d_b.ptr(), d_mid.ptr(),
+                d_y_old.ptr(), yd == LoraDtype::F16, 2, k, n, rank).unwrap();
+            lin.lora_add_inplace_ex(
+                stream,
+                LoraRows { ptr: d_xp.ptr(), stride: k, dtype: xd },
+                LoraFactors { a: d_a.ptr(), b_t: d_b.ptr(), dtype: fd, rank, k, n },
+                d_mid.ptr(),
+                LoraRows { ptr: d_y_new.ptr(), stride: n, dtype: yd },
+                2,
+            ).unwrap();
+            let [old, new] = [&d_y_old, &d_y_new].map(|buf| {
+                let mut out = vec![0u8; buf.len()];
+                unsafe { stream.dtoh_async(out.as_mut_ptr(), buf.ptr(), out.len()).unwrap() };
+                stream.synchronize().unwrap();
+                out
+            });
+            assert!(old == new, "{what}: differs from lora_add_inplace");
         }
     }
 

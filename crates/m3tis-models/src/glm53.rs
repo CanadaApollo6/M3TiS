@@ -163,10 +163,10 @@ impl Glm53Config {
 /// Control how native EXL3 dense linear tensors (`.trellis` + `.suh` + `.svh`) are executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenseExl3Mode {
-    /// Execute native EXL3 directly on GPU when `bits <= 4` and no LoRA modifies the tensor
-    /// (smaller than 4.5 bpw Q4, zero cold repack, full trellis fidelity).
+    /// Execute native EXL3 directly on GPU when `bits <= 4` (smaller than 4.5 bpw Q4, zero cold
+    /// repack, full trellis fidelity). A LoRA on the tensor runs unmerged beside it.
     Auto,
-    /// Execute native EXL3 directly on GPU for all bitwidths `1..=8` when no LoRA modifies the tensor.
+    /// Execute native EXL3 directly on GPU for all bitwidths `1..=8`, with any LoRA unmerged beside it.
     Force,
     /// Always dequantize EXL3 dense tensors and repack to Q4/Q3/BF16.
     Off,
@@ -236,7 +236,7 @@ pub struct Glm53LoadOptions {
     pub pack_dense_q3_moe: bool,
     /// Pack `lm_head` to on-GPU affine Q4 (`gs=64`) (saves 912 MiB VRAM).
     pub pack_head_q4: bool,
-    /// Direct `cp.async` EXL3 dense execution mode (`Auto` = `bits <= 4` without LoRA, `Force` = all bitwidths, `Off` = repack).
+    /// Direct `cp.async` EXL3 dense execution mode (`Auto` = `bits <= 4`, `Force` = all bitwidths, `Off` = repack).
     pub dense_exl3: DenseExl3Mode,
     /// Optional persistent NVMe directory for pre-packed `M3TISWGT` v1 dense weight caches (`None` = disabled).
     pub weight_cache_dir: Option<PathBuf>,
@@ -274,8 +274,9 @@ pub struct Glm53LoadOptions {
     pub drafter_dir: Option<PathBuf>,
     /// Disable built-in/in-checkpoint drafter allocation (e.g. Flash-Next MTP) before model load.
     pub disable_drafter: bool,
-    /// Optional PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
-    /// fused directly into BF16 dense weights on GPU at load time (zero runtime overhead).
+    /// Optional PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`).
+    /// Fused into BF16 dense weights on GPU before packing, or run beside them where the base stays
+    /// in a format that cannot take a merge. Engines without LoRA support reject it.
     pub lora_dir: Option<PathBuf>,
     /// Optional SoloSpec self-speculative draft-only LoRA adapter directory (`adapter_config.json`
     /// + `adapter_model.safetensors`, applied unmerged during bidirectional draft passes only).
@@ -3383,6 +3384,7 @@ impl Glm53Model {
         opts: &Glm53LoadOptions,
     ) -> Result<(Self, Glm53State), Box<dyn Error>> {
         crate::engine::validate_moe_routing_arch(crate::engine::ModelArch::Glm5Next, opts)?;
+        crate::engine::validate_lora_arch(crate::engine::ModelArch::Glm5Next, opts)?;
         let weight_patch = crate::weight_patch::load(opts.weight_patch_path.as_deref(), "glm5_next")?;
         let t0 = Instant::now();
         let catalog = m3tis_format::PackCatalog::open_exl3(pack_path)?;

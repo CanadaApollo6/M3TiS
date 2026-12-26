@@ -131,6 +131,7 @@ impl Mistral5Engine {
         opts: &LoadOptions,
     ) -> Result<Self> {
         opts.reject_weight_patch()?;
+        crate::engine::validate_lora_arch(crate::engine::ModelArch::Mistral5, opts)?;
         Self::load_inner(
             ctx,
             ckpt_dir,

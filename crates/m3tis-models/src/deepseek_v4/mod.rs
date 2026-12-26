@@ -75,6 +75,7 @@ pub struct DeepseekV4Engine {
 impl DeepseekV4Engine {
     fn validate(c: &DeepseekV4Config, cat: &PackCatalog, opts: &LoadOptions) -> Result<Vec<i32>> {
         opts.reject_weight_patch()?;
+        crate::engine::validate_lora_arch(crate::engine::ModelArch::DeepseekV4, opts)?;
         if opts.max_ctx == 0 || opts.max_ctx > c.max_positions {
             return Err("invalid DeepSeek context length".into());
         }

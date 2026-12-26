@@ -374,6 +374,7 @@ impl DenseRopeEngine {
         ckpt_dir: &Path,
         opts: &LoadOptions,
     ) -> Result<Self, Box<dyn Error>> {
+        crate::engine::validate_lora_arch(crate::engine::ModelArch::Qwen3, opts)?;
         let t0 = Instant::now();
         ctx.bind_current()?;
         let stream = ctx.stream()?;

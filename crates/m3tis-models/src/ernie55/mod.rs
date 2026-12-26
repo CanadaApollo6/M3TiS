@@ -159,6 +159,7 @@ impl Ernie55Engine {
         opts: &LoadOptions,
     ) -> Result<Self> {
         opts.reject_weight_patch()?;
+        crate::engine::validate_lora_arch(crate::engine::ModelArch::Ernie55, opts)?;
         let start = Instant::now();
         let raw_config = std::fs::read(dir.join("config.json"))?;
         let cfg = Ernie55Config::parse(&raw_config)?;

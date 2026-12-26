@@ -39,7 +39,7 @@ use std::time::SystemTime;
 const MAGIC: [u8; 8] = *b"M3TISWGT";
 const VERSION: u32 = 1;
 /// Bump whenever packed GPU layout or cached digest semantics change.
-pub const WEIGHT_PACK_ABI_VERSION: u32 = 2;
+pub const WEIGHT_PACK_ABI_VERSION: u32 = 3;
 /// Page-aligned header region (`0..80` header, `80..4096` zero pad) so payload streams via `O_DIRECT` at 4 KiB alignment.
 const HEADER_BYTES: u64 = 4096;
 const MAX_ENTRIES: usize = 65_536;

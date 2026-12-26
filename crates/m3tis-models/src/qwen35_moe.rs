@@ -6,6 +6,7 @@
 //!   - 100% VRAM-resident CUDA Driver Graph fast path for Dense (`27B`) and small MoE (`35B`)
 //!   - 2-tier/3-tier streaming decode + Expert-Major flat-tile prefill for larger MoE (`122B`, `397B`)
 //! - On-GPU chunked EXL3->BF16 -> optional PEFT LoRA GPU fusion -> Q4/Q3 (`gs=64`) weight packing
+//! - PEFT LoRA on native EXL3 projections as unmerged side-branches, plus full router / shared-gate overrides
 //! - Shared Tiered WHT-Q4 / INT8 / BF16 KV cache (`head_dim = 256`) for 64K-128K context on 24 GB GPUs
 //! - Host-RAM `embed_tokens` supporting BF16, F16, grouped INT4 (`vllm-quantpack`), and INT8
 //! - Exact multi-slot in-RAM prefix cache (system boundary + prompt + turn continuation)
@@ -50,7 +51,7 @@ use m3tis_cuda::exl3::{
     Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType, MoePart,
 };
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, M1F_MAX_PROJ};
-use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
+use m3tis_cuda::linear::{LinearKernels, LoraDtype, LoraFactors, LoraRows, Q3Weight, Q4Weight};
 use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{
@@ -60,7 +61,7 @@ use m3tis_format::ark_gdn::ArkGdnAdapter;
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::image::DecodedImage;
 use m3tis_format::json::{parse_json, JsonVal};
-use m3tis_format::lora::PeftLoraAdapter;
+use m3tis_format::lora::{LoraPair, PeftLoraAdapter};
 use m3tis_format::safetensors::{fast_digest_bytes, SafetensorsIndex};
 use m3tis_format::PackCatalog;
 use std::collections::{HashMap, HashSet};
@@ -347,13 +348,64 @@ enum WeightPack {
 }
 
 /// Dense projection stored on GPU in affine Q4 (`gs=64`), affine Q3 (`gs=64`), full BF16,
-/// native EXL3 trellis (`cp.async` direct kernel), or a logical multi-part stack.
+/// native EXL3 trellis (`cp.async` direct kernel), or a logical multi-part stack. `Lora` adds
+/// unmerged PEFT deltas to the output of any of these, so an EXL3 base keeps its trellis bits.
 enum DenseWeight {
     Q4(Q4Weight),
     Q3(Q3Weight),
     Bf16 { buf: DeviceBuf, n: usize, k: usize },
     Exl3(Exl3Weight),
     Stacked(Vec<DenseWeight>),
+    Lora { base: Box<DenseWeight>, parts: Vec<RtLora> },
+}
+
+/// One projection's unmerged LoRA factors.
+struct RtLora {
+    a: DeviceBuf,   // [rank, k] BF16
+    b_t: DeviceBuf, // [rank, n] BF16, scaled by alpha / rank and transposed
+    rank: usize,
+    k: usize,
+    n: usize,
+    /// First column of this projection in the output row, which may hold several projections.
+    col_off: usize,
+}
+
+impl RtLora {
+    fn upload(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        uploader: &mut PinnedUploader,
+        adapter: &PeftLoraAdapter,
+        pair: &LoraPair,
+        col_off: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        let (rank, k, n) = (pair.rank, pair.in_features, pair.out_features);
+        let (a, b) = adapter.read_ab_f32(pair)?;
+        let a: Vec<u16> = a.into_iter().map(f32_to_bf16).collect();
+        let mut b_t = vec![0u16; rank * n];
+        for (col, row) in b.chunks_exact(rank).enumerate() {
+            for (r, &v) in row.iter().enumerate() {
+                b_t[r * n + col] = f32_to_bf16(v * pair.scale);
+            }
+        }
+        let mut upload = |v: &[u16]| {
+            let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
+            uploader.upload_bytes(ctx, stream, bytes)
+        };
+        Ok(Self { a: upload(&a)?, b_t: upload(&b_t)?, rank, k, n, col_off })
+    }
+
+    fn vram_bytes(&self) -> usize {
+        self.a.len() + self.b_t.len()
+    }
+}
+
+/// What a [`DenseWeight`] may need besides [`LinearKernels`].
+#[derive(Clone, Copy, Default)]
+struct DenseCtx<'a> {
+    exl3: Option<(&'a Exl3DenseKernels, &'a Exl3DenseScratch)>,
+    /// FP32 `[rows, rank]` scratch between the two LoRA kernels.
+    lora_mid: Option<&'a DeviceBuf>,
 }
 
 impl DenseWeight {
@@ -364,6 +416,9 @@ impl DenseWeight {
             DenseWeight::Bf16 { buf, .. } => buf.len(),
             DenseWeight::Exl3(w) => w.vram_bytes(),
             DenseWeight::Stacked(parts) => parts.iter().map(DenseWeight::vram_bytes).sum(),
+            DenseWeight::Lora { base, parts } => {
+                base.vram_bytes() + parts.iter().map(RtLora::vram_bytes).sum::<usize>()
+            }
         }
     }
 
@@ -374,6 +429,7 @@ impl DenseWeight {
             DenseWeight::Bf16 { n, .. } => *n,
             DenseWeight::Exl3(w) => w.n,
             DenseWeight::Stacked(parts) => parts.iter().map(DenseWeight::out_dim).sum(),
+            DenseWeight::Lora { base, .. } => base.out_dim(),
         }
     }
 
@@ -398,6 +454,13 @@ impl DenseWeight {
                     p.record_exl3_signature(h);
                 }
             }
+            Self::Lora { base, parts } => {
+                mix(6, parts.len(), 0, 0, 0);
+                for p in parts {
+                    mix(7, p.n, p.col_off, p.rank as i32, 0);
+                }
+                base.record_exl3_signature(h);
+            }
         }
     }
 
@@ -414,6 +477,7 @@ impl DenseWeight {
                 }
                 (cnt, mk)
             }
+            DenseWeight::Lora { base, .. } => base.exl3_stats(),
             _ => (0, 0),
         }
     }
@@ -422,7 +486,7 @@ impl DenseWeight {
     fn forward(
         &self,
         lin: &LinearKernels,
-        exl3_dense: Option<(&Exl3DenseKernels, &Exl3DenseScratch)>,
+        cx: DenseCtx<'_>,
         stream: &Stream,
         x_ptr: CuDevicePtr,
         x_stride: usize,
@@ -442,7 +506,7 @@ impl DenseWeight {
                 lin.linear_bf16(stream, x_ptr, x_stride, buf.ptr(), out_ptr, out_stride, rows, *n, *k, out_f32)?;
             }
             DenseWeight::Exl3(w) => {
-                let (kern, scratch) = exl3_dense.ok_or("Exl3DenseKernels missing for DenseWeight::Exl3")?;
+                let (kern, scratch) = cx.exl3.ok_or("Exl3DenseKernels missing for DenseWeight::Exl3")?;
                 kern.linear_exl3(stream, scratch, x_ptr, x_stride, w, out_ptr, out_stride, rows, out_f32)?;
             }
             DenseWeight::Stacked(parts) => {
@@ -452,11 +516,11 @@ impl DenseWeight {
                 while i < parts.len() {
                     // One-row neighbours that share a width run as one fused launch
                     // (GDN qkv + z, attention k + v, shared gate + up).
-                    let fused = match exl3_dense {
+                    let fused = match cx.exl3 {
                         Some((_, scratch)) if rows == 1 => Self::fused_run(&parts[i..], scratch),
                         _ => Vec::new(),
                     };
-                    if let (Some((kern, scratch)), true) = (exl3_dense, fused.len() > 1) {
+                    if let (Some((kern, scratch)), true) = (cx.exl3, fused.len() > 1) {
                         let mut outs = [0; M1F_MAX_PROJ];
                         for (out, w) in outs.iter_mut().zip(&fused) {
                             *out = out_ptr + (col_off * elem_bytes) as u64;
@@ -470,7 +534,7 @@ impl DenseWeight {
                     }
                     parts[i].forward(
                         lin,
-                        exl3_dense,
+                        cx,
                         stream,
                         x_ptr,
                         x_stride,
@@ -481,6 +545,29 @@ impl DenseWeight {
                     )?;
                     col_off += parts[i].out_dim();
                     i += 1;
+                }
+            }
+            DenseWeight::Lora { base, parts } => {
+                base.forward(lin, cx, stream, x_ptr, x_stride, out_ptr, out_stride, rows, out_f32)?;
+                let mid = cx.lora_mid.ok_or("LoRA scratch missing for DenseWeight::Lora")?;
+                let dtype = if out_f32 { LoraDtype::F32 } else { LoraDtype::Bf16 };
+                for p in parts {
+                    let factors = LoraFactors {
+                        a: p.a.ptr(), b_t: p.b_t.ptr(), dtype: LoraDtype::Bf16, rank: p.rank, k: p.k, n: p.n,
+                    };
+                    // Rows are independent, so splitting them to fit the scratch changes no bits.
+                    let max_rows = mid.len() / (4 * p.rank);
+                    for row0 in (0..rows).step_by(max_rows) {
+                        let x = LoraRows {
+                            ptr: x_ptr + (row0 * x_stride * 2) as u64, stride: x_stride, dtype: LoraDtype::Bf16,
+                        };
+                        let y = LoraRows {
+                            ptr: out_ptr + ((row0 * out_stride + p.col_off) * dtype.bytes()) as u64,
+                            stride: out_stride,
+                            dtype,
+                        };
+                        lin.lora_add_inplace_ex(stream, x, factors, mid.ptr(), y, max_rows.min(rows - row0))?;
+                    }
                 }
             }
         }
@@ -501,9 +588,52 @@ impl DenseWeight {
         run
     }
 
-    /// Stack multiple same-K `DenseWeight` matrices vertically into one `[sum(N_i), K]` matrix on GPU
-    /// (or a zero-copy logical `Stacked` list when any part is native EXL3 or mixed).
+    /// Stack multiple same-K `DenseWeight` matrices vertically into one `[sum(N_i), K]` weight.
+    ///
+    /// LoRA side-branches move to one outer `Lora`, so the bases still stack and fuse as if they
+    /// had none.
     fn stack_rows(
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        parts: Vec<DenseWeight>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut bases = Vec::with_capacity(parts.len());
+        let mut lora = Vec::new();
+        let mut col_off = 0usize;
+        for part in parts {
+            let n = part.out_dim();
+            match part {
+                DenseWeight::Lora { base, parts } => {
+                    lora.extend(parts.into_iter().map(|p| RtLora { col_off: p.col_off + col_off, ..p }));
+                    bases.push(*base);
+                }
+                other => bases.push(other),
+            }
+            col_off += n;
+        }
+        Ok(Self::stack_bases(ctx, stream, bases)?.with_lora(lora))
+    }
+
+    /// `self` with `parts` added to its output, or `self` unchanged when there are none.
+    fn with_lora(self, parts: Vec<RtLora>) -> Self {
+        if parts.is_empty() {
+            return self;
+        }
+        DenseWeight::Lora { base: Box::new(self), parts }
+    }
+
+    /// The weight that computes projection `i` of a stack: its own part, or the one packed matrix
+    /// that holds them all.
+    fn stacked_part(&self, i: usize) -> &DenseWeight {
+        match self {
+            DenseWeight::Stacked(parts) => &parts[i],
+            whole => whole,
+        }
+    }
+
+    /// One `[sum(N_i), K]` matrix on GPU, or a zero-copy logical `Stacked` list when any part is
+    /// native EXL3 or mixed.
+    fn stack_bases(
         ctx: &Arc<CudaContext>,
         stream: &Stream,
         parts: Vec<DenseWeight>,
@@ -617,6 +747,8 @@ impl DenseWeight {
                 }
                 Ok(())
             }
+            // The factors stay out of the cache: `attach_adapter` reads them from the adapter again.
+            DenseWeight::Lora { base, .. } => base.write_to_cache(writer, stream, key),
         }
     }
 }
@@ -3055,16 +3187,17 @@ fn validate_exl3_dense_headers(
     Ok((n_dim, k_dim, k2, cb))
 }
 
-pub(crate) fn upload_direct_exl3_weight(
+fn upload_direct_exl3_weight_validated(
     ctx: &Arc<CudaContext>,
     stream: &Stream,
     st: &SafetensorsIndex,
     uploader: &mut PinnedUploader,
     base_name: &str,
-    expect_n: usize,
-    expect_k: usize,
+    n_dim: usize,
+    k_dim: usize,
+    k2: i32,
+    cb: Codebook,
 ) -> Result<Exl3Weight, Box<dyn Error>> {
-    let (n_dim, k_dim, k2, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
     let tr_name = format!("{base_name}.trellis");
     let suh_name = format!("{base_name}.suh");
     let svh_name = format!("{base_name}.svh");
@@ -3080,6 +3213,19 @@ pub(crate) fn upload_direct_exl3_weight(
         k2,
         cb,
     })
+}
+
+pub(crate) fn upload_direct_exl3_weight(
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    st: &SafetensorsIndex,
+    uploader: &mut PinnedUploader,
+    base_name: &str,
+    expect_n: usize,
+    expect_k: usize,
+) -> Result<Exl3Weight, Box<dyn Error>> {
+    let (n_dim, k_dim, k2, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
+    upload_direct_exl3_weight_validated(ctx, stream, st, uploader, base_name, n_dim, k_dim, k2, cb)
 }
 
 fn read_single_cached_dense(
@@ -3389,6 +3535,171 @@ fn save_qwen_dense_to_cache(
     Ok(())
 }
 
+fn check_lora_shape(pair: &LoraPair, base_name: &str, n: usize, k: usize) -> Result<(), Box<dyn Error>> {
+    if (pair.out_features, pair.in_features) != (n, k) {
+        return Err(format!(
+            "LoRA shape mismatch for {base_name}: adapter=({}, {}), base=({n}, {k})",
+            pair.out_features, pair.in_features
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// What a PEFT adapter did to the dense weights, counted in target modules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AdapterStats {
+    /// LoRA fused into packed Q4 / Q3 / BF16 weights.
+    merged: usize,
+    /// LoRA kept beside native EXL3 weights.
+    runtime: usize,
+    /// Whole router or shared-gate weights replaced.
+    full: usize,
+    max_runtime_rank: usize,
+    runtime_vram_bytes: usize,
+}
+
+impl AdapterStats {
+    fn modules(&self) -> usize {
+        self.merged + self.runtime + self.full
+    }
+}
+
+/// Applies the parts of a PEFT adapter that live outside the packed weights: runtime LoRA on native
+/// EXL3 projections, and full router / shared-gate overrides. Cold and warm loads both end with it.
+///
+/// `matched` holds the modules `load_dense_weight` merged on a cold load. A warm load passes
+/// `merged_in_cache` instead, because the weight cache stores those weights already merged.
+/// Errors if any module of the adapter was not used.
+#[allow(clippy::too_many_arguments)]
+fn attach_adapter(
+    ctx: &Arc<CudaContext>,
+    stream: &Stream,
+    uploader: &mut PinnedUploader,
+    adapter: &PeftLoraAdapter,
+    cfg: &Qwen35MoeConfig,
+    layers: &mut [Qwen35Layer],
+    lm_head: &mut DenseWeight,
+    mut matched: HashSet<String>,
+    merged_in_cache: bool,
+) -> Result<AdapterStats, Box<dyn Error>> {
+    let d = cfg.hidden_size;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let (dense_i, sh_i) = (cfg.intermediate_size, cfg.shared_expert_intermediate_size);
+    let mut stats = AdapterStats::default();
+
+    // `parts` lists the projections stacked in `weight` as `(base name, n, k)`.
+    let mut attach = |weight: &mut DenseWeight, parts: &[(String, usize, usize)]| -> Result<(), Box<dyn Error>> {
+        let mut lora = Vec::new();
+        let mut col_off = 0usize;
+        for (i, (base_name, n, k)) in parts.iter().enumerate() {
+            if let Some(pair) = adapter.find_for_weight(base_name) {
+                check_lora_shape(pair, base_name, *n, *k)?;
+                if matches!(weight.stacked_part(i), DenseWeight::Exl3(_)) {
+                    lora.push(RtLora::upload(ctx, stream, uploader, adapter, pair, col_off)?);
+                    matched.insert(pair.module_key.clone());
+                } else if merged_in_cache {
+                    matched.insert(pair.module_key.clone());
+                }
+            }
+            col_off += n;
+        }
+        stats.runtime += lora.len();
+        for p in &lora {
+            stats.max_runtime_rank = stats.max_runtime_rank.max(p.rank);
+            stats.runtime_vram_bytes += p.vram_bytes();
+        }
+        let base = std::mem::replace(weight, DenseWeight::Stacked(Vec::new()));
+        *weight = base.with_lora(lora);
+        Ok(())
+    };
+    for (l, layer) in layers.iter_mut().enumerate() {
+        let part = |name: &str, n: usize, k: usize| (format!("{}layers.{l}.{name}", cfg.prefix), n, k);
+        match &mut layer.attn {
+            LayerAttn::Linear(la) => {
+                let (c_dim, val_dim) = (cfg.linear_qkv_dim(), cfg.linear_val_dim());
+                attach(&mut la.in_proj_qkvz, &[
+                    part("linear_attn.in_proj_qkv", c_dim, d),
+                    part("linear_attn.in_proj_z", val_dim, d),
+                ])?;
+                attach(&mut la.out_proj, &[part("linear_attn.out_proj", d, val_dim)])?;
+            }
+            LayerAttn::Full(fa) => {
+                attach(&mut fa.qkv_proj, &[
+                    part("self_attn.q_proj", 2 * q_dim, d),
+                    part("self_attn.k_proj", kv_dim, d),
+                    part("self_attn.v_proj", kv_dim, d),
+                ])?;
+                attach(&mut fa.o_proj, &[part("self_attn.o_proj", d, q_dim)])?;
+            }
+        }
+        match &mut layer.ffn {
+            LayerFfn::Dense { gate_up_proj, down_proj } => {
+                attach(gate_up_proj, &[part("mlp.gate_proj", dense_i, d), part("mlp.up_proj", dense_i, d)])?;
+                attach(down_proj, &[part("mlp.down_proj", d, dense_i)])?;
+            }
+            LayerFfn::Moe { shared_gu_proj, shared_down_proj, .. } => {
+                attach(shared_gu_proj, &[
+                    part("mlp.shared_expert.gate_proj", sh_i, d),
+                    part("mlp.shared_expert.up_proj", sh_i, d),
+                ])?;
+                attach(shared_down_proj, &[part("mlp.shared_expert.down_proj", d, sh_i)])?;
+            }
+        }
+    }
+    attach(lm_head, &[("lm_head".to_owned(), cfg.vocab_size, d)])?;
+    uploader.sync(stream)?;
+    stats.merged = matched.len() - stats.runtime;
+
+    // Writing a slice twice is harmless, so a warm load may repeat what its cached router holds.
+    for (l, layer) in layers.iter().enumerate() {
+        let LayerFfn::Moe { router_shgate_w, .. } = &layer.ffn else { continue };
+        for (name, first_row, n) in [("gate", 0, cfg.num_experts), ("shared_expert_gate", cfg.num_experts, 1)] {
+            let w_name = format!("{}layers.{l}.mlp.{name}.weight", cfg.prefix);
+            let Some(ov) = adapter.find_full_for_weight(&w_name) else { continue };
+            if ov.shape != [n, d] {
+                return Err(format!(
+                    "full override '{}' has shape {:?}, but {w_name} needs [{n}, {d}]: \
+                     one row per checkpoint expert, in checkpoint order, pruned experts included",
+                    ov.tensor, ov.shape
+                )
+                .into());
+            }
+            let w = adapter.load_full_bf16(ov)?;
+            unsafe {
+                stream.htod_async(router_shgate_w.at(first_row * d * 2), w.as_ptr() as *const u8, w.len() * 2)?;
+            }
+            stream.synchronize()?;
+            matched.insert(ov.module_key.clone());
+            stats.full += 1;
+        }
+    }
+
+    let unmatched = adapter.unmatched_keys(&matched);
+    if !unmatched.is_empty() {
+        return Err(format!(
+            "PEFT LoRA adapter {} had {} unmatched target module(s) (first: {:?})",
+            adapter.dir.display(),
+            unmatched.len(),
+            &unmatched[..unmatched.len().min(6)]
+        )
+        .into());
+    }
+    println!(
+        "[{}] PEFT LoRA: {} modules merged, {} beside EXL3 weights ({:.1} MiB), {} full overrides (rank={}, alpha={}) from {}",
+        cfg.arch().as_str(),
+        stats.merged,
+        stats.runtime,
+        stats.runtime_vram_bytes as f64 / (1024.0 * 1024.0),
+        stats.full,
+        adapter.default_rank,
+        adapter.default_alpha,
+        adapter.dir.display(),
+    );
+    Ok(stats)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_dense_weight(
     ctx: &Arc<CudaContext>,
@@ -3407,17 +3718,30 @@ fn load_dense_weight(
     pack: WeightPack,
     dense_exl3: DenseExl3Mode,
 ) -> Result<DenseWeight, Box<dyn Error>> {
+    // Fast direct cp.async EXL3 dense path: zero EXL3 dequant, zero Q4 repack, native trellis fidelity!
+    // It leaves a matching LoRA unmerged and unmatched, for `attach_adapter` to add as a side-branch.
+    let tr_name = format!("{base_name}.trellis");
+    let exl3_hdr = if st.tensors.contains_key(&tr_name) {
+        let (n_dim, k_dim, k2, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
+        let direct = match dense_exl3 {
+            DenseExl3Mode::Force => true,
+            DenseExl3Mode::Auto => pack == WeightPack::Q4 && k2 <= 8,
+            DenseExl3Mode::Off => false,
+        };
+        if direct {
+            return Ok(DenseWeight::Exl3(upload_direct_exl3_weight_validated(
+                ctx, stream, st, uploader, base_name, n_dim, k_dim, k2, cb,
+            )?));
+        }
+        Some((n_dim, k_dim, k2, cb))
+    } else {
+        None
+    };
     // Stage matching PEFT LoRA `(A [r, K], B [N, r])` on GPU once so chunked EXL3 or BF16 load can merge in-place.
     let staged_lora: Option<(usize, f32, CuDevicePtr, CuDevicePtr, String)> =
         if let Some((adapter, ls)) = lora {
             if let Some(pair) = adapter.find_for_weight(base_name) {
-                if pair.out_features != expect_n || pair.in_features != expect_k {
-                    return Err(format!(
-                        "LoRA shape mismatch for {base_name}: adapter=({}, {}), base=({expect_n}, {expect_k})",
-                        pair.out_features, pair.in_features
-                    )
-                    .into());
-                }
+                check_lora_shape(pair, base_name, expect_n, expect_k)?;
                 let (a_f32, b_f32) = adapter.read_ab_f32(pair)?;
                 let a_bytes = a_f32.len() * 4;
                 let b_bytes = b_f32.len() * 4;
@@ -3442,192 +3766,167 @@ fn load_dense_weight(
             None
         };
 
-    let tr_name = format!("{base_name}.trellis");
-    let weight = if st.tensors.contains_key(&tr_name) {
+    let weight = if let Some((n_dim, k_dim, k2_i32, cb)) = exl3_hdr {
         let suh_name = format!("{base_name}.suh");
         let svh_name = format!("{base_name}.svh");
-        let (n_dim, k_dim, k2_i32, cb) = validate_exl3_dense_headers(st, base_name, expect_n, expect_k)?;
         let k2 = k2_i32 as usize;
 
-        // Fast direct cp.async EXL3 dense path: zero EXL3 dequant, zero Q4 repack, native trellis fidelity!
-        let can_direct_exl3 = staged_lora.is_none()
-            && match dense_exl3 {
-                DenseExl3Mode::Force => true,
-                DenseExl3Mode::Auto => pack == WeightPack::Q4 && k2 <= 8,
-                DenseExl3Mode::Off => false,
-            };
-
-        if can_direct_exl3 {
-            let trellis = uploader.upload_tensor(ctx, stream, st, &tr_name)?;
-            let suh = uploader.upload_tensor(ctx, stream, st, &suh_name)?;
-            let svh = uploader.upload_tensor(ctx, stream, st, &svh_name)?;
-            DenseWeight::Exl3(Exl3Weight {
-                trellis,
-                suh,
-                svh,
-                n: n_dim,
-                k: k_dim,
-                k2: k2_i32,
-                cb,
-            })
+        let deq = if let Some(d) = deq_slot.as_ref() {
+            d
         } else {
-            let deq = if let Some(d) = deq_slot.as_ref() {
-                d
-            } else {
-                let deq_chunk = if deq_k_max > 8192 { 2048usize } else { 4096usize };
-                *deq_slot = Some(DequantScratch {
-                    tmp_f32: ctx.alloc_device(deq_k_max * deq_chunk * 4)?,
-                    out_bf16: ctx.alloc_device(deq_chunk * deq_k_max * 2)?,
-                    chunk_n: deq_chunk,
-                });
-                deq_slot.as_ref().unwrap()
-            };
-            let d_suh = uploader.upload_tensor(ctx, stream, st, &suh_name)?;
-            let d_svh = uploader.upload_tensor(ctx, stream, st, &svh_name)?;
-            let d_tr = uploader.upload_tensor(ctx, stream, st, &tr_name)?;
+            let deq_chunk = if deq_k_max > 8192 { 2048usize } else { 4096usize };
+            *deq_slot = Some(DequantScratch {
+                tmp_f32: ctx.alloc_device(deq_k_max * deq_chunk * 4)?,
+                out_bf16: ctx.alloc_device(deq_chunk * deq_k_max * 2)?,
+                chunk_n: deq_chunk,
+            });
+            deq_slot.as_ref().unwrap()
+        };
+        let d_suh = uploader.upload_tensor(ctx, stream, st, &suh_name)?;
+        let d_svh = uploader.upload_tensor(ctx, stream, st, &svh_name)?;
+        let d_tr = uploader.upload_tensor(ctx, stream, st, &tr_name)?;
 
-            let eff_pack = if k_dim % 64 == 0 { pack } else { WeightPack::Bf16 };
-            match eff_pack {
-                WeightPack::Q4 => {
-                    let qdata = ctx.alloc_device(n_dim * (k_dim / 8) * 4)?;
-                    let scales = ctx.alloc_device(n_dim * (k_dim / 64) * 4)?;
-                    let mut n0 = 0usize;
-                    while n0 < n_dim {
-                        let nc = (n_dim - n0).min(deq.chunk_n);
-                        exl3.dequant_to_bf16_chunk(
-                            stream,
-                            d_tr.ptr(),
-                            d_suh.ptr(),
-                            d_svh.ptr(),
-                            deq.tmp_f32.ptr(),
-                            deq.out_bf16.ptr(),
-                            k_dim,
-                            n_dim,
-                            n0,
-                            nc,
-                            k2,
-                            cb,
-                        )?;
-                        if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
-                            linear.lora_merge_bf16(
-                                stream,
-                                deq.out_bf16.ptr(),
-                                *d_a,
-                                *d_b + (n0 * *rank * 4) as u64,
-                                nc,
-                                k_dim,
-                                *rank,
-                                *scale,
-                            )?;
-                        }
-                        linear.pack_bf16_to_q4_into(
+        let eff_pack = if k_dim % 64 == 0 { pack } else { WeightPack::Bf16 };
+        match eff_pack {
+            WeightPack::Q4 => {
+                let qdata = ctx.alloc_device(n_dim * (k_dim / 8) * 4)?;
+                let scales = ctx.alloc_device(n_dim * (k_dim / 64) * 4)?;
+                let mut n0 = 0usize;
+                while n0 < n_dim {
+                    let nc = (n_dim - n0).min(deq.chunk_n);
+                    exl3.dequant_to_bf16_chunk(
+                        stream,
+                        d_tr.ptr(),
+                        d_suh.ptr(),
+                        d_svh.ptr(),
+                        deq.tmp_f32.ptr(),
+                        deq.out_bf16.ptr(),
+                        k_dim,
+                        n_dim,
+                        n0,
+                        nc,
+                        k2,
+                        cb,
+                    )?;
+                    if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
+                        linear.lora_merge_bf16(
                             stream,
                             deq.out_bf16.ptr(),
-                            qdata.at(n0 * (k_dim / 8) * 4),
-                            scales.at(n0 * (k_dim / 64) * 4),
+                            *d_a,
+                            *d_b + (n0 * *rank * 4) as u64,
                             nc,
                             k_dim,
+                            *rank,
+                            *scale,
                         )?;
-                        n0 += nc;
                     }
-                    stream.synchronize()?;
-                    DenseWeight::Q4(Q4Weight {
-                        qdata,
-                        scales,
-                        n: n_dim,
-                        k: k_dim,
-                    })
+                    linear.pack_bf16_to_q4_into(
+                        stream,
+                        deq.out_bf16.ptr(),
+                        qdata.at(n0 * (k_dim / 8) * 4),
+                        scales.at(n0 * (k_dim / 64) * 4),
+                        nc,
+                        k_dim,
+                    )?;
+                    n0 += nc;
                 }
-                WeightPack::Q3 => {
-                    let qdata = ctx.alloc_device(n_dim * (k_dim / 64) * 6 * 4)?;
-                    let scales = ctx.alloc_device(n_dim * (k_dim / 64) * 4)?;
-                    let mut n0 = 0usize;
-                    while n0 < n_dim {
-                        let nc = (n_dim - n0).min(deq.chunk_n);
-                        exl3.dequant_to_bf16_chunk(
-                            stream,
-                            d_tr.ptr(),
-                            d_suh.ptr(),
-                            d_svh.ptr(),
-                            deq.tmp_f32.ptr(),
-                            deq.out_bf16.ptr(),
-                            k_dim,
-                            n_dim,
-                            n0,
-                            nc,
-                            k2,
-                            cb,
-                        )?;
-                        if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
-                            linear.lora_merge_bf16(
-                                stream,
-                                deq.out_bf16.ptr(),
-                                *d_a,
-                                *d_b + (n0 * *rank * 4) as u64,
-                                nc,
-                                k_dim,
-                                *rank,
-                                *scale,
-                            )?;
-                        }
-                        linear.pack_bf16_to_q3_into(
+                stream.synchronize()?;
+                DenseWeight::Q4(Q4Weight {
+                    qdata,
+                    scales,
+                    n: n_dim,
+                    k: k_dim,
+                })
+            }
+            WeightPack::Q3 => {
+                let qdata = ctx.alloc_device(n_dim * (k_dim / 64) * 6 * 4)?;
+                let scales = ctx.alloc_device(n_dim * (k_dim / 64) * 4)?;
+                let mut n0 = 0usize;
+                while n0 < n_dim {
+                    let nc = (n_dim - n0).min(deq.chunk_n);
+                    exl3.dequant_to_bf16_chunk(
+                        stream,
+                        d_tr.ptr(),
+                        d_suh.ptr(),
+                        d_svh.ptr(),
+                        deq.tmp_f32.ptr(),
+                        deq.out_bf16.ptr(),
+                        k_dim,
+                        n_dim,
+                        n0,
+                        nc,
+                        k2,
+                        cb,
+                    )?;
+                    if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
+                        linear.lora_merge_bf16(
                             stream,
                             deq.out_bf16.ptr(),
-                            qdata.at(n0 * (k_dim / 64) * 6 * 4),
-                            scales.at(n0 * (k_dim / 64) * 4),
+                            *d_a,
+                            *d_b + (n0 * *rank * 4) as u64,
                             nc,
                             k_dim,
+                            *rank,
+                            *scale,
                         )?;
-                        n0 += nc;
                     }
-                    stream.synchronize()?;
-                    DenseWeight::Q3(Q3Weight {
-                        qdata,
-                        scales,
-                        n: n_dim,
-                        k: k_dim,
-                    })
+                    linear.pack_bf16_to_q3_into(
+                        stream,
+                        deq.out_bf16.ptr(),
+                        qdata.at(n0 * (k_dim / 64) * 6 * 4),
+                        scales.at(n0 * (k_dim / 64) * 4),
+                        nc,
+                        k_dim,
+                    )?;
+                    n0 += nc;
                 }
-                WeightPack::Bf16 => {
-                    let buf = ctx.alloc_device(n_dim * k_dim * 2)?;
-                    let mut n0 = 0usize;
-                    while n0 < n_dim {
-                        let nc = (n_dim - n0).min(deq.chunk_n);
-                        let dst = buf.at(n0 * k_dim * 2);
-                        exl3.dequant_to_bf16_chunk(
+                stream.synchronize()?;
+                DenseWeight::Q3(Q3Weight {
+                    qdata,
+                    scales,
+                    n: n_dim,
+                    k: k_dim,
+                })
+            }
+            WeightPack::Bf16 => {
+                let buf = ctx.alloc_device(n_dim * k_dim * 2)?;
+                let mut n0 = 0usize;
+                while n0 < n_dim {
+                    let nc = (n_dim - n0).min(deq.chunk_n);
+                    let dst = buf.at(n0 * k_dim * 2);
+                    exl3.dequant_to_bf16_chunk(
+                        stream,
+                        d_tr.ptr(),
+                        d_suh.ptr(),
+                        d_svh.ptr(),
+                        deq.tmp_f32.ptr(),
+                        dst,
+                        k_dim,
+                        n_dim,
+                        n0,
+                        nc,
+                        k2,
+                        cb,
+                    )?;
+                    if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
+                        linear.lora_merge_bf16(
                             stream,
-                            d_tr.ptr(),
-                            d_suh.ptr(),
-                            d_svh.ptr(),
-                            deq.tmp_f32.ptr(),
                             dst,
-                            k_dim,
-                            n_dim,
-                            n0,
+                            *d_a,
+                            *d_b + (n0 * *rank * 4) as u64,
                             nc,
-                            k2,
-                            cb,
+                            k_dim,
+                            *rank,
+                            *scale,
                         )?;
-                        if let Some((rank, scale, d_a, d_b, _)) = &staged_lora {
-                            linear.lora_merge_bf16(
-                                stream,
-                                dst,
-                                *d_a,
-                                *d_b + (n0 * *rank * 4) as u64,
-                                nc,
-                                k_dim,
-                                *rank,
-                                *scale,
-                            )?;
-                        }
-                        n0 += nc;
                     }
-                    stream.synchronize()?;
-                    DenseWeight::Bf16 {
-                        buf,
-                        n: n_dim,
-                        k: k_dim,
-                    }
+                    n0 += nc;
+                }
+                stream.synchronize()?;
+                DenseWeight::Bf16 {
+                    buf,
+                    n: n_dim,
+                    k: k_dim,
                 }
             }
         }
@@ -5196,6 +5495,8 @@ pub struct Qwen35MoeModel {
     pub(crate) solospec: Option<SoloSpecAdapter>,
     linear: LinearKernels,
     exl3_dense: Option<(Exl3DenseKernels, Exl3DenseScratch)>,
+    /// Scratch for [`DenseWeight::Lora`]. Allocated once, so captured graphs can hold its address.
+    lora_mid: Option<DeviceBuf>,
     exl3: Exl3MoeKernels,
     /// Combine a layer's expert waves in pick order instead of wave by wave ([`WaveOut`]).
     slot_combine: bool,
@@ -5389,12 +5690,26 @@ impl Qwen35MoeModel {
                         &mut reader,
                         &mut uploader,
                     )
-                    .and_then(|res| {
+                    .and_then(|(mut layers, final_norm, mut lm_head, dense_vram_bytes)| {
                         reader.finish_verify(&compute_stream)?;
-                        Ok(res)
+                        let adapter_stats = match &lora_adapter {
+                            Some(adapter) => attach_adapter(
+                                ctx, &compute_stream, &mut uploader, adapter, &cfg, &mut layers, &mut lm_head,
+                                HashSet::new(), true,
+                            )?,
+                            None => AdapterStats::default(),
+                        };
+                        if adapter_stats.modules() != hdr.flags as usize {
+                            return Err(crate::weight_cache::weight_cache_data_err(format!(
+                                "M3TISWGT entry was saved with {} LoRA modules, but the adapter has {}",
+                                hdr.flags,
+                                adapter_stats.modules()
+                            )));
+                        }
+                        Ok((layers, final_norm, lm_head, dense_vram_bytes, adapter_stats))
                     });
                     match load_res {
-                        Ok((layers, final_norm, lm_head, dense_vram_bytes)) => {
+                        Ok((layers, final_norm, lm_head, dense_vram_bytes, adapter_stats)) => {
                             drop(reader);
                             let cur_st_meta = st.shards_meta_digest().ok();
                             let cur_lora_meta = match &lora_adapter {
@@ -5427,7 +5742,7 @@ impl Qwen35MoeModel {
                                     lm_head,
                                     dense_vram_bytes,
                                     hdr.lora_content_digest,
-                                    hdr.flags as usize,
+                                    adapter_stats,
                                 ))
                             }
                         }
@@ -5462,7 +5777,7 @@ impl Qwen35MoeModel {
             wgt_store = None;
         }
 
-        let (layers, final_norm, lm_head, mut dense_vram_bytes, lora_cid, lora_applied) =
+        let (layers, final_norm, lm_head, mut dense_vram_bytes, lora_cid, adapter_stats) =
             if let Some(hit) = cached_load {
                 hit
             } else {
@@ -5660,7 +5975,7 @@ impl Qwen35MoeModel {
                 }
 
                 let final_norm = upload_bf16_tensor(ctx, &compute_stream, &st, &mut uploader, &format!("{pfx}norm.weight"))?;
-                let lm_head = load_dense_weight(
+                let mut lm_head = load_dense_weight(
                     ctx, &compute_stream, &st, &exl3, &linear, &mut deq_slot, k_max,
                     &mut uploader, lora_ref, &mut matched_lora,
                     "lm_head", cfg.vocab_size, d, head_pack, opts.dense_exl3,
@@ -5668,31 +5983,18 @@ impl Qwen35MoeModel {
                 uploader.sync(&compute_stream)?;
                 dense_vram_bytes += final_norm.len() + lm_head.vram_bytes();
                 drop(deq_slot);
-                let lora_applied = matched_lora.len();
-                let lora_cid = if let Some(ref adapter) = lora_adapter {
-                    let unmatched = adapter.unmatched_keys(&matched_lora);
-                    if !unmatched.is_empty() {
-                        let preview: Vec<&str> = unmatched.iter().take(6).map(String::as_str).collect();
-                        return Err(format!(
-                            "PEFT LoRA adapter {} had {} unmatched target module(s) (first: {:?})",
-                            adapter.dir.display(),
-                            unmatched.len(),
-                            preview
-                        )
-                        .into());
-                    }
-                    println!(
-                        "[{}] fused PEFT LoRA ({lora_applied} modules, rank={}, alpha={}) from {}",
-                        cfg.arch().as_str(),
-                        adapter.default_rank,
-                        adapter.default_alpha,
-                        adapter.dir.display(),
-                    );
-                    adapter.content_digest()
-                } else {
-                    0u64
-                };
                 drop(lora_scratch);
+                // Before the digest and the cache save: both cover what this reads and writes.
+                let (adapter_stats, lora_cid) = match &lora_adapter {
+                    Some(adapter) => {
+                        let stats = attach_adapter(
+                            ctx, &compute_stream, &mut uploader, adapter, &cfg, &mut layers, &mut lm_head,
+                            matched_lora, false,
+                        )?;
+                        (stats, adapter.content_digest())
+                    }
+                    None => (AdapterStats::default(), 0u64),
+                };
                 let raw_after_dense = st.raw_read_digest();
 
                 if let Some(ref store) = wgt_store {
@@ -5716,7 +6018,7 @@ impl Qwen35MoeModel {
                             save_qwen_dense_to_cache(&mut writer, &compute_stream, &layers, &final_norm, &lm_head)
                                 .map_err(|e| std::io::Error::other(e.to_string()))?;
                             writer
-                                .finish(raw_after_dense, lora_cid, lora_applied as u32)
+                                .finish(raw_after_dense, lora_cid, adapter_stats.modules() as u32)
                                 .map_err(|e| std::io::Error::other(e.to_string()))
                         }) {
                             Ok((true, bytes)) => {
@@ -5741,9 +6043,10 @@ impl Qwen35MoeModel {
                         }
                     }
                 }
-                (layers, final_norm, lm_head, dense_vram_bytes, lora_cid, lora_applied)
+                (layers, final_norm, lm_head, dense_vram_bytes, lora_cid, adapter_stats)
             };
         drop(uploader);
+        dense_vram_bytes += adapter_stats.runtime_vram_bytes;
 
         // Allocate direct cp.async EXL3 dense kernels & scratch ONLY when at least one EXL3 dense tensor is resident.
         let mut exl3_direct_count = 0usize;
@@ -5973,6 +6276,13 @@ impl Qwen35MoeModel {
         let verify_max_rows = solospec
             .as_ref()
             .map_or(VERIFY_MAX_ROWS, |s| s.width.max(VERIFY_MAX_ROWS));
+        // `DenseWeight::forward` splits larger row counts, so this only has to cover the usual ones.
+        let lora_mid = if adapter_stats.runtime > 0 {
+            let rows = chunk_rows.max(verify_max_rows).max(MAX_SHARED_PREFIX_BATCH);
+            Some(ctx.alloc_device(rows * adapter_stats.max_runtime_rank * 4)?)
+        } else {
+            None
+        };
         let solospec_max_rank = solospec.as_ref().map_or(0, |s| s.max_rank);
         let solospec_max_out_dim = solospec.as_ref().map_or(0, |s| s.max_out_dim);
         let has_solospec = solospec.is_some();
@@ -6369,6 +6679,12 @@ impl Qwen35MoeModel {
                 } else {
                     String::new()
                 };
+                // Merged LoRA and full-override content are covered by `lora_cid`. Side-branch rounds differently from merge.
+                let lora_suffix = if adapter_stats.runtime + adapter_stats.full > 0 {
+                    format!(":rtlora={}:full={}", adapter_stats.runtime, adapter_stats.full)
+                } else {
+                    String::new()
+                };
                 let pruned_hash = moe
                     .as_ref()
                     .map_or(0u64, |m| m.pool.catalog.pruned_mask_hash());
@@ -6383,7 +6699,7 @@ impl Qwen35MoeModel {
                     moe_route_suffix.push_str(&format!(":reap={pruned_hash:016x}"));
                 }
                 let fp_str = format!(
-                    "qwen35v3:dense={}:l={}:d={}:v={}:e={}:hq={}:hkv={}:lkh={}:lvh={}:pack={}:{}:{:016x}:cfg={:016x}:w={:016x}:sm={:016x}:wp={}:hp={}{}{}:lora={}:{:016x}:drm={}:dr={:016x}:drcfg={:016x}:drcap={}:kv={}:vis={}",
+                    "qwen35v3:dense={}:l={}:d={}:v={}:e={}:hq={}:hkv={}:lkh={}:lvh={}:pack={}:{}:{:016x}:cfg={:016x}:w={:016x}:sm={:016x}:wp={}:hp={}{}{}:lora={}:{:016x}{}:drm={}:dr={:016x}:drcfg={:016x}:drcap={}:kv={}:vis={}",
                     cfg.is_dense as u8,
                     cfg.num_hidden_layers,
                     cfg.hidden_size,
@@ -6403,8 +6719,9 @@ impl Qwen35MoeModel {
                     hp,
                     dexl3_suffix,
                     moe_route_suffix,
-                    lora_applied,
+                    adapter_stats.modules(),
                     lora_cid,
+                    lora_suffix,
                     dr_mode,
                     dr_cid,
                     dr_cfg_cid,
@@ -6494,6 +6811,7 @@ impl Qwen35MoeModel {
                 solospec,
                 linear,
                 exl3_dense,
+                lora_mid,
                 exl3,
                 slot_combine: env_on("M3TIS_Q35_SLOT_COMBINE"),
                 copies_first: env_on("M3TIS_Q35_COPIES_FIRST"),
@@ -6515,7 +6833,7 @@ impl Qwen35MoeModel {
                 ngram_index: crate::ngram_index::FlatNgramIndex::new(),
                 prof_enabled,
                 prof: Qwen35Prof::default(),
-                lora_applied,
+                lora_applied: adapter_stats.modules(),
                 load_summary,
             },
             state,
@@ -6576,8 +6894,11 @@ impl Qwen35MoeModel {
     }
 
     #[inline]
-    fn exl3_dense_ctx(&self) -> Option<(&Exl3DenseKernels, &Exl3DenseScratch)> {
-        self.exl3_dense.as_ref().map(|(k, s)| (k, s))
+    fn dense_ctx(&self) -> DenseCtx<'_> {
+        DenseCtx {
+            exl3: self.exl3_dense.as_ref().map(|(k, s)| (k, s)),
+            lora_mid: self.lora_mid.as_ref(),
+        }
     }
 
     fn vram_view_for(mr: &MoeRuntime, cfg: &Qwen35MoeConfig) -> Exl3ExpertsView {
@@ -6630,7 +6951,7 @@ impl Qwen35MoeModel {
             unreachable!("run_layer_shared_mlp_ptr called on dense layer");
         };
         shared_gu_proj.forward(
-            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, normed_ptr, d, st.sh_gu.ptr(), 2 * sh_i, m, false,
+            &self.linear, self.dense_ctx(), &self.compute_stream, normed_ptr, d, st.sh_gu.ptr(), 2 * sh_i, m, false,
         )?;
         self.linear.swiglu_split_bf16(
             &self.compute_stream,
@@ -6641,7 +6962,7 @@ impl Qwen35MoeModel {
             0.0,
         )?;
         shared_down_proj.forward(
-            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.sh_act.ptr(), sh_i, ms.sh_out_f32.ptr(), d, m, true,
+            &self.linear, self.dense_ctx(), &self.compute_stream, st.sh_act.ptr(), sh_i, ms.sh_out_f32.ptr(), d, m, true,
         )?;
         if !skip_sh_gate {
             self.linear.linear_bf16(
@@ -8946,7 +9267,7 @@ impl Qwen35MoeModel {
                         let qkv_conv_ptr = st.qkv_conv.ptr();
                         let ab_ptr = st.ab_f32.ptr();
                         la.in_proj_qkvz.forward(
-                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream,
+                            &self.linear, self.dense_ctx(), &self.compute_stream,
                             st.normed.ptr(), d, qkvz_ptr, qkvz_stride, m, false,
                         )?;
                         self.linear.linear_bf16(
@@ -9118,7 +9439,7 @@ impl Qwen35MoeModel {
                             eps,
                         )?;
                         la.out_proj.forward(
-                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream,
+                            &self.linear, self.dense_ctx(), &self.compute_stream,
                             st.attn_out_bf16.ptr(), val_dim, st.sub_out_f32.ptr(), d, m, true,
                         )?;
                         if let Some((roff, rcnt)) = lora_span {
@@ -9145,7 +9466,7 @@ impl Qwen35MoeModel {
                         let b_ptr = ab_ptr + (nh_v * 4) as u64;
 
                         la.in_proj_qkvz.forward(
-                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, qkvz_ptr, qkvz_stride, m, false,
+                            &self.linear, self.dense_ctx(), &self.compute_stream, st.normed.ptr(), d, qkvz_ptr, qkvz_stride, m, false,
                         )?;
                         self.linear.linear_bf16(
                             &self.compute_stream,
@@ -9252,7 +9573,7 @@ impl Qwen35MoeModel {
                             eps,
                         )?;
                         la.out_proj.forward(
-                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), val_dim, st.sub_out_f32.ptr(), d, m, true,
+                            &self.linear, self.dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), val_dim, st.sub_out_f32.ptr(), d, m, true,
                         )?;
                         if let Some((roff, rcnt)) = lora_span {
                             self.apply_solospec_out_lora(st, l, roff, rcnt)?;
@@ -9265,7 +9586,7 @@ impl Qwen35MoeModel {
                     let kv_dim = nh_kv * 256;
                     let qkv_stride = qg_dim + 2 * kv_dim;
                     fa.qkv_proj.forward(
-                        &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
+                        &self.linear, self.dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                     )?;
                     if let Some((roff, rcnt)) = lora_span {
                         self.apply_solospec_full_qkv_loras(st, l, qkv_stride, qg_dim, kv_dim, roff, rcnt)?;
@@ -9457,7 +9778,7 @@ impl Qwen35MoeModel {
                         )?;
                     }
                     fa.o_proj.forward(
-                        &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
+                        &self.linear, self.dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                     )?;
                     if let Some((roff, rcnt)) = lora_span {
                         self.apply_solospec_out_lora(st, l, roff, rcnt)?;
@@ -9504,7 +9825,7 @@ impl Qwen35MoeModel {
                     {
                         gate_up_proj.forward(
                             &self.linear,
-                            self.exl3_dense_ctx(),
+                            self.dense_ctx(),
                             &self.compute_stream,
                             st.normed.ptr(),
                             d,
@@ -9523,7 +9844,7 @@ impl Qwen35MoeModel {
                         )?;
                         down_proj.forward(
                             &self.linear,
-                            self.exl3_dense_ctx(),
+                            self.dense_ctx(),
                             &self.compute_stream,
                             st.sh_act.ptr(),
                             inter,
@@ -9602,7 +9923,7 @@ impl Qwen35MoeModel {
             )?;
             self.lm_head.forward(
                 &self.linear,
-                self.exl3_dense_ctx(),
+                self.dense_ctx(),
                 &self.compute_stream,
                 st.normed.ptr(),
                 d,
@@ -9821,7 +10142,7 @@ impl Qwen35MoeModel {
                         let li = la.lin_idx;
                         let qkvz_stride = c_dim + val_dim;
                         la.in_proj_qkvz.forward(
-                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkvz_raw.ptr(), qkvz_stride, m, false,
+                            &self.linear, self.dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkvz_raw.ptr(), qkvz_stride, m, false,
                         )?;
                         self.linear.linear_bf16(
                             &self.compute_stream,
@@ -9873,7 +10194,7 @@ impl Qwen35MoeModel {
                             eps,
                         )?;
                         la.out_proj.forward(
-                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), val_dim, st.sub_out_f32.ptr(), d, m, true,
+                            &self.linear, self.dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), val_dim, st.sub_out_f32.ptr(), d, m, true,
                         )?;
                     }
                     LayerAttn::Full(fa) => {
@@ -9882,7 +10203,7 @@ impl Qwen35MoeModel {
                         let kv_dim = nh_kv * 256;
                         let qkv_stride = qg_dim + 2 * kv_dim;
                         fa.qkv_proj.forward(
-                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
+                            &self.linear, self.dense_ctx(), &self.compute_stream, st.normed.ptr(), d, st.qkv_full_raw.ptr(), qkv_stride, m, false,
                         )?;
                         if let (Some(ark_ops), Some(ap), Some(ark_sc), Some(aw), Some(ark_st)) = (
                             &self.ark_ops,
@@ -9982,7 +10303,7 @@ impl Qwen35MoeModel {
                             self.run_full_attn_kv(st, fi, m, pos0 + s, scale, true, true, 0, SoloSpecPassMode::Normal, 0)?;
                         }
                         fa.o_proj.forward(
-                            &self.linear, self.exl3_dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
+                            &self.linear, self.dense_ctx(), &self.compute_stream, st.attn_out_bf16.ptr(), nh_q * 256, st.sub_out_f32.ptr(), d, m, true,
                         )?;
                     }
                 }
@@ -10297,7 +10618,7 @@ impl Qwen35MoeModel {
             )?;
             self.lm_head.forward(
                 &self.linear,
-                self.exl3_dense_ctx(),
+                self.dense_ctx(),
                 &self.compute_stream,
                 st.normed.ptr(),
                 d,
@@ -12653,7 +12974,11 @@ impl Qwen35MoeModel {
                         let embed = &self.embed;
                         let lm_head = &self.lm_head;
                         let lin = &self.linear;
-                        let exl3_dense = self.exl3_dense.as_ref().map(|(k, s)| (k, s));
+                        // `self.dense_ctx()` would borrow the drafter as well.
+                        let cx = DenseCtx {
+                            exl3: self.exl3_dense.as_ref().map(|(k, s)| (k, s)),
+                            lora_mid: self.lora_mid.as_ref(),
+                        };
                         let stream = &self.compute_stream;
                         let eff_conf = if use_hs { 0.0 } else { conf_threshold };
                         let (mut ds, slot_probs) = if let Some(dcfg) = dice_cfg {
@@ -12662,7 +12987,7 @@ impl Qwen35MoeModel {
                                 lin,
                                 |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
                                 |s, hn_ptr, logits_ptr, rows| {
-                                    lm_head.forward(lin, exl3_dense, s, hn_ptr, d, logits_ptr, vocab, rows, true)
+                                    lm_head.forward(lin, cx, s, hn_ptr, d, logits_ptr, vocab, rows, true)
                                 },
                                 cur_tok,
                                 pos0,
@@ -12676,7 +13001,7 @@ impl Qwen35MoeModel {
                                 lin,
                                 |toks, mask_ov, dst| embed.gather_bf16(toks, mask_id, mask_ov, dst),
                                 |s, hn_ptr, logits_ptr, rows| {
-                                    lm_head.forward(lin, exl3_dense, s, hn_ptr, d, logits_ptr, vocab, rows, true)
+                                    lm_head.forward(lin, cx, s, hn_ptr, d, logits_ptr, vocab, rows, true)
                                 },
                                 cur_tok,
                                 pos0,
@@ -13104,7 +13429,7 @@ impl Qwen35MoeModel {
                     let qkvz_stride = c_dim + val_dim;
                     la.in_proj_qkvz.forward(
                         &self.linear,
-                        self.exl3_dense_ctx(),
+                        self.dense_ctx(),
                         &self.compute_stream,
                         st.normed.ptr(),
                         d,
@@ -13164,7 +13489,7 @@ impl Qwen35MoeModel {
                     )?;
                     la.out_proj.forward(
                         &self.linear,
-                        self.exl3_dense_ctx(),
+                        self.dense_ctx(),
                         &self.compute_stream,
                         st.attn_out_bf16.ptr(),
                         val_dim,
@@ -13181,7 +13506,7 @@ impl Qwen35MoeModel {
                     let qkv_stride = qg_dim + 2 * kv_dim;
                     fa.qkv_proj.forward(
                         &self.linear,
-                        self.exl3_dense_ctx(),
+                        self.dense_ctx(),
                         &self.compute_stream,
                         st.normed.ptr(),
                         d,
@@ -13361,7 +13686,7 @@ impl Qwen35MoeModel {
                     )?;
                     fa.o_proj.forward(
                         &self.linear,
-                        self.exl3_dense_ctx(),
+                        self.dense_ctx(),
                         &self.compute_stream,
                         st.attn_out_bf16.ptr(),
                         nh_q * 256,
@@ -13394,7 +13719,7 @@ impl Qwen35MoeModel {
                     let inter = self.cfg.intermediate_size;
                     gate_up_proj.forward(
                         &self.linear,
-                        self.exl3_dense_ctx(),
+                        self.dense_ctx(),
                         &self.compute_stream,
                         st.normed.ptr(),
                         d,
@@ -13413,7 +13738,7 @@ impl Qwen35MoeModel {
                     )?;
                     down_proj.forward(
                         &self.linear,
-                        self.exl3_dense_ctx(),
+                        self.dense_ctx(),
                         &self.compute_stream,
                         st.sh_act.ptr(),
                         inter,
@@ -13460,7 +13785,7 @@ impl Qwen35MoeModel {
             )?;
             self.lm_head.forward(
                 &self.linear,
-                self.exl3_dense_ctx(),
+                self.dense_ctx(),
                 &self.compute_stream,
                 st.normed.ptr(),
                 d,
@@ -17189,6 +17514,24 @@ mod tests {
             let vals: Vec<f32> = (0..n).map(|_| bias + self.next_f32() * scale).collect();
             self.add_f32(name, shape, vals);
         }
+        /// Random native EXL3 tensors of an `[n, k]` projection at `k2` half-bits. Its entries have
+        /// a standard deviation near 0.03, like the uniform BF16 weights of [`SynthMoe`].
+        fn add_exl3(&mut self, base: &str, n: usize, k: usize, k2: usize, mul1: bool) {
+            let mut add = |name: &str, dtype: &str, shape: Vec<usize>, pick: &dyn Fn(u16) -> u16| {
+                let start = self.data.len();
+                for _ in 0..shape.iter().product::<usize>() {
+                    self.next_f32();
+                    self.data.extend_from_slice(&pick((self.rng >> 40) as u16).to_le_bytes());
+                }
+                self.headers.push((format!("{base}.{name}"), dtype.to_owned(), shape, start, self.data.len()));
+            };
+            add("trellis", "I16", vec![k / 16, n / 16, 8 * k2], &|bits| bits);
+            add("suh", "F16", vec![k], &|bits| 0x3800 | (bits & 0x8000)); // 0.5, either sign
+            add("svh", "F16", vec![n], &|bits| 0x2c00 | (bits & 0x8000)); // 0.0625
+            if mul1 {
+                add("mul1", "F16", vec![1], &|_| 0x3c00);
+            }
+        }
         fn write_to(&self, path: &Path) {
             let mut hdr = String::from("{");
             for (i, (name, dtype, shape, s, e)) in self.headers.iter().enumerate() {
@@ -17228,6 +17571,45 @@ mod tests {
         const VAL_DIM: usize = 256;
 
         fn write_ckpt(&self, dir: &Path) {
+            self.write_ckpt_dense(dir, None);
+        }
+
+        /// Every projection of the four layers as `(module, n, k)`.
+        fn projections(&self) -> Vec<(String, usize, usize)> {
+            let (d, sh_inter) = (self.d, 256);
+            let mut out = Vec::new();
+            for l in 0..Self::LAYERS {
+                let attn: &[(&str, usize, usize)] = if l % 2 == 0 {
+                    &[
+                        ("linear_attn.in_proj_qkv", Self::C_DIM, d),
+                        ("linear_attn.in_proj_z", Self::VAL_DIM, d),
+                        ("linear_attn.out_proj", d, Self::VAL_DIM),
+                    ]
+                } else {
+                    &[
+                        ("self_attn.q_proj", 2 * 512, d),
+                        ("self_attn.k_proj", 2 * 256, d),
+                        ("self_attn.v_proj", 2 * 256, d),
+                        ("self_attn.o_proj", d, 2 * 256),
+                    ]
+                };
+                let shared = [
+                    ("mlp.shared_expert.gate_proj", sh_inter, d),
+                    ("mlp.shared_expert.up_proj", sh_inter, d),
+                    ("mlp.shared_expert.down_proj", d, sh_inter),
+                ];
+                out.extend(attn.iter().chain(&shared).map(|&(m, n, k)| (format!("model.layers.{l}.{m}"), n, k)));
+            }
+            out
+        }
+
+        /// `exl3_k2` stores the projections as native EXL3 at that many half-bits instead of BF16.
+        /// The head and the routers stay BF16.
+        fn write_ckpt_dense(&self, dir: &Path, exl3_k2: Option<usize>) {
+            let add_proj = |st_b: &mut StBuilder, base: String, n: usize, k: usize| match exl3_k2 {
+                Some(k2) => st_b.add_exl3(&base, n, k, k2, self.mul1),
+                None => st_b.add_bf16(format!("{base}.weight"), vec![n, k], 0.05, 0.0),
+            };
             let (n_layers, vocab, c_dim, val_dim, sh_inter) =
                 (Self::LAYERS, Self::VOCAB, Self::C_DIM, Self::VAL_DIM, 256usize);
             let Self { d, inter, experts: num_experts, top_k, .. } = *self;
@@ -17281,28 +17663,28 @@ mod tests {
                 st_b.add_bf16(format!("{lp}.input_layernorm.weight"), vec![d], 0.02, 0.0);
                 st_b.add_bf16(format!("{lp}.post_attention_layernorm.weight"), vec![d], 0.02, 0.0);
                 if l % 2 == 0 {
-                    st_b.add_bf16(format!("{lp}.linear_attn.in_proj_qkv.weight"), vec![c_dim, d], 0.05, 0.0);
-                    st_b.add_bf16(format!("{lp}.linear_attn.in_proj_z.weight"), vec![val_dim, d], 0.05, 0.0);
+                    add_proj(&mut st_b, format!("{lp}.linear_attn.in_proj_qkv"), c_dim, d);
+                    add_proj(&mut st_b, format!("{lp}.linear_attn.in_proj_z"), val_dim, d);
                     st_b.add_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![2, d], 0.05, 0.0);
                     st_b.add_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![2, d], 0.05, 0.0);
                     st_b.add_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![c_dim, 1, 4], 0.05, 0.0);
                     st_b.add_f32(format!("{lp}.linear_attn.A_log"), vec![2], vec![-1.0, -1.2]);
                     st_b.add_f32(format!("{lp}.linear_attn.dt_bias"), vec![2], vec![-2.0, -2.0]);
                     st_b.add_bf16(format!("{lp}.linear_attn.norm.weight"), vec![128], 0.02, 1.0);
-                    st_b.add_bf16(format!("{lp}.linear_attn.out_proj.weight"), vec![d, val_dim], 0.05, 0.0);
+                    add_proj(&mut st_b, format!("{lp}.linear_attn.out_proj"), d, val_dim);
                 } else {
-                    st_b.add_bf16(format!("{lp}.self_attn.q_proj.weight"), vec![2 * 512, d], 0.05, 0.0);
-                    st_b.add_bf16(format!("{lp}.self_attn.k_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
-                    st_b.add_bf16(format!("{lp}.self_attn.v_proj.weight"), vec![2 * 256, d], 0.05, 0.0);
-                    st_b.add_bf16(format!("{lp}.self_attn.o_proj.weight"), vec![d, 2 * 256], 0.05, 0.0);
+                    add_proj(&mut st_b, format!("{lp}.self_attn.q_proj"), 2 * 512, d);
+                    add_proj(&mut st_b, format!("{lp}.self_attn.k_proj"), 2 * 256, d);
+                    add_proj(&mut st_b, format!("{lp}.self_attn.v_proj"), 2 * 256, d);
+                    add_proj(&mut st_b, format!("{lp}.self_attn.o_proj"), d, 2 * 256);
                     st_b.add_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![256], 0.02, 0.0);
                     st_b.add_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![256], 0.02, 0.0);
                 }
                 st_b.add_bf16(format!("{lp}.mlp.gate.weight"), vec![num_experts, d], 0.25, 0.0);
                 st_b.add_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.mlp.shared_expert.gate_proj.weight"), vec![sh_inter, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.mlp.shared_expert.up_proj.weight"), vec![sh_inter, d], 0.05, 0.0);
-                st_b.add_bf16(format!("{lp}.mlp.shared_expert.down_proj.weight"), vec![d, sh_inter], 0.05, 0.0);
+                add_proj(&mut st_b, format!("{lp}.mlp.shared_expert.gate_proj"), sh_inter, d);
+                add_proj(&mut st_b, format!("{lp}.mlp.shared_expert.up_proj"), sh_inter, d);
+                add_proj(&mut st_b, format!("{lp}.mlp.shared_expert.down_proj"), d, sh_inter);
                 for e in 0..num_experts {
                     let ep = format!("{lp}.mlp.experts.{e}");
                     if self.mul1 {
@@ -17712,6 +18094,7 @@ mod tests {
             let total: usize = shapes.iter().map(|&(n, _)| n).sum();
             let stacked = DenseWeight::Stacked(parts);
             let DenseWeight::Stacked(parts) = &stacked else { unreachable!() };
+            let cx = DenseCtx { exl3: Some((&kern, &scratch)), lora_mid: None };
             for rows in 1..=ROWS {
                 for out_f32 in [false, true] {
                     let elem = if out_f32 { 4 } else { 2 };
@@ -17727,12 +18110,12 @@ mod tests {
                     let want = bits(&|out| {
                         let mut col = 0;
                         for part in parts {
-                            part.forward(&lin, Some((&kern, &scratch)), &stream, x.ptr(), K,
+                            part.forward(&lin, cx, &stream, x.ptr(), K,
                                 out + (col * elem) as u64, total, rows, out_f32).unwrap();
                             col += part.out_dim();
                         }
                     });
-                    let got = bits(&|out| stacked.forward(&lin, Some((&kern, &scratch)), &stream, x.ptr(), K,
+                    let got = bits(&|out| stacked.forward(&lin, cx, &stream, x.ptr(), K,
                         out, total, rows, out_f32).unwrap());
                     let diffs = want.iter().zip(&got).filter(|(a, b)| a != b).count();
                     assert_eq!(diffs, 0, "{shapes:?} rows={rows} f32={out_f32}");
@@ -18502,5 +18885,660 @@ mod tests {
         println!("Share at the end | {}", shares.join(" | "));
         drop(modes);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A scratch directory that is removed when the test ends, also when it fails.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("m3tis_qwen35_{tag}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Writes a PEFT adapter with `lora_alpha / r = 2`: LoRA pairs as `(module, n, k, rank)` with
+    /// entries up to `scale`, and full weights as `(tensor, shape, values)`.
+    fn write_peft(dir: &Path, pairs: &[(String, usize, usize, usize)], scale: f32, full: &[(String, Vec<usize>, Vec<f32>)]) {
+        fs::create_dir_all(dir).unwrap();
+        let ranks: Vec<String> = pairs.iter().map(|(m, _, _, r)| format!(r#""{m}":{r}"#)).collect();
+        let alphas: Vec<String> = pairs.iter().map(|(m, _, _, r)| format!(r#""{m}":{}"#, 2 * r)).collect();
+        fs::write(
+            dir.join("adapter_config.json"),
+            format!(
+                r#"{{"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{{{}}},"alpha_pattern":{{{}}}}}"#,
+                ranks.join(","),
+                alphas.join(",")
+            ),
+        )
+        .unwrap();
+        let mut st = StBuilder { headers: Vec::new(), data: Vec::new(), rng: 0x10a4_0001 };
+        for (module, n, k, rank) in pairs {
+            st.add_f32_rand(format!("base_model.model.{module}.lora_A.weight"), vec![*rank, *k], scale, 0.0);
+            st.add_f32_rand(format!("base_model.model.{module}.lora_B.weight"), vec![*n, *rank], scale, 0.0);
+        }
+        for (name, shape, vals) in full {
+            st.add_f32(format!("base_model.model.{name}"), shape.clone(), vals.clone());
+        }
+        st.write_to(&dir.join("adapter_model.safetensors"));
+    }
+
+    /// A mean, because a rounding difference that flips one routing choice dominates the maximum.
+    fn rms_diff(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        (a.iter().zip(b).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt()
+    }
+
+    /// LoRA beside single and stacked EXL3 projections: the bases stay native and keep their fused
+    /// launch, the output is `W x + B (A x)`, a row's delta has the same bits at any row count, and a
+    /// captured graph replays the eager bits.
+    #[test]
+    fn gpu_qwen35_lora_beside_exl3_matches_fp64() {
+        use m3tis_format::exl3_ref::{reference_exl3_matvec_cb, Exl3Codebook};
+
+        const ROWS: usize = 64;
+        // Output columns past the weight's, which must keep their bytes.
+        const PAD: usize = 40;
+        const GUARD: u32 = 0x4242_4242;
+        // `(projection, n, LoRA rank or 0)`, stacked, and the shared `(k, twice the bits)`.
+        type Stack = (&'static [(&'static str, usize, usize)], usize, usize);
+        let stacks: [Stack; 4] = [
+            (&[("linear_attn.out_proj", 3072, 32)], 1024, 12),
+            (&[("linear_attn.in_proj_qkv", 1024, 16), ("linear_attn.in_proj_z", 512, 8)], 3072, 12),
+            (&[("self_attn.q_proj", 1024, 32), ("self_attn.k_proj", 512, 0), ("self_attn.v_proj", 512, 16)], 3072, 14),
+            (&[("mlp.shared_expert.gate_proj", 1024, 8), ("mlp.shared_expert.up_proj", 1024, 16)], 3072, 14),
+        ];
+        let dir = TempDir::new("lora_exl3");
+        let (ckpt, peft) = (dir.0.join("ckpt"), dir.0.join("peft"));
+        fs::create_dir_all(&ckpt).unwrap();
+        let name = |s: usize, module: &str| format!("model.layers.{s}.{module}");
+        let mut st_b = StBuilder { headers: Vec::new(), data: Vec::new(), rng: 0x0e13_0001 };
+        let mut pairs = Vec::new();
+        for (s, &(parts, k, k2)) in stacks.iter().enumerate() {
+            for &(module, n, rank) in parts {
+                st_b.add_exl3(&name(s, module), n, k, k2, true);
+                if rank > 0 {
+                    pairs.push((name(s, module), n, k, rank));
+                }
+            }
+        }
+        st_b.write_to(&ckpt.join("model.safetensors"));
+        write_peft(&peft, &pairs, 0.06, &[]);
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let stream = ctx.stream().unwrap();
+        let lin = LinearKernels::load(&ctx).unwrap();
+        let kern = Exl3DenseKernels::load(&ctx).unwrap();
+        let scratch = Exl3DenseScratch::alloc(&ctx, ROWS, 3072).unwrap();
+        // Holds 16 rows at rank 32, so larger calls have to split.
+        let mid = ctx.alloc_device(16 * 32 * 4).unwrap();
+        let cx = DenseCtx { exl3: Some((&kern, &scratch)), lora_mid: Some(&mid) };
+        let st = SafetensorsIndex::open_dir(&ckpt).unwrap();
+        let adapter = PeftLoraAdapter::open(&peft).unwrap();
+        let mut uploader = PinnedUploader::new(&ctx).unwrap();
+        let u16s = |tensor: String| -> Vec<u16> {
+            st.read_vec(&tensor).unwrap().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+        };
+        let bf16 = |v: f32| crate::vision::bf16_to_f32(f32_to_bf16(v)) as f64;
+
+        for (s, &(parts, k, k2)) in stacks.iter().enumerate() {
+            let total: usize = parts.iter().map(|p| p.1).sum();
+            let stride = total + PAD;
+            let children: Vec<DenseWeight> = parts
+                .iter()
+                .map(|&(module, n, _)| {
+                    let base = name(s, module);
+                    let w = upload_direct_exl3_weight(&ctx, &stream, &st, &mut uploader, &base, n, k).unwrap();
+                    let lora = adapter
+                        .find_for_weight(&base)
+                        .map(|pair| RtLora::upload(&ctx, &stream, &mut uploader, &adapter, pair, 0).unwrap());
+                    DenseWeight::Exl3(w).with_lora(lora.into_iter().collect())
+                })
+                .collect();
+            let weight = DenseWeight::stack_rows(&ctx, &stream, children).unwrap();
+            uploader.sync(&stream).unwrap();
+
+            let DenseWeight::Lora { base, parts: lora } = &weight else { panic!("stack {s} lost its LoRA") };
+            match &**base {
+                DenseWeight::Exl3(_) => assert_eq!(parts.len(), 1),
+                DenseWeight::Stacked(bases) => {
+                    assert!(bases.iter().all(|b| matches!(b, DenseWeight::Exl3(_))));
+                    assert_eq!(DenseWeight::fused_run(bases, &scratch).len(), parts.len(), "stack {s}");
+                }
+                _ => panic!("stack {s} is no longer EXL3"),
+            }
+            assert_eq!((weight.out_dim(), weight.exl3_stats()), (total, (parts.len(), k)));
+
+            let mut rng = StBuilder { headers: Vec::new(), data: Vec::new(), rng: 0x0e13_1000 + s as u64 };
+            let x_bits: Vec<u16> = (0..ROWS * k).map(|_| f32_to_bf16(rng.next_f32())).collect();
+            let x: Vec<f32> = x_bits.iter().map(|&b| crate::vision::bf16_to_f32(b)).collect();
+            let d_x = ctx.alloc_device(x_bits.len() * 2).unwrap();
+            unsafe { stream.htod_async(d_x.ptr(), x_bits.as_ptr().cast(), d_x.len()).unwrap() };
+            stream.synchronize().unwrap();
+
+            // FP64 base and delta of every row. `mass` bounds the rounding of the FP32 sums.
+            let (mut want_base, mut want_delta, mut mass) =
+                (vec![0.0f64; ROWS * total], vec![0.0f64; ROWS * total], vec![0.0f64; ROWS * total]);
+            let mut col_off = 0;
+            for &(module, n, rank) in parts {
+                let base = name(s, module);
+                let trellis = st.read_vec(&format!("{base}.trellis")).unwrap();
+                let (suh, svh) = (u16s(format!("{base}.suh")), u16s(format!("{base}.svh")));
+                let ab = adapter.find_for_weight(&base).map(|pair| {
+                    let (a, b) = adapter.read_ab_f32(pair).unwrap();
+                    let a: Vec<f64> = a.into_iter().map(bf16).collect();
+                    (a, b.into_iter().map(|v| bf16(v * pair.scale)).collect::<Vec<f64>>())
+                });
+                assert_eq!(ab.is_some(), rank > 0);
+                for row in 0..ROWS {
+                    let x = &x[row * k..(row + 1) * k];
+                    let y = reference_exl3_matvec_cb(x, &trellis, k2, &suh, &svh, k, n, Exl3Codebook::Mul1);
+                    let out = row * total + col_off;
+                    for (dst, v) in want_base[out..out + n].iter_mut().zip(y) {
+                        *dst = v as f64;
+                    }
+                    let Some((a, b)) = &ab else { continue };
+                    let ax: Vec<(f64, f64)> = a
+                        .chunks_exact(k)
+                        .map(|a| a.iter().zip(x).fold((0.0, 0.0), |(sum, abs), (a, &x)| {
+                            (sum + a * x as f64, abs + (a * x as f64).abs())
+                        }))
+                        .collect();
+                    for (j, b) in b.chunks_exact(rank).enumerate() {
+                        for (&(sum, abs), b) in ax.iter().zip(b) {
+                            want_delta[out + j] += sum * b;
+                            mass[out + j] += abs * b.abs();
+                        }
+                    }
+                }
+                col_off += n;
+            }
+
+            for out_f32 in [false, true] {
+                let elem = if out_f32 { 4 } else { 2 };
+                // Every column of `rows` output rows, as raw bits, after `run` on a guarded buffer.
+                let bits = |rows: usize, run: &dyn Fn(CuDevicePtr)| -> Vec<u32> {
+                    let out = ctx.alloc_device(rows * stride * elem).unwrap();
+                    stream.memset_d32_async(out.ptr(), GUARD, out.len() / 4).unwrap();
+                    run(out.ptr());
+                    let mut host = vec![0u8; out.len()];
+                    unsafe { stream.dtoh_async(host.as_mut_ptr(), out.ptr(), out.len()).unwrap() };
+                    stream.synchronize().unwrap();
+                    let all: Vec<u32> = if out_f32 {
+                        host.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+                    } else {
+                        host.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32).collect()
+                    };
+                    let guard = if out_f32 { GUARD } else { GUARD & 0xffff };
+                    assert!(all.chunks_exact(stride).all(|r| r[total..].iter().all(|&v| v == guard)), "stack {s}: wrote past the row");
+                    all.chunks_exact(stride).flat_map(|r| &r[..total]).copied().collect()
+                };
+                let value = |b: u32| if out_f32 { f32::from_bits(b) } else { crate::vision::bf16_to_f32(b as u16) } as f64;
+                let forward = |w: &DenseWeight, out: CuDevicePtr, rows: usize| {
+                    w.forward(&lin, cx, &stream, d_x.ptr(), k, out, stride, rows, out_f32).unwrap();
+                };
+                for rows in [1usize, 5, 16, ROWS] {
+                    let what = format!("stack {s} rows={rows} f32={out_f32}");
+                    let got = bits(rows, &|out| forward(&weight, out, rows));
+                    let plain = bits(rows, &|out| forward(base, out, rows));
+                    // The same base bits, then the delta one row at a time.
+                    let row_by_row = bits(rows, &|out| {
+                        forward(base, out, rows);
+                        for (row, p) in (0..rows).flat_map(|row| lora.iter().map(move |p| (row, p))) {
+                            let dtype = if out_f32 { LoraDtype::F32 } else { LoraDtype::Bf16 };
+                            lin.lora_add_inplace_ex(
+                                &stream,
+                                LoraRows { ptr: d_x.at(row * k * 2), stride: k, dtype: LoraDtype::Bf16 },
+                                LoraFactors {
+                                    a: p.a.ptr(), b_t: p.b_t.ptr(), dtype: LoraDtype::Bf16, rank: p.rank, k: p.k, n: p.n,
+                                },
+                                mid.ptr(),
+                                LoraRows { ptr: out + ((row * stride + p.col_off) * elem) as u64, stride, dtype },
+                                1,
+                            )
+                            .unwrap();
+                        }
+                    });
+                    assert!(got == row_by_row, "{what}: a row's delta depends on the row count");
+
+                    let (mut err2, mut norm2, mut delta2) = (0.0f64, 0.0f64, 0.0f64);
+                    for i in 0..rows * total {
+                        let (g, p) = (value(got[i]), value(plain[i]));
+                        let step = p + want_delta[i];
+                        let ulp = if out_f32 { 2.0f64.powi(-24) } else { 2.0f64.powi(-8) };
+                        let tol = step.abs() * ulp * 1.001 + (p.abs() + mass[i]) * 8.0 * 2.0f64.powi(-24);
+                        assert!((g - step).abs() <= tol, "{what}: element {i} got {g} want {step} tol {tol:.3e}");
+                        let want = want_base[i] + want_delta[i];
+                        err2 += (g - want).powi(2);
+                        norm2 += want * want;
+                        delta2 += want_delta[i].powi(2);
+                    }
+                    let (rel, share) = ((err2 / norm2).sqrt(), (delta2 / norm2).sqrt());
+                    println!("{what}: rel_L2={rel:.2e}, LoRA share {share:.2}");
+                    assert!(rel < if out_f32 { 1e-3 } else { 3e-3 }, "{what}: rel_L2={rel:.3e}");
+                    assert!(share > 0.1, "{what}: the LoRA delta is too small to test");
+                    // Projections without LoRA keep the base's bits.
+                    let mut col = 0;
+                    for &(module, n, rank) in parts {
+                        if rank == 0 {
+                            let same = (0..rows).all(|r| (col..col + n).all(|c| got[r * total + c] == plain[r * total + c]));
+                            assert!(same, "{what}: {module} has no LoRA but changed");
+                        }
+                        col += n;
+                    }
+
+                    if rows <= 5 {
+                        let replay = bits(rows, &|out| {
+                            stream.begin_capture().unwrap();
+                            forward(&weight, out, rows);
+                            stream.end_capture_instantiate().unwrap().launch(&stream).unwrap();
+                            stream.synchronize().unwrap();
+                        });
+                        assert!(replay == got, "{what}: graph replay differs from eager");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Options for a synthetic model without prefix reuse.
+    fn synth_opts(dense_exl3: DenseExl3Mode, pack_q4: bool, lora: Option<&Path>) -> LoadOptions {
+        LoadOptions {
+            max_ctx: 128,
+            max_chunk_rows: 32,
+            pack_dense_q4: pack_q4,
+            pack_head_q4: pack_q4,
+            prefix_cache_slots: 0,
+            dense_exl3,
+            lora_dir: lora.map(Path::to_path_buf),
+            ..Default::default()
+        }
+    }
+
+    /// Logits of a 12-token prefill, six one-token decode steps and one five-row verify pass. Past
+    /// 16 rows the routed experts sum with float atomics, whose order changes from run to run.
+    fn synth_logits(model: &mut Qwen35MoeModel, st: &mut Qwen35MoeState) -> Vec<f32> {
+        synth_logits_with(model, st, |model, st, toks, commit| {
+            let rows = if commit { 1 } else { toks.len() };
+            model.forward_chunk(st, toks, st.pos, commit, rows, false, false, ForwardOpts::default()).unwrap();
+        })
+    }
+
+    /// `step(model, state, tokens, commit)` runs one pass after the prefill.
+    fn synth_logits_with(
+        model: &mut Qwen35MoeModel,
+        st: &mut Qwen35MoeState,
+        step: impl Fn(&mut Qwen35MoeModel, &mut Qwen35MoeState, &[i32], bool),
+    ) -> Vec<f32> {
+        let prompt: Vec<i32> = (0..12).map(|i| (i * 7 + 3) % 60).collect();
+        st.reset(&model.compute_stream).unwrap();
+        let mut out = model.prefill_cached(st, &prompt, &[]).unwrap().0;
+        for (toks, commit) in [
+            (&[5i32][..], true), (&[41], true), (&[17], true), (&[2], true), (&[33], true), (&[58], true),
+            (&[9, 8, 7, 6, 5], false),
+        ] {
+            step(model, st, toks, commit);
+            let mut logits = vec![0.0f32; toks.len() * SynthMoe::VOCAB];
+            unsafe {
+                model.compute_stream.dtoh_async(logits.as_mut_ptr().cast(), st.d_logits.ptr(), logits.len() * 4).unwrap();
+            }
+            model.compute_stream.synchronize().unwrap();
+            out.extend(logits);
+            if commit {
+                st.pos += toks.len();
+                st.live_tokens.extend_from_slice(toks);
+            }
+        }
+        assert!(out.iter().all(|v| v.is_finite()));
+        out
+    }
+
+    /// Every dense weight of a model.
+    fn dense_weights(model: &Qwen35MoeModel) -> Vec<&DenseWeight> {
+        let mut out = Vec::new();
+        for layer in &model.layers {
+            match &layer.attn {
+                LayerAttn::Linear(la) => out.extend([&la.in_proj_qkvz, &la.out_proj]),
+                LayerAttn::Full(fa) => out.extend([&fa.qkv_proj, &fa.o_proj]),
+            }
+            match &layer.ffn {
+                LayerFfn::Dense { gate_up_proj, down_proj } => out.extend([gate_up_proj, down_proj]),
+                LayerFfn::Moe { shared_gu_proj, shared_down_proj, .. } => out.extend([shared_gu_proj, shared_down_proj]),
+            }
+        }
+        out
+    }
+
+    /// Whole model with LoRA on every projection: the EXL3 bases stay native, decode graphs replay
+    /// the eager bits, and the logits agree with a model that merged the same LoRA into BF16.
+    #[test]
+    fn gpu_qwen35_exl3_lora_model_matches_merged_bf16() {
+        let dir = TempDir::new("lora_model");
+        let (ckpt, pack, peft) = (dir.0.join("ckpt"), dir.0.join("experts.m3tis"), dir.0.join("peft"));
+        fs::create_dir_all(&ckpt).unwrap();
+        // Every expert is always picked, so rounding cannot flip a routing choice.
+        let synth = SynthMoe { d: 256, inter: 256, experts: 16, top_k: 16, mul1: true };
+        synth.write_ckpt_dense(&ckpt, Some(12));
+        synth.write_pack(&pack, |_| 3);
+        let mut pairs: Vec<_> =
+            synth.projections().into_iter().enumerate().map(|(i, (m, n, k))| (m, n, k, [8, 16, 32][i % 3])).collect();
+        let runtime = pairs.len();
+        pairs.push(("lm_head".to_owned(), SynthMoe::VOCAB, synth.d, 8));
+        write_peft(&peft, &pairs, 0.04, &[]);
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let load = |mode, lora| Qwen35MoeModel::load(&ctx, &ckpt, &pack, &synth_opts(mode, false, lora)).unwrap();
+
+        let (mut model, mut st) = load(DenseExl3Mode::Force, Some(peft.as_path()));
+        assert_eq!(model.lora_applied, pairs.len());
+        let mut sides = 0;
+        for w in dense_weights(&model) {
+            let DenseWeight::Lora { base, parts } = w else { panic!("a projection lost its side-branch") };
+            let native = match &**base {
+                DenseWeight::Exl3(_) => 1,
+                DenseWeight::Stacked(b) => b.iter().filter(|b| matches!(b, DenseWeight::Exl3(_))).count(),
+                _ => 0,
+            };
+            assert_eq!(native, parts.len(), "a projection was repacked");
+            sides += parts.len();
+        }
+        assert_eq!(sides, runtime);
+        assert!(matches!(model.lm_head, DenseWeight::Bf16 { .. }), "a BF16 head takes its LoRA merged");
+
+        assert!(model.graphs_enabled);
+        let graphed = synth_logits(&mut model, &mut st);
+        assert_eq!(st.decode_graphs.len(), 3, "expected prefill, decode and verify graphs");
+        // The launches a graph captures, one by one. With graphs off, `forward_chunk` splits
+        // attention by position instead and rounds differently, LoRA or not.
+        let eager = synth_logits_with(&mut model, &mut st, |model, st, toks, commit| {
+            let (m, pos, opts) = (toks.len(), st.pos, ForwardOpts::default());
+            // Embeds the tokens, fills the control block, and leaves the state alone.
+            model.forward_chunk(st, toks, pos, false, m, false, false, opts).unwrap();
+            let bytes = m * model.cfg.hidden_size * 4;
+            unsafe { model.compute_stream.htod_async(st.x_f32.ptr(), st.h_embed.as_ptr(), bytes).unwrap() };
+            model.compute_stream.memset_d32_async(st.d_logits.ptr(), 0, m * SynthMoe::VOCAB).unwrap();
+            let ctrl = st.d_step_ctrl.ptr();
+            model.launch_forward_chunk_body(st, m, pos, commit, m, false, false, opts, ctrl, 0, SoloSpecPassMode::Normal).unwrap();
+        });
+        let diffs = graphed.iter().zip(&eager).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(diffs, 0, "decode graphs differ from eager execution");
+        drop((model, st));
+
+        let logits = |mode, lora| {
+            let (mut model, mut st) = load(mode, lora);
+            synth_logits(&mut model, &mut st)
+        };
+        let merged = logits(DenseExl3Mode::Off, Some(peft.as_path()));
+        let plain = logits(DenseExl3Mode::Force, None);
+        let (to_merged, to_plain) = (rms_diff(&graphed, &merged), rms_diff(&graphed, &plain));
+        println!("side-branch vs merged {to_merged:.4}, vs no LoRA {to_plain:.4}");
+        assert!(to_merged * 10.0 < to_plain, "side-branch {to_merged} from merged, {to_plain} from no LoRA");
+    }
+
+    /// Full router and shared-gate overrides on a pruned pack: they land in the right rows, steer
+    /// routing on both the split and the fused path, and never bring a pruned expert back.
+    #[test]
+    fn gpu_qwen35_router_overrides_steer_live_experts_only() {
+        let dir = TempDir::new("router_override");
+        let (ckpt, all, pack) = (dir.0.join("ckpt"), dir.0.join("all.m3tis"), dir.0.join("pruned.m3tis"));
+        fs::create_dir_all(&ckpt).unwrap();
+        let synth = SynthMoe { d: 256, inter: 256, experts: 48, top_k: 4, mul1: true };
+        let (d, e_cnt) = (synth.d, synth.experts);
+        synth.write_ckpt(&ckpt);
+        synth.write_pack(&all, |_| 3);
+        // A third of the experts is gone, in another place of each layer.
+        let live = |l: usize, e: usize| (e + l) % 3 != 0;
+        let mask: Vec<bool> = (0..SynthMoe::LAYERS * e_cnt).map(|key| live(key / e_cnt, key % e_cnt)).collect();
+        PackCatalog::write_pruned_copy(&all, &pack, &mask, None).unwrap();
+
+        // Every test row has x[0] = 1, so a row `[w, 0, ..]` has logit `w`. Layer 0 ranks the pruned
+        // experts first and then four chosen live ones. Layer 2 only gets a new shared gate.
+        let chosen = [7usize, 19, 26, 40];
+        assert!(chosen.iter().all(|&e| live(0, e)));
+        let router: Vec<f32> = (0..e_cnt * d)
+            .map(|i| match (i % d, i / d) {
+                (0, e) if !live(0, e) => 20.0,
+                (0, e) => chosen.iter().position(|&c| c == e).map_or(-1.0, |p| 8.0 + 0.5 * p as f32),
+                _ => 0.0,
+            })
+            .collect();
+        let gate = |w: f32| -> Vec<f32> { (0..d).map(|i| if i == 0 { w } else { 0.0 }).collect() };
+        let peft = dir.0.join("peft");
+        write_peft(&peft, &[], 0.0, &[
+            ("model.layers.0.mlp.gate.weight".to_owned(), vec![e_cnt, d], router.clone()),
+            ("model.layers.0.mlp.shared_expert_gate.modules_to_save.weight".to_owned(), vec![1, d], gate(-6.0)),
+            ("model.layers.2.mlp.shared_expert_gate.modules_to_save.default.weight".to_owned(), vec![1, d], gate(3.0)),
+        ]);
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let load = |lora: Option<&Path>| {
+            Qwen35MoeModel::load(&ctx, &ckpt, &pack, &synth_opts(DenseExl3Mode::Auto, false, lora))
+        };
+        let (mut model, mut st) = load(Some(&peft)).unwrap();
+        let (mut plain, mut plain_st) = load(None).unwrap();
+        assert_eq!((model.lora_applied, plain.lora_applied), (3, 0));
+        assert!(model.all_experts_in_vram && model.d_live_mask.is_some());
+
+        // `[E + 1, d]` router and shared gate of a layer.
+        let router_bits = |m: &Qwen35MoeModel, l: usize| -> Vec<u16> {
+            let LayerFfn::Moe { router_shgate_w, .. } = &m.layers[l].ffn else { unreachable!() };
+            let mut out = vec![0u16; router_shgate_w.len() / 2];
+            unsafe { m.compute_stream.dtoh_async(out.as_mut_ptr().cast(), router_shgate_w.ptr(), out.len() * 2).unwrap() };
+            m.compute_stream.synchronize().unwrap();
+            out
+        };
+        for l in 0..SynthMoe::LAYERS {
+            let mut want = router_bits(&plain, l);
+            assert_eq!(want.len(), (e_cnt + 1) * d);
+            let bf16 = |v: &[f32]| -> Vec<u16> { v.iter().map(|&v| f32_to_bf16(v)).collect() };
+            match l {
+                0 => want = bf16(&[router.clone(), gate(-6.0)].concat()),
+                2 => want[e_cnt * d..].copy_from_slice(&bf16(&gate(3.0))),
+                _ => {}
+            }
+            assert!(router_bits(&model, l) == want, "layer {l}");
+        }
+
+        // The experts each row picked, and its shared-gate logit.
+        let route = |m: &mut Qwen35MoeModel, st: &mut Qwen35MoeState, l: usize, rows: usize, fused: bool| {
+            (m.all_experts_in_vram, m.all_experts_in_vram_plus_ram) = (fused, true);
+            let mut rng = StBuilder { headers: Vec::new(), data: Vec::new(), rng: 77 + (l * 100 + rows) as u64 };
+            let x: Vec<u16> =
+                (0..rows * d).map(|i| f32_to_bf16(if i % d == 0 { 1.0 } else { rng.next_f32() })).collect();
+            unsafe { m.compute_stream.htod_async(st.normed.ptr(), x.as_ptr().cast(), x.len() * 2).unwrap() };
+            m.compute_stream.synchronize().unwrap();
+            m.run_layer_moe_block(st, l, rows, ForwardOpts::default(), SoloSpecPassMode::Normal).unwrap();
+            m.compute_stream.synchronize().unwrap();
+            let ms = st.moe.as_mut().unwrap();
+            let picks: Vec<usize> = if fused {
+                let mut slots = vec![0i32; rows * synth.top_k];
+                unsafe { m.compute_stream.dtoh_async(slots.as_mut_ptr().cast(), ms.d_mapped.ptr(), slots.len() * 4).unwrap() };
+                m.compute_stream.synchronize().unwrap();
+                let cache = &m.moe.as_ref().unwrap().pool.vram_cache;
+                let expert = |slot: i32| (0..e_cnt).find(|e| cache.peek(l * e_cnt + e) == Some(slot as usize)).unwrap();
+                slots.into_iter().map(expert).collect()
+            } else {
+                ms.h_picks.as_i32_mut()[..rows * synth.top_k].iter().map(|&e| e as usize).collect()
+            };
+            let mut gates = vec![0.0f32; rows];
+            unsafe { m.compute_stream.dtoh_async(gates.as_mut_ptr().cast(), ms.sh_gate_logit.ptr(), rows * 4).unwrap() };
+            m.compute_stream.synchronize().unwrap();
+            let picks: Vec<Vec<usize>> = picks
+                .chunks_exact(synth.top_k)
+                .map(|p| {
+                    let mut p = p.to_vec();
+                    p.sort_unstable();
+                    p
+                })
+                .collect();
+            (picks, gates)
+        };
+        for (rows, fused) in [(1, true), (5, true), (16, true), (1, false), (5, false), (16, false)] {
+            for l in 0..SynthMoe::LAYERS {
+                let (picks, gates) = route(&mut model, &mut st, l, rows, fused);
+                let (plain_picks, plain_gates) = route(&mut plain, &mut plain_st, l, rows, fused);
+                let what = format!("layer {l} rows={rows} fused={fused}");
+                assert!(picks.iter().chain(&plain_picks).flatten().all(|&e| live(l, e)), "{what}: picked a pruned expert");
+                if l == 0 {
+                    assert!(picks.iter().all(|p| p[..] == chosen), "{what}: {picks:?}");
+                    assert!(plain_picks.iter().any(|p| p[..] != chosen), "{what}");
+                } else {
+                    assert_eq!(picks, plain_picks, "{what}");
+                }
+                match l {
+                    0 => assert!(gates.iter().all(|&g| g == -6.0), "{what}: {gates:?}"),
+                    2 => assert!(gates.iter().all(|&g| g == 3.0), "{what}: {gates:?}"),
+                    _ => assert_eq!(gates, plain_gates, "{what}"),
+                }
+            }
+        }
+        for m in [&mut model, &mut plain] {
+            (m.all_experts_in_vram, m.all_experts_in_vram_plus_ram) = (true, true);
+        }
+        let shift = rms_diff(&synth_logits(&mut model, &mut st), &synth_logits(&mut plain, &mut plain_st));
+        assert!(shift > 1e-3, "the overrides did not reach the logits: {shift}");
+        drop((model, st, plain, plain_st));
+
+        // Adapters that must not load.
+        let n_live = (0..e_cnt).filter(|&e| live(0, e)).count();
+        let rows = |name: &str, n: usize, k: usize| (name.to_owned(), vec![n, k], vec![0.5f32; n * k]);
+        let shape = format!("needs [{e_cnt}, {d}]");
+        for (i, (pairs, full, want)) in [
+            (vec![], rows("model.layers.0.mlp.gate.weight", n_live, d), shape.as_str()),
+            (vec![], rows("model.layers.1.mlp.gate.weight", e_cnt + 1, d), shape.as_str()),
+            (vec![], rows("model.layers.1.mlp.shared_expert_gate.weight", 2, d), "needs [1, 256]"),
+            (vec![], rows("model.layers.9.mlp.gate.weight", e_cnt, d), "unmatched target module"),
+            (vec![], rows("model.layers.1.self_attn.q_norm.weight", 1, d), "unmatched target module"),
+            (
+                vec![("model.layers.0.mlp.gate".to_owned(), e_cnt, d, 8)],
+                rows("model.layers.1.mlp.gate.weight", e_cnt, d),
+                "unmatched target module",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad = dir.0.join(format!("bad{i}"));
+            write_peft(&bad, &pairs, 0.01, &[full]);
+            let err = load(Some(&bad)).err().expect("a bad adapter loaded").to_string();
+            assert!(err.contains(want), "bad{i}: {err}");
+        }
+    }
+
+    /// A warm load from the weight cache gives the bits of a cold one for merged LoRA, EXL3
+    /// side-branches and full overrides, and no two of these setups share a cache entry.
+    #[test]
+    fn gpu_qwen35_weight_cache_keeps_lora_setups_apart() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDir::new("lora_cache");
+        let (ckpt, pack) = (dir.0.join("ckpt"), dir.0.join("experts.m3tis"));
+        fs::create_dir_all(&ckpt).unwrap();
+        let synth = SynthMoe { d: 256, inter: 256, experts: 48, top_k: 4, mul1: true };
+        synth.write_ckpt_dense(&ckpt, Some(12));
+        synth.write_pack(&pack, |_| 3);
+        let mut pairs: Vec<_> = synth.projections().into_iter().map(|(m, n, k)| (m, n, k, 16)).collect();
+        pairs.push(("lm_head".to_owned(), SynthMoe::VOCAB, synth.d, 8));
+        let full = |seed: u64| -> Vec<(String, Vec<usize>, Vec<f32>)> {
+            let mut rng = StBuilder { headers: Vec::new(), data: Vec::new(), rng: seed };
+            [("gate", synth.experts), ("shared_expert_gate", 1)]
+                .into_iter()
+                .map(|(name, n)| {
+                    let vals = (0..n * synth.d).map(|_| rng.next_f32() * 0.25).collect();
+                    (format!("model.layers.1.mlp.{name}.weight"), vec![n, synth.d], vals)
+                })
+                .collect()
+        };
+        let adapter = |name: &str, pairs: &[(String, usize, usize, usize)], full: &[(String, Vec<usize>, Vec<f32>)]| {
+            let path = dir.0.join(name);
+            write_peft(&path, pairs, 0.04, full);
+            path
+        };
+        let lora = adapter("lora", &pairs, &[]);
+        let both = adapter("both", &pairs, &full(1));
+        let both2 = adapter("both2", &pairs, &full(2));
+        let routers = adapter("routers", &[], &full(1));
+
+        use DenseExl3Mode::{Auto, Force, Off};
+        // `(what, dense EXL3 mode, pack Q4, adapter)`. The checkpoint's 6-bit EXL3 is above what
+        // `Auto` keeps native, so `Auto` merges into Q4.
+        let setups: [(&str, DenseExl3Mode, bool, Option<&Path>); 11] = [
+            ("exl3", Force, false, None),
+            ("exl3 + lora", Force, false, Some(&lora)),
+            ("exl3 + lora + routers", Force, false, Some(&both)),
+            ("exl3 + lora + other routers", Force, false, Some(&both2)),
+            ("exl3 + routers", Force, false, Some(&routers)),
+            ("bf16", Off, false, None),
+            ("bf16 + lora", Off, false, Some(&lora)),
+            ("bf16 + lora + routers", Off, false, Some(&both)),
+            ("q4", Auto, true, None),
+            ("q4 + lora", Auto, true, Some(&lora)),
+            ("q4 + lora + routers", Auto, true, Some(&both)),
+        ];
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let (weights, prefixes) = (dir.0.join("weights"), dir.0.join("prefixes"));
+        let entries = || -> BTreeMap<String, u64> {
+            let Ok(files) = fs::read_dir(&weights) else { return BTreeMap::new() };
+            files
+                .map(|f| f.unwrap())
+                .filter(|f| f.metadata().unwrap().len() > 0)
+                .map(|f| (f.file_name().into_string().unwrap(), f.metadata().unwrap().ino()))
+                .collect()
+        };
+        let run = |i: usize, cached: bool| -> (Vec<f32>, usize, Option<u64>) {
+            let (_, mode, q4, lora) = setups[i];
+            let mut opts = synth_opts(mode, q4, lora);
+            if cached {
+                opts.weight_cache_dir = Some(weights.clone());
+                opts.prefix_cache_dir = Some(prefixes.clone());
+            }
+            let (mut model, mut st) = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).unwrap();
+            let prefix = st.prefix_disk.take().map(|disk| disk.fingerprint());
+            let native = dense_weights(&model).iter().all(|w| w.exl3_stats().0 > 0);
+            assert_eq!(native, mode == Force, "{}", setups[i].0);
+            (synth_logits(&mut model, &mut st), model.lora_applied, prefix)
+        };
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+
+        let truth: Vec<_> = (0..setups.len()).map(|i| run(i, false)).collect();
+        let mut prefix_fps = HashSet::new();
+        for (i, (what, _, _, lora)) in setups.iter().enumerate() {
+            let before = entries();
+            let (logits, modules, prefix) = run(i, true);
+            assert_eq!(entries().len(), before.len() + 1, "{what}: did not get its own cache entry");
+            assert!(same(&logits, &truth[i].0), "{what}: cold load differs from a load without a cache");
+            assert_eq!((modules, modules > 0), (truth[i].1, lora.is_some()), "{what}");
+            assert!(prefix_fps.insert(prefix.expect("prefix cache")), "{what}: shares a prefix fingerprint");
+        }
+        let saved = entries();
+        for (i, (what, ..)) in setups.iter().enumerate() {
+            let (logits, modules, prefix) = run(i, true);
+            assert!(same(&logits, &truth[i].0), "{what}: warm load differs from the cold one");
+            assert_eq!(modules, truth[i].1, "{what}");
+            assert!(!prefix_fps.insert(prefix.expect("prefix cache")), "{what}: warm load has a new prefix fingerprint");
+        }
+        // Rebuilding a rejected entry would have replaced its file.
+        assert!(entries() == saved, "a warm load missed the cache");
+
+        for i in 0..setups.len() {
+            for j in 0..i {
+                assert!(!same(&truth[i].0, &truth[j].0), "{} and {} have the same logits", setups[i].0, setups[j].0);
+            }
+        }
+        // Merged and side-branch LoRA agree, so neither load applied it twice or not at all.
+        let dist = |a: usize, b: usize| rms_diff(&truth[a].0, &truth[b].0);
+        for (merged, side, plain) in [(6, 1, 0), (7, 2, 0)] {
+            let (apart, effect) = (dist(merged, side), dist(side, plain));
+            println!("{} vs {}: {apart:.4}, effect {effect:.4}", setups[merged].0, setups[side].0);
+            assert!(apart * 10.0 < effect, "{}: {apart} from {}, effect {effect}", setups[merged].0, setups[side].0);
+        }
     }
 }

@@ -126,6 +126,7 @@ impl MuseGlimmerEngine {
         opts: &LoadOptions,
     ) -> Result<Self, Box<dyn Error>> {
         opts.reject_weight_patch()?;
+        crate::engine::validate_lora_arch(crate::engine::ModelArch::MuseGlimmer, opts)?;
         let t0 = Instant::now();
         let st = SafetensorsIndex::open_dir(ckpt_dir)?;
         let cfg = MuseGlimmerConfig::from_ckpt_dir(ckpt_dir, &st)?;

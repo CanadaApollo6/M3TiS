@@ -1209,6 +1209,11 @@ impl DiskPrefixStore {
         self.engine_kind
     }
 
+    #[cfg(test)]
+    pub(crate) fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

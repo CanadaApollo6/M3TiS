@@ -38,7 +38,7 @@ use m3tis_format::tokenizer::{BpeTokenizer, ChatMessage};
 use m3tis_format::PackCatalog;
 use m3tis_io::{DirectFile, IoRing, IoStats, ReadOp};
 use m3tis_models::engine::{
-    derive_branch_seed, detect_model_arch, open_engine, validate_moe_routing_arch, BatchSeqSpec,
+    derive_branch_seed, detect_model_arch, open_engine, validate_lora_arch, validate_moe_routing_arch, BatchSeqSpec,
     ChatTemplateKind, DsaSelectorMode, GenerateRequest, LoadOptions, ModelArch, MoeTopkNormCalibration,
     SharedPrefixBatchRequest, MAX_MOE_TOP_K, MAX_SHARED_PREFIX_BATCH,
 };
@@ -1878,6 +1878,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         ..Glm53LoadOptions::default()
     };
     validate_moe_routing_arch(arch, &load_opts)?;
+    validate_lora_arch(arch, &load_opts)?;
 
     let ctx = CudaContext::new(0)?;
     let (free0, tot0) = ctx.mem_info()?;
@@ -3420,7 +3421,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     },
                 )?;
             }
-            if !no_lora && !lora_str.is_empty() {
+            let lora_dir = if !no_lora && !lora_str.is_empty() {
                 let lora_dir = registry::resolve_lora_spec(&lora_str, false).map_err(|e| {
                     format!("model preflight failed: invalid --lora '{lora_str}': {e}")
                 })?;
@@ -3430,7 +3431,10 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         lora_dir.display()
                     )
                 })?;
-            }
+                Some(lora_dir)
+            } else {
+                None
+            };
             let solospec_dir = parse_solospec_dir(serve_args, &drafter)
                 .map_err(|e| format!("model preflight failed: {e}"))?;
             let drafter_dir = if solospec_dir.is_some() {
@@ -3453,6 +3457,7 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 kv_offload_dir,
                 drafter_dir,
                 disable_drafter: drafter.disabled,
+                lora_dir,
                 solospec_dir,
                 ark_gdn_dir,
                 ark_gdn_threshold_scale: ark_scale,

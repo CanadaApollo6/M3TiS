@@ -23,6 +23,86 @@ __device__ __forceinline__ float bf16r(float x) {
     return __bfloat162float(__float2bfloat16_rn(x));
 }
 
+// Element types of the typed runtime LoRA kernels. The codes match `LoraDtype` in m3tis-cuda.
+template <int DT> struct LoraElem;
+template <> struct LoraElem<0> {
+    using T = float;
+    static __device__ __forceinline__ float load(T v) { return v; }
+    static __device__ __forceinline__ T store(float v) { return v; }
+};
+template <> struct LoraElem<1> {
+    using T = __half;
+    static __device__ __forceinline__ float load(T v) { return __half2float(v); }
+    static __device__ __forceinline__ T store(float v) { return __float2half_rn(v); }
+};
+template <> struct LoraElem<2> {
+    using T = __nv_bfloat16;
+    static __device__ __forceinline__ float load(T v) { return __bfloat162float(v); }
+    static __device__ __forceinline__ T store(float v) { return __float2bfloat16_rn(v); }
+};
+
+// One thread's share of `sum_k x[row, k] * A[r, k]` for up to four rows. Each row accumulates on
+// its own in ascending k, so its result does not depend on how many rows are launched.
+template <int XD, int FD>
+__device__ __forceinline__ void lora_project_rows(
+    const void* x, size_t x_stride, const void* A, int r, int K, int row0, int n_rows, int tid, float (&acc)[4]
+) {
+    using X = LoraElem<XD>;
+    using F = LoraElem<FD>;
+    const typename X::T* x0 = reinterpret_cast<const typename X::T*>(x) + (size_t)row0 * x_stride;
+    const typename F::T* a_row = reinterpret_cast<const typename F::T*>(A) + (size_t)r * (size_t)K;
+    for (int k = tid; k < K; k += 128) {
+        const float av = F::load(a_row[k]);
+#pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            if (ri < n_rows) {
+                acc[ri] = fmaf(X::load(x0[(size_t)ri * x_stride + (size_t)k]), av, acc[ri]);
+            }
+        }
+    }
+}
+
+template <int XD>
+__device__ __forceinline__ void lora_project_rows_any(
+    int factor_dtype, const void* x, size_t x_stride, const void* A, int r, int K, int row0, int n_rows, int tid,
+    float (&acc)[4]
+) {
+    if (factor_dtype == 2) lora_project_rows<XD, 2>(x, x_stride, A, r, K, row0, n_rows, tid, acc);
+    else if (factor_dtype == 1) lora_project_rows<XD, 1>(x, x_stride, A, r, K, row0, n_rows, tid, acc);
+    else lora_project_rows<XD, 0>(x, x_stride, A, r, K, row0, n_rows, tid, acc);
+}
+
+// Adds column n of one 128-rank tile of `mid * B_t` for four rows, in ascending rank.
+template <int FD>
+__device__ __forceinline__ void lora_accum_tile(
+    const float (&sh_mid)[4][128], const void* B_t, int r0, int r_lim, int N, int n, float (&acc)[4]
+) {
+    using F = LoraElem<FD>;
+    const typename F::T* b = reinterpret_cast<const typename F::T*>(B_t) + (size_t)r0 * (size_t)N + (size_t)n;
+    for (int dr = 0; dr < r_lim; ++dr) {
+        const float bv = F::load(b[(size_t)dr * (size_t)N]);
+#pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            acc[ri] = fmaf(sh_mid[ri][dr], bv, acc[ri]);
+        }
+    }
+}
+
+template <int YD>
+__device__ __forceinline__ void lora_add_rows(
+    void* y, size_t y_stride, int row0, int n_rows, int n, const float (&acc)[4]
+) {
+    using Y = LoraElem<YD>;
+    typename Y::T* y0 = reinterpret_cast<typename Y::T*>(y) + (size_t)row0 * y_stride + (size_t)n;
+#pragma unroll
+    for (int ri = 0; ri < 4; ++ri) {
+        if (ri < n_rows) {
+            typename Y::T* cell = y0 + (size_t)ri * y_stride;
+            *cell = Y::store(Y::load(*cell) + acc[ri]);
+        }
+    }
+}
+
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
@@ -2368,6 +2448,95 @@ __global__ void __launch_bounds__(128) m3tis_lora_add_b(
                 }
             }
         }
+    }
+}
+
+// Typed, strided sibling of `m3tis_lora_project_a`: x is [rows, x_stride >= K], A is [rank, K], and
+// each has its own element type (see `LoraElem`). Same reduction order, FP32 accumulation and mid.
+// Launch: grid(rank, (rows + 3) / 4, 1), block(128, 1, 1)
+__global__ void __launch_bounds__(128) m3tis_lora_project_a_ex(
+    const void* __restrict__ x,
+    const void* __restrict__ A,
+    float* __restrict__ mid,
+    int32_t rows,
+    int32_t K,
+    int32_t rank,
+    int32_t x_stride,
+    int32_t x_dtype,
+    int32_t factor_dtype
+) {
+    const int r = blockIdx.x;
+    const int row0 = blockIdx.y * 4;
+    if (r >= rank || row0 >= rows) return;
+    const int n_rows = min(4, rows - row0);
+    const int tid = threadIdx.x;
+    const size_t xs = (size_t)x_stride;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (x_dtype == 2) m3tis_lin::lora_project_rows_any<2>(factor_dtype, x, xs, A, r, K, row0, n_rows, tid, acc);
+    else if (x_dtype == 1) m3tis_lin::lora_project_rows_any<1>(factor_dtype, x, xs, A, r, K, row0, n_rows, tid, acc);
+    else m3tis_lin::lora_project_rows_any<0>(factor_dtype, x, xs, A, r, K, row0, n_rows, tid, acc);
+
+    __shared__ float sh[4][4];
+#pragma unroll
+    for (int ri = 0; ri < 4; ++ri) {
+        const float ws = m3tis_lin::warp_sum(acc[ri]);
+        if ((tid & 31) == 0) sh[ri][tid >> 5] = ws;
+    }
+    __syncthreads();
+
+    if (tid < n_rows) {
+        const float total = sh[tid][0] + sh[tid][1] + sh[tid][2] + sh[tid][3];
+        mid[(size_t)(row0 + tid) * (size_t)rank + (size_t)r] = total;
+    }
+}
+
+// Typed, strided sibling of `m3tis_lora_add_b`: y is [rows, y_stride >= N] and B_t is [rank, N].
+// Only the N columns at `y` are read or written, so a caller can offset `y` into one part of a
+// wider stacked row.
+// Launch: grid((N + 127) / 128, (rows + 3) / 4, 1), block(128, 1, 1)
+__global__ void __launch_bounds__(128) m3tis_lora_add_b_ex(
+    const float* __restrict__ mid,
+    const void* __restrict__ B_t,
+    void* __restrict__ y,
+    int32_t rows,
+    int32_t N,
+    int32_t rank,
+    int32_t y_stride,
+    int32_t y_dtype,
+    int32_t factor_dtype
+) {
+    const int n = blockIdx.x * 128 + threadIdx.x;
+    const int row0 = blockIdx.y * 4;
+    if (row0 >= rows) return;
+    const int n_rows = min(4, rows - row0);
+    const int tid = threadIdx.x;
+
+    __shared__ float sh_mid[4][128];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int r0 = 0; r0 < rank; r0 += 128) {
+        const int r_lim = min(128, rank - r0);
+#pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            sh_mid[ri][tid] = (ri < n_rows && tid < r_lim)
+                ? mid[(size_t)(row0 + ri) * (size_t)rank + (size_t)(r0 + tid)]
+                : 0.0f;
+        }
+        __syncthreads();
+        if (n < N) {
+            if (factor_dtype == 2) m3tis_lin::lora_accum_tile<2>(sh_mid, B_t, r0, r_lim, N, n, acc);
+            else if (factor_dtype == 1) m3tis_lin::lora_accum_tile<1>(sh_mid, B_t, r0, r_lim, N, n, acc);
+            else m3tis_lin::lora_accum_tile<0>(sh_mid, B_t, r0, r_lim, N, n, acc);
+        }
+        __syncthreads();
+    }
+
+    if (n < N) {
+        const size_t ys = (size_t)y_stride;
+        if (y_dtype == 2) m3tis_lin::lora_add_rows<2>(y, ys, row0, n_rows, n, acc);
+        else if (y_dtype == 1) m3tis_lin::lora_add_rows<1>(y, ys, row0, n_rows, n, acc);
+        else m3tis_lin::lora_add_rows<0>(y, ys, row0, n_rows, n, acc);
     }
 }
 

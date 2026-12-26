@@ -163,6 +163,7 @@ impl NemotronHEngine {
 
     pub fn load(ctx: &Arc<CudaContext>, ckpt_dir: &Path, opts: &LoadOptions) -> Result<Self> {
         opts.reject_weight_patch()?;
+        crate::engine::validate_lora_arch(crate::engine::ModelArch::NemotronH, opts)?;
         let t0 = Instant::now();
         let cfg = NemotronHConfig::from_ckpt_dir(ckpt_dir)?;
         let mut st = SafetensorsIndex::open_dir(ckpt_dir)?;
