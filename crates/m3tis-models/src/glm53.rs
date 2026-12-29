@@ -275,8 +275,8 @@ pub struct Glm53LoadOptions {
     /// Disable built-in/in-checkpoint drafter allocation (e.g. Flash-Next MTP) before model load.
     pub disable_drafter: bool,
     /// Optional PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`).
-    /// Fused into BF16 dense weights on GPU before packing, or run beside them where the base stays
-    /// in a format that cannot take a merge. Engines without LoRA support reject it.
+    /// Fused into BF16 dense weights on GPU before packing, or run beside a frozen base: native EXL3
+    /// weights and every Mistral 5 projection. Engines without LoRA support reject it.
     pub lora_dir: Option<PathBuf>,
     /// Optional SoloSpec self-speculative draft-only LoRA adapter directory (`adapter_config.json`
     /// + `adapter_model.safetensors`, applied unmerged during bidirectional draft passes only).

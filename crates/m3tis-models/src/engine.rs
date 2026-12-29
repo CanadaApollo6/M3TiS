@@ -1088,6 +1088,7 @@ pub fn validate_lora_arch(arch: ModelArch, opts: &LoadOptions) -> Result<(), Box
             | ModelArch::Qwen4Moe
             | ModelArch::Inkling2Loop
             | ModelArch::Inkling2
+            | ModelArch::Mistral5
     );
     if opts.lora_dir.is_some() && !supported {
         return Err(format!("the '{}' engine does not yet support --lora", arch.as_str()).into());
@@ -2162,28 +2163,26 @@ mod tests {
         let ctx = CudaContext::new(0).unwrap();
         let dir = crate::wsp_probe::tests::TempDir::new("lora_unsupported");
         let opts = LoadOptions { lora_dir: Some(dir.0.join("adapter")), ..LoadOptions::default() };
-        for arch in [
-            "glm5_next", "qwen3", "mimo_v2", "ernie5_5_moe", "muse_glimmer", "nemotron_h", "deepseek_v4", "mistral5",
-        ] {
-            if arch == "mistral5" {
-                fs::remove_file(dir.0.join("config.json")).unwrap();
-                fs::write(dir.0.join("params.json"),
-                    r#"{"hybrid_layer_pattern":[],"gdp":true,"wide_residual":true}"#).unwrap();
-            } else {
-                fs::write(dir.0.join("config.json"), format!(r#"{{"model_type":"{arch}"}}"#)).unwrap();
-            }
+        for arch in ["glm5_next", "qwen3", "mimo_v2", "ernie5_5_moe", "muse_glimmer", "nemotron_h", "deepseek_v4"] {
+            fs::write(dir.0.join("config.json"), format!(r#"{{"model_type":"{arch}"}}"#)).unwrap();
             let cpu = preflight_engine_cpu(&dir.0, Path::new(""), &opts).unwrap_err();
             let gpu = open_engine(&ctx, &dir.0, Path::new(""), &opts).err().unwrap();
             for error in [cpu, gpu] {
                 assert!(error.to_string().contains("does not yet support --lora"), "{arch}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn validate_lora_arch_accepts_only_engines_that_read_adapters() {
         use ModelArch::*;
-        for arch in [Qwen35Dense, Qwen35Moe, Qwen4Exp, Qwen4Moe, Inkling2Loop, Inkling2] {
+        let opts = LoadOptions { lora_dir: Some("adapter".into()), ..LoadOptions::default() };
+        for arch in [Qwen35Dense, Qwen35Moe, Qwen4Exp, Qwen4Moe, Inkling2Loop, Inkling2, Mistral5] {
             validate_lora_arch(arch, &opts).unwrap();
         }
-        for arch in [Glm5Next, Qwen3, MiMoV2, Ernie55, Mistral5, MuseGlimmer, NemotronH, DeepseekV4] {
-            assert!(validate_lora_arch(arch, &opts).is_err());
+        for arch in [Glm5Next, Qwen3, MiMoV2, Ernie55, MuseGlimmer, NemotronH, DeepseekV4] {
+            let err = validate_lora_arch(arch, &opts).unwrap_err().to_string();
+            assert!(err.contains("does not yet support --lora"), "{err}");
             validate_lora_arch(arch, &LoadOptions::default()).unwrap();
         }
     }

@@ -5,14 +5,19 @@
 //!   reference preset; ignores optional Blackwell `qscale_weight` MXFP8 metadata, KL ~0.011 vs simulated MXFP8)
 //! - `DenseMode::Q4` (4.5-bit affine `gs=64` via `LinearKernels::pack_bf16_to_q4`, ~3.55x VRAM reduction)
 //! - Small precision-sensitive matrices (`gate`, `indexer.*`, `w_decay`/`w_beta`, DSA `wk`/`wv`) stay BF16.
+//! - PEFT adapters attach after the load ([`Mistral5Weights::attach_adapter`]): LoRA runs beside the frozen
+//!   projections in both modes, and full overrides replace the small BF16 matrices.
 
 use super::config::{BlockSpec, FfnKind, Mistral5Config, Mistral5MtpConfig, MixerKind};
 use super::weight_cache;
 use crate::engine::LoadOptions;
-use crate::weight_cache::{is_cache_data_error, weight_cache_data_err};
+use crate::rt_lora::{RtLora, check_lora_shape};
+use crate::weight_cache::{PinnedUploader, is_cache_data_error, weight_cache_data_err};
 use m3tis_cuda::linear::{LinearKernels, Q4Weight};
 use m3tis_cuda::{CuDevicePtr, CudaContext, DeviceBuf, Stream};
+use m3tis_format::lora::{FullOverride, LoraPair, PeftLoraAdapter};
 use m3tis_format::safetensors::SafetensorsIndex;
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
@@ -75,6 +80,13 @@ impl DenseMode {
 pub enum DenseWeight {
     Bf16 { buf: DeviceBuf, n: usize, k: usize },
     Q4(Q4Weight),
+    /// `base` plus the unmerged LoRA of the projections stacked in it.
+    Lora {
+        base: Box<DenseWeight>,
+        parts: Vec<RtLora>,
+        /// FP32 `[rows, rank]` scratch, shared by every weight because one stream runs them all.
+        mid: Arc<DeviceBuf>,
+    },
 }
 
 impl DenseWeight {
@@ -83,6 +95,7 @@ impl DenseWeight {
         match self {
             Self::Bf16 { n, .. } => *n,
             Self::Q4(w) => w.n,
+            Self::Lora { base, .. } => base.n(),
         }
     }
 
@@ -91,17 +104,24 @@ impl DenseWeight {
         match self {
             Self::Bf16 { k, .. } => *k,
             Self::Q4(w) => w.k,
+            Self::Lora { base, .. } => base.k(),
         }
     }
 
+    /// Without the `mid` scratch, which other weights share.
     #[inline]
     pub fn vram_bytes(&self) -> usize {
         match self {
             Self::Bf16 { buf, .. } => buf.len(),
             Self::Q4(w) => w.vram_bytes(),
+            Self::Lora { base, parts, .. } => {
+                base.vram_bytes() + parts.iter().map(RtLora::vram_bytes).sum::<usize>()
+            }
         }
     }
 
+    /// `x` is BF16. `out` is FP32 if `out_f32`, else BF16, and must not overlap `x`.
+    #[allow(clippy::too_many_arguments)]
     pub fn project(
         &self,
         stream: &Stream,
@@ -129,25 +149,27 @@ impl DenseWeight {
             Self::Q4(w) => {
                 linear.linear_q4(stream, x, x_stride, w, out, out_stride, rows, out_f32)?
             }
+            Self::Lora { base, parts, mid } => {
+                base.project(stream, linear, x, x_stride, out, out_stride, rows, out_f32)?;
+                for p in parts {
+                    p.add_to(linear, stream, mid, x, x_stride, out, out_stride, rows, out_f32)?;
+                }
+            }
         }
         Ok(())
     }
 }
 
-pub enum HeadWeight {
-    Bf16 { buf: DeviceBuf, vocab: usize, dim: usize },
-    Q4(Q4Weight),
-}
+/// `[vocab, dim]` output projection with FP32 logits.
+pub struct HeadWeight(pub DenseWeight);
 
 impl HeadWeight {
     #[inline]
     pub fn vram_bytes(&self) -> usize {
-        match self {
-            Self::Bf16 { buf, .. } => buf.len(),
-            Self::Q4(w) => w.vram_bytes(),
-        }
+        self.0.vram_bytes()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn project(
         &self,
         stream: &Stream,
@@ -158,13 +180,8 @@ impl HeadWeight {
         dim: usize,
         vocab: usize,
     ) -> Result<()> {
-        match self {
-            Self::Bf16 { buf, .. } => {
-                linear.linear_bf16(stream, x, dim, buf.ptr(), out_f32, vocab, rows, vocab, dim, true)?
-            }
-            Self::Q4(w) => linear.linear_q4(stream, x, dim, w, out_f32, vocab, rows, true)?,
-        }
-        Ok(())
+        debug_assert_eq!((self.0.n(), self.0.k()), (vocab, dim));
+        self.0.project(stream, linear, x, dim, out_f32, vocab, rows, true)
     }
 }
 
@@ -283,9 +300,13 @@ pub enum MixerWeights {
 pub struct DenseFfnWeights {
     pub w1: DenseWeight, // [hidden_dim, dim]
     pub w2: DenseWeight, // [dim, hidden_dim]
+    /// Checkpoint tensor names of `w1` and `w2`.
+    pub names: [String; 2],
 }
 
 pub struct MoeWeights {
+    /// Checkpoint prefix of these tensors, such as `layers.2`.
+    pub prefix: String,
     pub shortcut_reader_logit: Option<DeviceBuf>, // [3] f32 (trunk only)
     pub shortcut_pre_norm: Option<DeviceBuf>,     // [dim] BF16 (trunk + Nano MTP; None on Flash MTP)
     pub gate: DeviceBuf,                          // [num_experts, dim] BF16
@@ -348,11 +369,237 @@ pub struct Mistral5Weights {
     pub head_q4: bool,
     pub prune_dense_exp: u8,
     pub source_content_digest: u64,
+    /// Content digest of the attached PEFT adapter.
+    pub adapter_digest: Option<u64>,
     pub dense_vram_bytes: usize,
     pub mtp_vram_bytes: usize,
 }
 
+/// What [`Mistral5Weights::attach_adapter`] added, counted in target modules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoraAttachStats {
+    /// LoRA pairs that run beside their frozen projection.
+    pub runtime: usize,
+    /// Whole BF16 matrices replaced.
+    pub full: usize,
+    pub max_rank: usize,
+    /// LoRA factors plus their shared scratch.
+    pub vram_bytes: usize,
+}
+
+/// A tensor that an adapter may target: its checkpoint name and `[n, k]` shape.
+pub(super) type Target = (String, [usize; 2]);
+
+/// The parts of an adapter, in the order of the targets they matched.
+pub(super) struct AdapterMatch<'a> {
+    /// For each dense weight, its pairs with the first output column of each.
+    pub(super) lora: Vec<Vec<(&'a LoraPair, usize)>>,
+    pub(super) full: Vec<Option<&'a FullOverride>>,
+    pub(super) max_rank: usize,
+}
+
+/// Opens a PEFT adapter whose content digest will cover every tensor read from it.
+pub fn open_adapter(dir: &Path) -> Result<PeftLoraAdapter> {
+    let mut adapter = PeftLoraAdapter::open(dir)?;
+    if adapter.fan_in_fan_out {
+        return Err("LoRA adapters with fan_in_fan_out=true are not supported".into());
+    }
+    adapter.enable_content_digest();
+    Ok(adapter)
+}
+
+/// Finds every module of `adapter` among the targets, or fails. `dense` lists the projections
+/// stacked in each dense weight, which take LoRA, and `full` the BF16 matrices that take a whole
+/// replacement.
+pub(super) fn match_adapter<'a>(
+    adapter: &'a PeftLoraAdapter,
+    dense: &[Vec<Target>],
+    full: &[Target],
+) -> Result<AdapterMatch<'a>> {
+    let mut used = HashSet::new();
+    let mut max_rank = 0;
+    let mut lora = Vec::with_capacity(dense.len());
+    for stack in dense {
+        let mut pairs = Vec::new();
+        let mut col_off = 0;
+        for (name, [n, k]) in stack {
+            if let Some(pair) = adapter.find_for_weight(name) {
+                check_lora_shape(pair, name, *n, *k)?;
+                if pair.rank == 0 {
+                    return Err(format!("LoRA for {name} has rank 0").into());
+                }
+                max_rank = max_rank.max(pair.rank);
+                used.insert(pair.module_key.clone());
+                pairs.push((pair, col_off));
+            }
+            col_off += n;
+        }
+        lora.push(pairs);
+    }
+    let mut overrides = Vec::with_capacity(full.len());
+    for (name, shape) in full {
+        let found = adapter.find_full_for_weight(name);
+        if let Some(ov) = found {
+            if ov.shape != shape {
+                let hint = if name.ends_with(".gate.weight") {
+                    ": one row per checkpoint expert, in checkpoint order, pruned experts included"
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "full override '{}' has shape {:?}, but {name} needs {shape:?}{hint}",
+                    ov.tensor, ov.shape
+                )
+                .into());
+            }
+            used.insert(ov.module_key.clone());
+        }
+        overrides.push(found);
+    }
+    let unmatched = adapter.unmatched_keys(&used);
+    if !unmatched.is_empty() {
+        return Err(format!(
+            "PEFT LoRA adapter {} had {} unmatched target module(s) (first: {:?}). Mistral 5 trunk layers \
+             take LoRA on GDP wq/wk/wv/wo_gate/wo, DSA wq/wo, FFN and shared-expert w1/w2, \
+             routed_expert_down_proj/up_proj and output, and full weights for gate, DSA wk/wv and \
+             GDP w_decay/w_beta",
+            adapter.dir.display(),
+            unmatched.len(),
+            &unmatched[..unmatched.len().min(6)]
+        )
+        .into());
+    }
+    Ok(AdapterMatch { lora, full: overrides, max_rank })
+}
+
 impl Mistral5Weights {
+    /// Adds a PEFT adapter to freshly loaded base weights. LoRA pairs run beside their frozen
+    /// projection, and full overrides replace BF16 matrices in place.
+    ///
+    /// Cold and warm weight-cache loads both end here, so the cache only ever holds base weights.
+    /// `max_rows` is the most rows one pass projects. The MTP drafter keeps its own weights, but it
+    /// shares `output`.
+    pub fn attach_adapter(
+        &mut self,
+        ctx: &Arc<CudaContext>,
+        stream: &Stream,
+        cfg: &Mistral5Config,
+        adapter: &PeftLoraAdapter,
+        max_rows: usize,
+    ) -> Result<LoraAttachStats> {
+        assert!(self.adapter_digest.is_none(), "Mistral 5 takes one adapter");
+        let d = cfg.dim;
+        let (mut dense, mut dense_targets) = (Vec::new(), Vec::new());
+        let (mut full, mut full_targets) = (Vec::new(), Vec::new());
+        for block in &mut self.blocks {
+            let slot = block.spec.mixer_slot;
+            let at = |name: &str, n: usize, k: usize| (format!("layers.{slot}.attention.{name}.weight"), [n, k]);
+            match &mut block.mixer {
+                MixerWeights::Gdp(g) => {
+                    let (nh, out) = (cfg.gdp_n_v_heads, cfg.gdp_out_dim());
+                    dense.push(&mut g.wqkv);
+                    dense_targets.push(vec![
+                        at("wq", cfg.gdp_q_dim(), d),
+                        at("wk", cfg.gdp_k_dim(), d),
+                        at("wv", cfg.gdp_v_dim(), d),
+                    ]);
+                    dense.extend([&mut g.wo_gate, &mut g.wo]);
+                    dense_targets.extend([vec![at("wo_gate", out, d)], vec![at("wo", d, out)]]);
+                    full.extend([g.w_decay_beta.ptr(), g.w_decay_beta.at(nh * d * 2)]);
+                    full_targets
+                        .extend([at("w_decay", nh, d), at("w_beta", nh * cfg.gdp_num_householder, d)]);
+                }
+                MixerWeights::Dsa(s) => {
+                    dense.extend([&mut s.wq, &mut s.wo]);
+                    dense_targets
+                        .extend([vec![at("wq", cfg.n_heads * 256, d)], vec![at("wo", d, cfg.n_heads * 256)]]);
+                    full.extend([s.wk.ptr(), s.wv.ptr()]);
+                    full_targets.extend([at("wk", 256, d), at("wv", 256, d)]);
+                }
+            }
+            match &mut block.ffn {
+                BlockFfnWeights::None => {}
+                BlockFfnWeights::Dense { ffn, .. } => {
+                    let [w1, w2] = ffn.names.clone();
+                    dense.extend([&mut ffn.w1, &mut ffn.w2]);
+                    dense_targets.extend([vec![(w1, [cfg.hidden_dim, d])], vec![(w2, [d, cfg.hidden_dim])]]);
+                }
+                BlockFfnWeights::Moe { moe, .. } => {
+                    let MoeWeights { prefix, gate, down_proj, up_proj, shared_w1, shared_w2, .. } = &mut **moe;
+                    let at = |name: &str, n: usize, k: usize| (format!("{prefix}.{name}.weight"), [n, k]);
+                    let (lat, shared_h) = (cfg.expert_latent_dim, cfg.expert_hidden_dim * cfg.num_shared_experts);
+                    dense.extend([down_proj, up_proj, shared_w1, shared_w2]);
+                    dense_targets.extend([
+                        vec![at("routed_expert_down_proj", lat, d)],
+                        vec![at("routed_expert_up_proj", d, lat)],
+                        vec![at("shared_experts.w1", shared_h, d)],
+                        vec![at("shared_experts.w2", d, shared_h)],
+                    ]);
+                    full.push(gate.ptr());
+                    full_targets.push(at("gate", cfg.num_experts, d));
+                }
+            }
+        }
+        dense.push(&mut self.head.0);
+        dense_targets.push(vec![("output.weight".to_owned(), [cfg.vocab_size, d])]);
+
+        // Nothing reaches the GPU before the whole adapter has matched.
+        let matched = match_adapter(adapter, &dense_targets, &full_targets)?;
+        let mut stats = LoraAttachStats { max_rank: matched.max_rank, ..Default::default() };
+        if matched.max_rank > 0 {
+            let mid = Arc::new(ctx.alloc_device(max_rows.max(1) * matched.max_rank * 4)?);
+            stats.vram_bytes = mid.len();
+            let mut uploader = PinnedUploader::new(ctx)?;
+            // Stands in for a base while it moves into its `Lora`.
+            let mut spare = DenseWeight::Bf16 { buf: ctx.alloc_device(4)?, n: 0, k: 0 };
+            for ((weight, targets), pairs) in dense.into_iter().zip(&dense_targets).zip(matched.lora) {
+                if pairs.is_empty() {
+                    continue;
+                }
+                let want = (targets.iter().map(|(_, [n, _])| n).sum::<usize>(), targets[0].1[1]);
+                if (weight.n(), weight.k()) != want {
+                    return Err(format!(
+                        "{} was loaded as [{}, {}], but its LoRA needs {want:?}: FFN rows were pruned",
+                        targets[0].0,
+                        weight.n(),
+                        weight.k()
+                    )
+                    .into());
+                }
+                let parts = pairs
+                    .into_iter()
+                    .map(|(pair, col_off)| RtLora::upload(ctx, stream, &mut uploader, adapter, pair, col_off))
+                    .collect::<Result<Vec<_>>>()?;
+                stats.runtime += parts.len();
+                stats.vram_bytes += parts.iter().map(RtLora::vram_bytes).sum::<usize>();
+                let base = Box::new(std::mem::replace(weight, spare));
+                spare = std::mem::replace(weight, DenseWeight::Lora { base, parts, mid: Arc::clone(&mid) });
+            }
+            uploader.sync(stream)?;
+        }
+        for (ptr, ov) in full.into_iter().zip(matched.full) {
+            let Some(ov) = ov else { continue };
+            let w = adapter.load_full_bf16(ov)?;
+            unsafe {
+                stream.htod_async(ptr, w.as_ptr() as *const u8, w.len() * 2)?;
+            }
+            stream.synchronize()?;
+            stats.full += 1;
+        }
+        self.dense_vram_bytes += stats.vram_bytes;
+        self.adapter_digest = Some(adapter.content_digest());
+        println!(
+            "[mistral5] PEFT LoRA: {} beside weights ({:.1} MiB), {} full overrides (rank={}, alpha={}) from {}",
+            stats.runtime,
+            stats.vram_bytes as f64 / (1024.0 * 1024.0),
+            stats.full,
+            adapter.default_rank,
+            adapter.default_alpha,
+            adapter.dir.display(),
+        );
+        Ok(stats)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         ctx: &Arc<CudaContext>,
@@ -514,6 +761,7 @@ impl Mistral5Weights {
             head_q4,
             prune_dense_exp,
             source_content_digest: digest,
+            adapter_digest: None,
             dense_vram_bytes,
             mtp_vram_bytes,
         })
@@ -897,6 +1145,7 @@ impl SchemaLoader<'_, '_, '_> {
             d,
         )?;
         Ok(MoeWeights {
+            prefix: prefix.to_owned(),
             shortcut_reader_logit,
             shortcut_pre_norm,
             gate: self.bf16(&format!("{prefix}.gate.weight"), &[cfg.num_experts, d])?,
@@ -954,7 +1203,7 @@ impl SchemaLoader<'_, '_, '_> {
                     BlockFfnWeights::Dense {
                         norm,
                         conn,
-                        ffn: DenseFfnWeights { w1, w2 },
+                        ffn: DenseFfnWeights { w1, w2, names: [w1_key, w2_key] },
                     }
                 }
                 FfnKind::Moe {
@@ -1033,14 +1282,10 @@ impl SchemaLoader<'_, '_, '_> {
                 },
             )?;
             self.resident_bytes += w.vram_bytes();
-            HeadWeight::Q4(w)
+            HeadWeight(DenseWeight::Q4(w))
         } else {
             let buf = self.bf16("output.weight", &[cfg.vocab_size, d])?;
-            HeadWeight::Bf16 {
-                buf,
-                vocab: cfg.vocab_size,
-                dim: d,
-            }
+            HeadWeight(DenseWeight::Bf16 { buf, n: cfg.vocab_size, k: d })
         };
 
         let dense_vram_bytes = self.resident_bytes;
@@ -1099,7 +1344,7 @@ impl SchemaLoader<'_, '_, '_> {
                     format!("{p}.feed_forward.w2.weight")
                 };
                 let (w1, w2) = self.load_pruned_ffn_pair(&w1_key, &w2_key, cfg.hidden_dim, d)?;
-                (None, Some(DenseFfnWeights { w1, w2 }))
+                (None, Some(DenseFfnWeights { w1, w2, names: [w1_key, w2_key] }))
             };
             layers.push(MtpLayerWeights {
                 attn_norm,

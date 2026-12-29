@@ -75,6 +75,20 @@ impl DecodeGraphs {
         }
     }
 
+    /// What `M3TIS_MISTRAL5_CUDA_GRAPHS=0` gives, without touching the process environment.
+    #[cfg(test)]
+    pub(super) fn disabled() -> Self {
+        Self { blocks: None }
+    }
+
+    /// Captured graphs, over every row count and block.
+    #[cfg(test)]
+    pub(super) fn captured(&self) -> usize {
+        self.blocks.iter().flatten().flatten().map(|b| {
+            [&b.router, &b.mixer, &b.moe_tail, &b.dense_ffn].into_iter().filter(|g| g.is_some()).count()
+        }).sum()
+    }
+
     pub(super) fn block(&mut self, rows: usize, block_idx: usize) -> Option<&mut BlockGraphs> {
         if rows == 0 || rows > MTP_MAX_VERIFY {
             return None;

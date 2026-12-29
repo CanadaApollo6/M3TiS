@@ -22,6 +22,7 @@ pub mod prefix_disk;
 pub mod qwen35_moe;
 pub mod qwen4_exp;
 pub mod reflex;
+pub(crate) mod rt_lora;
 pub mod vision;
 pub mod weight_cache;
 pub mod weight_patch;

@@ -28,6 +28,7 @@ use crate::prefix_disk::{
     write_u64_le, write_u8, DiskEngineKind, DiskPrefixMeta, DiskPrefixStore, PayloadReader,
     MAX_DISK_BLOB_BYTES,
 };
+use crate::rt_lora::{check_lora_shape, RtLora};
 use crate::vision::qwen3_vl::compute_qwen3_mrope_positions;
 use crate::vision::{
     bf16_to_f32, detect_vision_spec, encode_images_on_demand, validate_vision_span_keys,
@@ -51,7 +52,7 @@ use m3tis_cuda::exl3::{
     Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, Exl3PrefillScratch, InputDType, MoePart,
 };
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, M1F_MAX_PROJ};
-use m3tis_cuda::linear::{LinearKernels, LoraDtype, LoraFactors, LoraRows, Q3Weight, Q4Weight};
+use m3tis_cuda::linear::{LinearKernels, Q3Weight, Q4Weight};
 use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer, TieredKvSnapshot};
 use m3tis_cuda::{
@@ -61,7 +62,7 @@ use m3tis_format::ark_gdn::ArkGdnAdapter;
 use m3tis_format::exl3_ref::{f16_to_f32, f32_to_bf16};
 use m3tis_format::image::DecodedImage;
 use m3tis_format::json::{parse_json, JsonVal};
-use m3tis_format::lora::{LoraPair, PeftLoraAdapter};
+use m3tis_format::lora::PeftLoraAdapter;
 use m3tis_format::safetensors::{fast_digest_bytes, SafetensorsIndex};
 use m3tis_format::PackCatalog;
 use std::collections::{HashMap, HashSet};
@@ -359,47 +360,6 @@ enum DenseWeight {
     Lora { base: Box<DenseWeight>, parts: Vec<RtLora> },
 }
 
-/// One projection's unmerged LoRA factors.
-struct RtLora {
-    a: DeviceBuf,   // [rank, k] BF16
-    b_t: DeviceBuf, // [rank, n] BF16, scaled by alpha / rank and transposed
-    rank: usize,
-    k: usize,
-    n: usize,
-    /// First column of this projection in the output row, which may hold several projections.
-    col_off: usize,
-}
-
-impl RtLora {
-    fn upload(
-        ctx: &Arc<CudaContext>,
-        stream: &Stream,
-        uploader: &mut PinnedUploader,
-        adapter: &PeftLoraAdapter,
-        pair: &LoraPair,
-        col_off: usize,
-    ) -> Result<Self, Box<dyn Error>> {
-        let (rank, k, n) = (pair.rank, pair.in_features, pair.out_features);
-        let (a, b) = adapter.read_ab_f32(pair)?;
-        let a: Vec<u16> = a.into_iter().map(f32_to_bf16).collect();
-        let mut b_t = vec![0u16; rank * n];
-        for (col, row) in b.chunks_exact(rank).enumerate() {
-            for (r, &v) in row.iter().enumerate() {
-                b_t[r * n + col] = f32_to_bf16(v * pair.scale);
-            }
-        }
-        let mut upload = |v: &[u16]| {
-            let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
-            uploader.upload_bytes(ctx, stream, bytes)
-        };
-        Ok(Self { a: upload(&a)?, b_t: upload(&b_t)?, rank, k, n, col_off })
-    }
-
-    fn vram_bytes(&self) -> usize {
-        self.a.len() + self.b_t.len()
-    }
-}
-
 /// What a [`DenseWeight`] may need besides [`LinearKernels`].
 #[derive(Clone, Copy, Default)]
 struct DenseCtx<'a> {
@@ -550,24 +510,8 @@ impl DenseWeight {
             DenseWeight::Lora { base, parts } => {
                 base.forward(lin, cx, stream, x_ptr, x_stride, out_ptr, out_stride, rows, out_f32)?;
                 let mid = cx.lora_mid.ok_or("LoRA scratch missing for DenseWeight::Lora")?;
-                let dtype = if out_f32 { LoraDtype::F32 } else { LoraDtype::Bf16 };
                 for p in parts {
-                    let factors = LoraFactors {
-                        a: p.a.ptr(), b_t: p.b_t.ptr(), dtype: LoraDtype::Bf16, rank: p.rank, k: p.k, n: p.n,
-                    };
-                    // Rows are independent, so splitting them to fit the scratch changes no bits.
-                    let max_rows = mid.len() / (4 * p.rank);
-                    for row0 in (0..rows).step_by(max_rows) {
-                        let x = LoraRows {
-                            ptr: x_ptr + (row0 * x_stride * 2) as u64, stride: x_stride, dtype: LoraDtype::Bf16,
-                        };
-                        let y = LoraRows {
-                            ptr: out_ptr + ((row0 * out_stride + p.col_off) * dtype.bytes()) as u64,
-                            stride: out_stride,
-                            dtype,
-                        };
-                        lin.lora_add_inplace_ex(stream, x, factors, mid.ptr(), y, max_rows.min(rows - row0))?;
-                    }
+                    p.add_to(lin, stream, mid, x_ptr, x_stride, out_ptr, out_stride, rows, out_f32)?;
                 }
             }
         }
@@ -3532,17 +3476,6 @@ fn save_qwen_dense_to_cache(
     }
     writer.write_raw_buf(stream, "final_norm", final_norm)?;
     lm_head.write_to_cache(writer, stream, "lm_head")?;
-    Ok(())
-}
-
-fn check_lora_shape(pair: &LoraPair, base_name: &str, n: usize, k: usize) -> Result<(), Box<dyn Error>> {
-    if (pair.out_features, pair.in_features) != (n, k) {
-        return Err(format!(
-            "LoRA shape mismatch for {base_name}: adapter=({}, {}), base=({n}, {k})",
-            pair.out_features, pair.in_features
-        )
-        .into());
-    }
     Ok(())
 }
 
@@ -15087,6 +15020,7 @@ fn splice_vision_embeds_f32(
 mod tests {
     use super::*;
     use m3tis_cache::cpu_mul1::Policy;
+    use m3tis_cuda::linear::{LoraDtype, LoraFactors, LoraRows};
     use std::collections::BTreeMap;
 
     #[test]

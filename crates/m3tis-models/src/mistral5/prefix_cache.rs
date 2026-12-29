@@ -36,6 +36,36 @@ pub(super) struct PrefixCache {
     disk: Option<DiskPrefixStore>,
 }
 
+/// Everything a saved prefix depends on. Loads without an adapter keep the fingerprint they had
+/// before adapters existed.
+fn fingerprint(
+    params_raw: &[u8],
+    source_content_digest: u64,
+    pack_id: u64,
+    mask_hash: u64,
+    settings: [u8; 4],
+    vision_tag: Option<&str>,
+    adapter_digest: Option<u64>,
+) -> u64 {
+    let mut h = StreamingHasher::new();
+    h.update(b"mistral5_pfx_v1");
+    h.update(&crate::prefix_disk::fnv1a_u64(params_raw).to_le_bytes());
+    h.update(&source_content_digest.to_le_bytes());
+    h.update(&pack_id.to_le_bytes());
+    if mask_hash != 0 {
+        h.update(&mask_hash.to_le_bytes());
+    }
+    h.update(&settings);
+    if let Some(tag) = vision_tag {
+        h.update(tag.as_bytes());
+    }
+    if let Some(digest) = adapter_digest {
+        h.update(b"peft_lora");
+        h.update(&digest.to_le_bytes());
+    }
+    h.finish()
+}
+
 impl PrefixCache {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -53,25 +83,22 @@ impl PrefixCache {
             let cap = max_bytes_from_gib(opts.prefix_cache_max_gib)?;
             let open = || {
                 let pack_id = digest_pack_identity(pack, pool.pack_fd(), meta, &pool.catalog)?;
-                let mut h = StreamingHasher::new();
-                h.update(b"mistral5_pfx_v1");
-                h.update(&crate::prefix_disk::fnv1a_u64(params_raw).to_le_bytes());
-                h.update(&weights.source_content_digest.to_le_bytes());
-                h.update(&pack_id.to_le_bytes());
-                let mask_hash = pool.catalog.pruned_mask_hash();
-                if mask_hash != 0 {
-                    h.update(&mask_hash.to_le_bytes());
-                }
-                h.update(&[
+                let settings = [
                     weights.dense_mode as u8,
                     u8::from(weights.head_q4),
                     u8::from(weights.mtp.is_some()),
                     weights.prune_dense_exp,
-                ]);
-                if let Some(vis) = vision {
-                    h.update(vis.fingerprint_tag().as_bytes());
-                }
-                DiskPrefixStore::open(dir.clone(), DiskEngineKind::Mistral5, h.finish(), cap)
+                ];
+                let digest = fingerprint(
+                    params_raw,
+                    weights.source_content_digest,
+                    pack_id,
+                    pool.catalog.pruned_mask_hash(),
+                    settings,
+                    vision.map(VisionSpec::fingerprint_tag).as_deref(),
+                    weights.adapter_digest,
+                );
+                DiskPrefixStore::open(dir.clone(), DiskEngineKind::Mistral5, digest, cap)
             };
             match open() {
                 Ok(store) => Some(store),
@@ -394,5 +421,39 @@ impl Snapshot {
             layout,
             payload,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mistral5_prefix_fingerprint_separates_adapters_and_keeps_the_old_one() {
+        let (params, source, pack) = (b"{\"dim\": 256}".as_slice(), 0x1122_3344_5566_7788u64, 0x99aau64);
+        let settings = [1u8, 0, 1, 112];
+        for (mask, vision) in [(0, None), (7, None), (0, Some("pixtral")), (7, Some("pixtral"))] {
+            let print = |adapter| fingerprint(params, source, pack, mask, settings, vision, adapter);
+            // The bytes hashed before adapters existed. Changing them orphans every saved prefix.
+            let mut old = b"mistral5_pfx_v1".to_vec();
+            old.extend(crate::prefix_disk::fnv1a_u64(params).to_le_bytes());
+            old.extend(source.to_le_bytes());
+            old.extend(pack.to_le_bytes());
+            if mask != 0 {
+                old.extend(mask.to_le_bytes());
+            }
+            old.extend(settings);
+            old.extend(vision.unwrap_or("").as_bytes());
+            let mut h = StreamingHasher::new();
+            h.update(&old);
+            assert_eq!(print(None), h.finish());
+
+            // An adapter always counts, even with a digest of zero.
+            let all = [print(None), print(Some(0)), print(Some(1)), print(Some(2))];
+            for (i, a) in all.iter().enumerate() {
+                assert!(all[..i].iter().all(|b| a != b), "{all:x?}");
+            }
+            assert_eq!(print(Some(1)), all[2]);
+        }
     }
 }

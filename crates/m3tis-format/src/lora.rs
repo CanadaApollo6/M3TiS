@@ -648,6 +648,89 @@ mod tests {
         }
     }
 
+    /// Mistral 5 checkpoints name layers `layers.N.*`, with no `model.` prefix.
+    #[test]
+    fn mistral5_native_names_resolve_for_pairs_and_overrides() {
+        let pairs = [
+            "layers.0.attention.wq",
+            "layers.0.attention.wo_gate",
+            "layers.0.attention.wo",
+            "layers.1.ffn.ffn.w1",
+            "layers.2.routed_expert_down_proj",
+            "layers.2.shared_experts.w1",
+            "output",
+        ];
+        let full = [
+            "layers.2.gate",
+            "layers.2.attention.wk",
+            "layers.2.attention.wv",
+            "layers.0.attention.w_decay",
+            "layers.0.attention.w_beta",
+        ];
+        let forms: [(&str, [&str; 2], &str); 3] = [
+            ("", ["lora_A.weight", "lora_B.weight"], "weight"),
+            ("base_model.model.", ["lora_A.weight", "lora_B.weight"], "modules_to_save.weight"),
+            ("base_model.model.", ["lora_A.default.weight", "lora_B.default.weight"], "modules_to_save.default.weight"),
+        ];
+        for (i, (prefix, ab, full_suffix)) in forms.into_iter().enumerate() {
+            let mut names = Vec::new();
+            for m in pairs {
+                names.extend(ab.map(|s| (format!("{prefix}{m}.{s}"), f32s(&[1.0, 2.0, 3.0, 4.0]))));
+            }
+            for (j, m) in full.iter().enumerate() {
+                names.push((format!("{prefix}{m}.{full_suffix}"), f32s(&[j as f32, 0.0, 0.0, 1.0])));
+            }
+            let tensors: Vec<(&str, &str, &[usize], Vec<u8>)> =
+                names.iter().map(|(n, b)| (n.as_str(), "F32", &[2usize, 2][..], b.clone())).collect();
+            let dir = TempAdapter::new(&format!("m5_{i}"), &tensors);
+            let adapter = dir.open().unwrap();
+            assert_eq!((adapter.len(), adapter.full_len()), (pairs.len(), full.len()), "{prefix}");
+
+            let mut used = HashSet::new();
+            for m in pairs {
+                let name = format!("{m}.weight");
+                let pair = adapter.find_for_weight(&name).unwrap_or_else(|| panic!("{prefix}: {name}"));
+                assert_eq!((pair.rank, pair.scale), (2, 2.0));
+                assert!(adapter.find_full_for_weight(&name).is_none());
+                assert!(used.insert(pair.module_key.clone()), "{name} shares a module");
+            }
+            for (j, m) in full.iter().enumerate() {
+                let name = format!("{m}.weight");
+                let ov = adapter.find_full_for_weight(&name).unwrap_or_else(|| panic!("{prefix}: {name}"));
+                let first = crate::exl3_ref::f32_to_bf16(j as f32);
+                assert_eq!(adapter.load_full_bf16(ov).unwrap(), [first, 0, 0, 0x3f80], "{name}");
+                assert!(adapter.find_for_weight(&name).is_none());
+                assert!(used.insert(ov.module_key.clone()), "{name} shares a module");
+            }
+            assert!(adapter.unmatched_keys(&used).is_empty());
+
+            // Close names, other layers, the MTP drafter and HF-style prefixes stay apart.
+            for other in [
+                "layers.1.attention.wq.weight",
+                "layers.0.attention.wk.weight",
+                "layers.2.attention.wq.weight",
+                "layers.20.gate.weight",
+                "layers.2.attention.indexer.wk.weight",
+                "layers.2.shared_experts.w2.weight",
+                "mtp_layers.2.gate.weight",
+                "mtp_layers.0.attention.wq.weight",
+                "model.layers.2.gate.weight",
+                "model.layers.0.attention.wq.weight",
+            ] {
+                assert!(adapter.find_for_weight(other).is_none(), "{prefix}: {other}");
+                assert!(adapter.find_full_for_weight(other).is_none(), "{prefix}: {other}");
+            }
+        }
+
+        // `gate.modules_to_save.weight` and `gate.weight` are one module here too.
+        let dup = TempAdapter::new("m5_dup", &[
+            ("base_model.model.layers.2.gate.weight", "F32", &[1, 1], f32s(&[1.0])),
+            ("base_model.model.layers.2.gate.modules_to_save.weight", "F32", &[1, 1], f32s(&[2.0])),
+        ]);
+        let err = dup.open().err().expect("duplicate override opened").to_string();
+        assert!(err.contains("both target module 'layers.2.gate'"), "{err}");
+    }
+
     #[test]
     fn rejects_mismatched_tensor_byte_length() {
         let dir_full = TempAdapter::new(

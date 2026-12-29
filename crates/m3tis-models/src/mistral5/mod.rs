@@ -8,6 +8,7 @@
 //! - Sequential 1-layer `depth=3` MoE MTP speculative decoding with exact O(1) GDP snapshot rollback & DICE coupling
 //! - Lazy 0-MiB-idle 30L Pixtral vision encoder (`VisionSpec::Pixtral`)
 //! - RAM + `M3TISPFX` v2 persistent NVMe disk prefix cache + `M3TISWGT` v1 dense weight cache
+//! - PEFT LoRA beside BF16 or Q4 projections, plus full router, DSA `wk`/`wv` and GDP decay overrides
 
 pub mod config;
 mod cpu_mxfp4;
@@ -132,12 +133,13 @@ impl Mistral5Engine {
     ) -> Result<Self> {
         opts.reject_weight_patch()?;
         crate::engine::validate_lora_arch(crate::engine::ModelArch::Mistral5, opts)?;
+        let prune_dense_exp = if opts.lora_dir.is_some() { 0 } else { weights::select_prune_dense_exp() };
         Self::load_inner(
             ctx,
             ckpt_dir,
             pack_path,
             opts,
-            weights::select_prune_dense_exp(),
+            prune_dense_exp,
         )
     }
 
@@ -160,6 +162,9 @@ impl Mistral5Engine {
         setting: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
         let start = Instant::now();
+        let adapter = opts.lora_dir.as_deref().map(weights::open_adapter).transpose()?;
+        // Pruning drops and renumbers FFN neurons, but a LoRA is trained against the full matrices.
+        let prune_dense_exp = if adapter.is_some() { 0 } else { prune_dense_exp };
         // Each switch restores the previous path. None of them changes GPU output bits.
         let on = |key: &str| setting(key).as_deref() != Some("0");
         let early_router = on("M3TIS_M5_EARLY_ROUTER");
@@ -216,7 +221,7 @@ impl Mistral5Engine {
         let dice = DiceOpsKernels::load(ctx)?;
 
         let (before_dense, _) = ctx.mem_info()?;
-        let weights = Mistral5Weights::load(
+        let mut weights = Mistral5Weights::load(
             ctx,
             &stream,
             &linear,
@@ -227,6 +232,14 @@ impl Mistral5Engine {
             load_mtp,
             prune_dense_exp,
         )?;
+        let max_ctx = opts.max_ctx.min(cfg.max_position_embeddings);
+        let chunk_rows = opts
+            .max_chunk_rows
+            .clamp(MTP_MAX_VERIFY, PREFILL_CHUNK_MAX)
+            .min(max_ctx);
+        if let Some(adapter) = &adapter {
+            weights.attach_adapter(ctx, &stream, &cfg, adapter, chunk_rows)?;
+        }
         // Mask REAP-pruned experts in device router_biases AFTER `Mistral5Weights::load` returns so
         // the shared `M3TISWGT` dense weight cache is never mutated for unpruned runs.
         if catalog.has_pruned() {
@@ -234,13 +247,8 @@ impl Mistral5Engine {
         }
         let (before_state, _) = ctx.mem_info()?;
 
-        let max_ctx = opts.max_ctx.min(cfg.max_position_embeddings);
         let state = Mistral5State::new(ctx, &stream, &cfg, max_ctx, weights.mtp.is_some())?;
 
-        let chunk_rows = opts
-            .max_chunk_rows
-            .clamp(MTP_MAX_VERIFY, PREFILL_CHUNK_MAX)
-            .min(max_ctx);
         let prefill_batch = opts.prefill_batch.min(max_ctx).max(chunk_rows);
         let scratch = Scratch::new(ctx, &cfg, max_ctx, chunk_rows)?;
         let route_io = RouteIo::new(ctx, chunk_rows, cfg.num_experts_per_tok, catalog.layers)?;
@@ -461,21 +469,35 @@ impl Mistral5Engine {
         Ok(ids[0])
     }
 
+    /// Prefills `tokens` from an empty context and returns the last position's `[vocab]` logits.
+    pub fn prefill_logits(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err("Mistral 5 prompt cannot be empty".into());
+        }
+        self.state.reset(&self.stream)?;
+        self.forward_prefill(tokens, &[])?;
+        self.read_last_logits()
+    }
+
+    fn read_last_logits(&self) -> Result<Vec<f32>> {
+        let mut logits = vec![0f32; self.cfg.vocab_size];
+        unsafe {
+            self.stream.dtoh_async(
+                logits.as_mut_ptr() as *mut u8,
+                self.state.last_logits.ptr(),
+                logits.len() * 4,
+            )?;
+        }
+        self.stream.synchronize()?;
+        Ok(logits)
+    }
+
     /// Dump top-5 FP32 logits from `state.last_logits` when `M3TIS_MISTRAL5_TRACE_LOGITS=1` (for parity testing).
     fn maybe_trace_logits(&self, tag: &str) -> Result<()> {
         if std::env::var("M3TIS_MISTRAL5_TRACE_LOGITS").as_deref() != Ok("1") {
             return Ok(());
         }
-        let v = self.cfg.vocab_size;
-        let mut logits = vec![0f32; v];
-        unsafe {
-            self.stream.dtoh_async(
-                logits.as_mut_ptr() as *mut u8,
-                self.state.last_logits.ptr(),
-                v * 4,
-            )?;
-        }
-        self.stream.synchronize()?;
+        let logits = self.read_last_logits()?;
         let mut top: Vec<(usize, f32)> = logits
             .iter()
             .copied()
@@ -1313,6 +1335,8 @@ mod tests {
     use std::io::Write;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    mod lora;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
