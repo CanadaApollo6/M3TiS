@@ -16,7 +16,7 @@ use m3tis_cuda::dice::{dice_sample_host_f32, DiceOpsKernels};
 use m3tis_cuda::exl3::{Codebook, Exl3MoeKernels, Exl3MoeScratch, InputDType, MoePart};
 use m3tis_cuda::exl3_dense::{Exl3DenseKernels, Exl3DenseScratch, Exl3Weight, SmallProjections};
 use m3tis_cuda::linear::LinearKernels;
-use m3tis_cuda::qwen4_exp_ops::{Projection, Qwen4ExpOps};
+use m3tis_cuda::qwen4_exp_ops::{Projection, Q4PrefillKv, Qwen4ExpOps};
 use m3tis_cuda::qwen35_ops::{GdnCommitLayerDesc, Qwen35Ops};
 use m3tis_cuda::sparse_kv_pool::{KV_DOORBELL_MAX_MISSES, PagedKvF16View};
 use m3tis_cuda::tiered_kv::{ColdKvFormat, TieredKvConfig, TieredKvKernels, TieredKvLayer};
@@ -150,6 +150,7 @@ const CHUNK: usize = 64;
 const MIXER_ROWS: usize = 256;
 pub const PREFILL_BATCH: usize = 8192;
 const DENSE_LIMIT: usize = 2051;
+const VRAM_HEADROOM: usize = (1536 + 128) << 20;
 const KV_BLOCK_TOKENS: usize = 4;
 const KV_BLOCK_BYTES: usize = 8192;
 const KV_TOP_K: usize = 512;
@@ -1833,8 +1834,7 @@ impl Qwen4ExpModel {
                     // Dense weights, CUDA modules, operator scratch and KV already exist. Leave
                     // 1.5 GiB for the desktop plus the activation tiles, scales and slot tables.
                     let batch = opts.prefill_batch.clamp(CHUNK, PREFILL_BATCH).min(opts.max_ctx);
-                    let headroom = (1536 + 128) << 20;
-                    let available = free.saturating_sub(headroom + batch * ((dims.hd + dims.d) * 4 + 136));
+                    let available = free.saturating_sub(VRAM_HEADROOM + batch * ((dims.hd + dims.d) * 4 + 136));
                     // Per expert: scale bytes plus pointers. Budget against the smaller trellis.
                     let gib = available as f64 / (1u64 << 30) as f64 / 1.013;
                     if gib < 2.0 {
@@ -2768,6 +2768,7 @@ impl Device {
         st: &mut MixerState,
         r: usize,
         pos: usize,
+        expanded: Option<&mut Q4PrefillKv<'_>>,
     ) -> Result<Temporary> {
         let dims = self.dims;
         match (m, st) {
@@ -3004,6 +3005,11 @@ impl Device {
                         let scratch = self.temp(self.q.q4_flash_scratch_bytes_for(r))?;
                         self.q.q4_flash_decode_tiered(&self.s, q.ptr(), qg.ptr(), view, out.ptr(),
                             blocks, scratch.ptr(), r, pos, self.decode_position)?;
+                    } else if let Some(history) = expanded
+                        && r >= 16 && view.cold_fmt == ColdKvFormat::WhtQ4
+                    {
+                        self.op.sparse_prefill_tc_expanded(&self.s, q.ptr(), qg.ptr(), view,
+                            out.ptr(), blocks, r, pos, history)?;
                     } else if r >= 16 && attn_tc() {
                         self.op.sparse_prefill_tc_tiered(&self.s, q.ptr(), qg.ptr(), view, out.ptr(),
                             blocks, r, pos, self.decode_position)?;
@@ -3345,7 +3351,7 @@ impl Device {
 
     fn mlp_input(&self, x: &DeviceBuf, layer: &Layer, state: &mut MixerState, pos: usize, r: usize)
         -> Result<(Temporary, Temporary)> {
-        self.mlp_input_after_layer(x, layer, usize::MAX, 0, state, pos, r, None, None)
+        self.mlp_input_after_layer(x, layer, usize::MAX, 0, state, pos, r, None, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3359,7 +3365,7 @@ impl Device {
         pos: usize,
         r: usize,
     ) -> Result<(Temporary, Temporary)> {
-        self.mlp_input_after_layer(x, layer, layer_idx, tap_row_offset, state, pos, r, None, None)
+        self.mlp_input_after_layer(x, layer, layer_idx, tap_row_offset, state, pos, r, None, None, None)
     }
 
     /// `pending` carries the previous layer's MLP `apply` into this layer's first HC site,
@@ -3377,10 +3383,11 @@ impl Device {
         r: usize,
         pending: Option<(CuDevicePtr, CuDevicePtr)>,
         shared: Option<(CuDevicePtr, CuDevicePtr)>,
+        expanded: Option<&mut Q4PrefillKv<'_>>,
     ) -> Result<(Temporary, Temporary)> {
         let (mixed, post) = self.mix_after(x, &layer.attn_site, r, pending, shared)?;
         self.maybe_capture_attn_tap(layer_idx, mixed.ptr(), tap_row_offset, r)?;
-        let out = self.mixer(&mixed, &layer.mixer, state, r, pos)?;
+        let out = self.mixer(&mixed, &layer.mixer, state, r, pos, expanded)?;
         let post = post.unwrap();
         let (mixed, next) = self.mix_after(x, &layer.mlp_site, r, Some((post.ptr(), out.ptr())), None)?;
         Ok((mixed, next.unwrap()))
@@ -3837,7 +3844,8 @@ impl Qwen4ExpModel {
     #[allow(clippy::too_many_arguments)]
     fn prefill_layer(&mut self, st: &mut Qwen4ExpState, streams: &[DeviceBuf],
                      workspace: &[PrefillTile], all_picks: &DeviceBuf, layer: usize, ngram_rows: &mut NgramRows, plan: Option<&m3tis_cache::LayerPrefetchPlan>,
-                     carry: &mut [Option<Deferred>], d_mrope: Option<&DeviceBuf>) -> Result<()> {
+                     carry: &mut [Option<Deferred>], d_mrope: Option<&DeviceBuf>, kv_storage: Option<&DeviceBuf>) -> Result<()> {
+        let mut expanded = kv_storage.map(Q4PrefillKv::new);
         let mut packed = None;
         let mut uploaded = None;
         if layer == 1 {
@@ -3879,7 +3887,7 @@ impl Qwen4ExpModel {
                     d_mrope.map_or(0, |mr| mr.at(tile.start * 3 * 4)),
                 );
                 d.mlp_input_after_layer(x, l, layer, tile.start, &mut st.mixers[layer], st.position + tile.start, rows,
-                    pending.as_ref().map(|p| (tile.post.ptr(), p.sub)), None)?
+                    pending.as_ref().map(|p| (tile.post.ptr(), p.sub)), None, expanded.as_mut())?
             };
             st.mixers[layer].commit_trunk_kv(d, st.kv_session.as_deref().copied(), st.position + tile.start, rows)?;
             drop(pending);
@@ -4108,13 +4116,30 @@ impl Qwen4ExpModel {
         }
         let all_picks = self.dev.temp(tokens.len() * self.dev.dims.top_k * 4)?;
         let mut carry: Vec<Option<Deferred>> = workspace.iter().map(|_| None).collect();
+        // Amortize Q4 expansion over a large batch. Reuse one allocation across
+        // layers, without taking space reserved for the desktop and activations.
+        let end = st.position + tokens.len();
+        let bytes = end * Q4PrefillKv::TOKEN_BYTES;
+        let kv_storage = if tokens.len() >= 2048 && end > DENSE_LIMIT
+            && self.dev.dims.attn_heads == 16 && self.dev.decode_position == 0 && attn_tc()
+            && self.dev.kv_pool.is_none() && self.dev.ddr5_kv.is_none()
+            && st.first_kv().and_then(TieredKvLayer::f16_view).is_some_and(|v| v.cold_fmt == ColdKvFormat::WhtQ4)
+            && self.dev.ctx.mem_info()?.0 >= VRAM_HEADROOM + bytes
+        {
+            match self.dev.ctx.alloc_device(bytes) {
+                Ok(buf) => Some(buf),
+                Err(e) if e.code == 2 => None, // CUDA_ERROR_OUT_OF_MEMORY: use tiered attention.
+                Err(e) => return Err(e.into()),
+            }
+        } else { None };
         let plan = if tokens.len() >= 2048 {
             self.moe.pool.start_layer_prefetch(self.layers.len())
         } else { None };
         let result = (|| -> Result<()> {
             if let Some(plan) = &plan { self.moe.pool.accept_prefetched_layer(plan, 0)?; }
             for i in 0..self.layers.len() {
-                self.prefill_layer(st, &streams, &workspace, &all_picks, i, &mut ngram_rows, plan.as_ref(), &mut carry, d_mrope.as_ref())?;
+                self.prefill_layer(st, &streams, &workspace, &all_picks, i, &mut ngram_rows, plan.as_ref(),
+                    &mut carry, d_mrope.as_ref(), kv_storage.as_ref())?;
                 self.moe.pool.mark_compute_done(&self.dev.s)?;
             }
             Ok(())

@@ -515,6 +515,7 @@ fn unit4_isolated_attention() -> Result<()> {
                 &mut state.mixers[layer],
                 CHUNK,
                 start,
+                None,
             )?;
             for (j, pos) in SAMPLES.into_iter().enumerate() {
                 if !(start..start + CHUNK).contains(&pos) {

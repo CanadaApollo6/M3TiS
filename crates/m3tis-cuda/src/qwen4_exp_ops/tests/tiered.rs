@@ -276,6 +276,63 @@ fn parity(nh: usize, fmt: ColdKvFormat) {
 }
 
 #[test]
+fn expanded_q4_prefill_matches_tiered_through_evictions() {
+    let Ok(ctx) = CudaContext::new(0) else { return };
+    let s = ctx.stream().unwrap();
+    let tc = Qwen4ExpOps::load_for_dim(&ctx, 2048).unwrap();
+    let kernels = TieredKvKernels::load(&ctx).unwrap();
+    let cfg = TieredKvConfig::tiered(ColdKvFormat::WhtQ4, 64, 2048).with_fp16();
+    let mut kv = TieredKvLayer::alloc(&ctx, cfg, 8192, 2, 256, 128).unwrap();
+    let storage = ctx.alloc_device(8192 * 2048).unwrap();
+    let mut expanded = Q4PrefillKv::new(&storage);
+    let mut seed = 42u32;
+    let mut random = |n| (0..n).map(|_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((seed >> 16) as u16 & 0x83ff) | 0x3800
+    }).collect::<Vec<_>>();
+    let q = upload(&ctx, &s, &random(128 * 4096));
+    let gate = upload(&ctx, &s, &random(128 * 8192));
+    let out = ctx.alloc_device(128 * 8192).unwrap();
+    // Include the first eviction, multiple hot-ring wraps and a fresh layer workspace.
+    let mut pos = 0;
+    while pos < 8192 {
+        let rows = (8192 - pos).min(kv.next_eviction_boundary(pos).unwrap() - pos).min(128);
+        for plane in [&kv.hot_k, &kv.hot_v] {
+            let data = random(rows * 512);
+            let slot = pos % kv.hot_cap;
+            let n = rows.min(kv.hot_cap - slot);
+            unsafe {
+                s.htod_async(plane.at(slot * 1024), data.as_ptr().cast(), n * 1024).unwrap();
+                if n < rows {
+                    s.htod_async(plane.ptr(), data[n * 512..].as_ptr().cast(), (rows - n) * 1024).unwrap();
+                }
+            }
+            s.synchronize().unwrap();
+        }
+        let view = kv.f16_view().unwrap();
+        if view.cold_end > 0 {
+            if pos == 4160 {
+                s.memset_d32_async(storage.ptr(), 0xffff_ffff, storage.len() / 4).unwrap();
+                expanded = Q4PrefillKv::new(&storage);
+            }
+            let ids: Vec<_> = (0..rows).flat_map(|r| {
+                (0..512).map(move |i| (i * ((pos + r + 1) / 4 - 1) / 511) as i32)
+            }).collect();
+            let blocks = upload(&ctx, &s, &ids);
+            tc.sparse_prefill_tc_tiered(&s, q.ptr(), gate.ptr(), view, out.ptr(), blocks.ptr(), rows, pos, 0).unwrap();
+            let want = read::<u16>(&s, &out);
+            s.memset_d32_async(out.ptr(), 0xffff_ffff, rows * 2048).unwrap();
+            tc.sparse_prefill_tc_expanded(&s, q.ptr(), gate.ptr(), view, out.ptr(), blocks.ptr(), rows, pos, &mut expanded).unwrap();
+            assert!(read::<u16>(&s, &out)[..rows * 4096] == want[..rows * 4096], "pos={pos}");
+        }
+        kv.on_kv_written(&kernels, &s, pos, rows).unwrap();
+        pos += rows;
+        kv.maybe_evict(&kernels, &s, pos).unwrap();
+    }
+    assert!(expanded.cold_end > 4096);
+}
+
+#[test]
 fn fp16_tiered_q4_h24() {
     parity(24, ColdKvFormat::WhtQ4);
 }

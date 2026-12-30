@@ -224,7 +224,7 @@ impl CacheGraph {
                     let pending = carry.as_ref().map(|(post, _)| (post.ptr(), b.routed.ptr()));
                     let shared = carry.as_ref().and_then(|(_, residual)| residual.as_ref())
                         .map(|(shared, gate)| (shared.ptr(), gate.ptr()));
-                    let (mixed, post) = d.mlp_input_after_layer(&b.x, l, i, 0, &mut state.mixers[i], pos, 1, pending, shared)?;
+                    let (mixed, post) = d.mlp_input_after_layer(&b.x, l, i, 0, &mut state.mixers[i], pos, 1, pending, shared, None)?;
                     drop(carry.take());
                     let map = moe.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64;
                     let groups = [b.slots.ptr(), d.es.uids.ptr(), d.es.ucount.ptr(), d.es.members.ptr()];
@@ -351,7 +351,7 @@ impl CacheGraph {
                 let pending = carry.as_ref().map(|(post, _)| (post.ptr(), b.routed.ptr()));
                 let shared = carry.as_ref().and_then(|(_, residual)| residual.as_ref())
                     .map(|(shared, gate)| (shared.ptr(), gate.ptr()));
-                let (mixed, post) = d.mlp_input_after_layer(&b.x, l, i, 0, &mut state.mixers[i], pos, 1, pending, shared)?;
+                let (mixed, post) = d.mlp_input_after_layer(&b.x, l, i, 0, &mut state.mixers[i], pos, 1, pending, shared, None)?;
                 drop(carry.take());
                 let map = moe.pool.dev_map_ptr() + (i * dims.num_experts * 4) as u64;
                 let row = mapped + (i * WORDS * 4) as u64;
