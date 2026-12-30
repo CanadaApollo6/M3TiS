@@ -683,11 +683,8 @@ extern "C" __global__ void q4_index_pool_batched(
         block * 4, freq);
 }
 
-extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, float* scores,
-                                            int pos, int stride, const int* position) {
-    if (position) pos = *position;
-    const int row = blockIdx.y, block = blockIdx.x * 8 + threadIdx.y;
-    if (block >= (pos + row + 1) / 4) return;
+__device__ __forceinline__ void q4_score_block(const half* q, const half* pooled, float* scores,
+                                               int row, int block, int stride) {
     float score = 0.f;
     for (int h = 0; h < 4; ++h) {
         float dot = 0.f;
@@ -696,6 +693,21 @@ extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, fl
         score += fmaxf(warp_sum(dot), 0.f);
     }
     if (!threadIdx.x) scores[size_t(row) * stride + block] = score * rsqrtf(128.f);
+}
+
+extern "C" __global__ void q4_index_scores(const half* q, const half* pooled, float* scores,
+                                            int pos, int stride, const int* position) {
+    if (position) pos = *position;
+    const int row = blockIdx.y, block = blockIdx.x * 8 + threadIdx.y;
+    if (block < (pos + row + 1) / 4) q4_score_block(q, pooled, scores, row, block, stride);
+}
+
+// A bounded grid keeps short replays cheap without changing a warp's dot product.
+extern "C" __global__ void q4_index_scores_live(const half* q, const half* pooled, float* scores,
+                                                int, int stride, const int* position) {
+    const int row = blockIdx.y, visible = (*position + row + 1) / 4;
+    for (int i = blockIdx.x * 8 + threadIdx.y; i < visible; i += gridDim.x * 8)
+        q4_score_block(q, pooled, scores, row, i, stride);
 }
 
 template<int Threads, int Items>
@@ -864,6 +876,75 @@ Q4_INDEX_ONE(q4_index1_2048, 512, 4)
 Q4_INDEX_ONE(q4_index1_4096, 1024, 4)
 Q4_INDEX_ONE(q4_index1_8192, 1024, 8)
 #undef Q4_INDEX_ONE
+
+// One CTA per row. Re-read coalesced stripes instead of keeping one register
+// per key. Each pass narrows the prefix containing the 512th largest key;
+// need is its rank within that prefix, then the number of cutoff ties to keep.
+template<int Threads>
+__device__ void select_radix_stream(const float* scores, int* ids, int visible) {
+    using Scan = cub::BlockScan<unsigned, Threads>;
+    __shared__ typename Scan::TempStorage temp;
+    __shared__ unsigned hist[256], chosen, above;
+    const int tid = threadIdx.x, lane = tid & 31;
+    unsigned prefix = 0, mask = 0, need = 512;
+    #pragma unroll 1
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        for (int base = 0; base < visible; base += Threads) {
+            const int i = base + tid;
+            const unsigned key = i < visible ? __float_as_uint(scores[i]) : 0;
+            const bool live = i < visible && (key & mask) == prefix;
+            const unsigned active = __ballot_sync(0xffffffffu, live);
+            if (live) {
+                const unsigned digit = (key >> shift) & 255u;
+                const unsigned peers = __match_any_sync(active, digit);
+                if (lane == __ffs(peers) - 1) atomicAdd(&hist[digit], __popc(peers));
+            }
+        }
+        __syncthreads();
+        const unsigned count = tid < 256 ? hist[255 - tid] : 0;
+        unsigned before;
+        Scan(temp).ExclusiveSum(count, before);
+        if (before < need && need <= before + count) {
+            chosen = 255 - tid;
+            above = before;
+        }
+        __syncthreads();
+        prefix |= chosen << shift;
+        mask |= 255u << shift;
+        need -= above;
+    }
+
+    // Only pack counts within a stripe (<=1024). Across stripes, tie counts
+    // can exceed 65535. Scan in ID order, including ties before later winners.
+    unsigned greater = 0, tied = 0;
+    for (int base = 0; base < visible; base += Threads) {
+        const int i = base + tid;
+        const unsigned key = i < visible ? __float_as_uint(scores[i]) : 0;
+        const unsigned count = i >= visible ? 0 : key > prefix ? 1 : key == prefix ? 65536 : 0;
+        unsigned before, total;
+        Scan(temp).ExclusiveSum(count, before, total);
+        const unsigned ties_before = tied + (before >> 16);
+        if (count == 1 || (count == 65536 && ties_before < need))
+            ids[greater + (before & 65535u) + min(ties_before, need)] = i;
+        greater += total & 65535u;
+        tied += total >> 16;
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) q4_index_stream(
+    const float* scores, int* ids, int, int stride, const int* position) {
+    const int row = blockIdx.x, pos = *position + row;
+    const int visible = (pos + 1) / 4;
+    scores += size_t(row) * stride;
+    ids += row * 512;
+    if (visible <= 2048) select_radix_one<1024, 2>(scores, ids, pos);
+    else if (visible <= 4096) select_radix_one<1024, 4>(scores, ids, pos);
+    else if (visible <= 8192) select_radix_one<1024, 8>(scores, ids, pos);
+    else select_radix_stream<1024>(scores, ids, visible);
+}
 
 extern "C" __global__ void q4_index_select(const float* scores, int* ids, int pos, int stride, const int* position) {
     if (position) pos = *position;
