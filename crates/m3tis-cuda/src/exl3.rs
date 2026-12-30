@@ -43,6 +43,11 @@ pub struct Exl3ExpertsView {
     pub experts: usize,
     pub dims: usize,
     pub inter: usize,
+    /// `[experts]` i32 widths of ragged experts: gate and up keep their first `inters[slot]` output
+    /// columns and down the matching inputs, `inter` at most and a multiple of 256 below it. The
+    /// packed trellises have no padding; scales, `z` and `xd` keep the stride of `inter`. `None`
+    /// when every slot is `inter` wide.
+    pub inters: Option<CuDevicePtr>,
     /// SwiGLU clamp (modes 0/1) or SiTU gate softcap (mode 2). Zero disables the limit.
     pub swiglu_limit: f32,
     /// SiTU up-projection softcap. Zero disables the limit.
@@ -420,6 +425,16 @@ impl Exl3MoeKernels {
         sk
     }
 
+    /// `pick_sk` for the `down` GEMM, whose K is each slot's own width when experts are ragged. A
+    /// 256-wide slot has one k-tile per warp at four splits, so the split must divide four.
+    fn pick_down_sk(v: &Exl3ExpertsView, rows: usize, nexp_max: usize, max_sk: usize) -> usize {
+        let mut sk = Self::pick_sk(v.inter, rows, nexp_max, max_sk);
+        while v.inters.is_some() && 4 % sk != 0 {
+            sk -= 1;
+        }
+        sk
+    }
+
     /// Execute full routed EXL3 MoE layer on `stream`:
     /// `group -> rot_in -> grouped_mcg(gate+up) -> gateup_epilogue -> grouped_mcg(down) -> down_combine`.
     ///
@@ -483,6 +498,7 @@ impl Exl3MoeKernels {
     ) -> Result<()> {
         let logical_inter = logical_inter.unwrap_or(v.inter);
         assert_eq!(v.codebook, Codebook::Mul1);
+        assert!(v.inters.is_none(), "ReLU² experts have one width");
         assert!((1..=128).contains(&rows) && (1..=v.experts.min(16)).contains(&slots));
         assert!(v.experts <= i32::MAX as usize && (1..=v.inter).contains(&logical_inter));
         assert!((1..=128 * 65535).contains(&v.dims) && (1..=128 * 65535).contains(&v.inter));
@@ -731,6 +747,7 @@ impl Exl3MoeKernels {
         let p = rows * slots;
         let nexp_max = if maxm < rows { max_unique.clamp(1, p) } else { max_unique.clamp(1, p).min(v.experts) };
         let mt = (maxm + 15) / 16;
+        let inters = v.inters.unwrap_or(0);
         let (compute, combine) = (!matches!(part, MoePart::Combine(_)), part != MoePart::Compute);
 
         // 1. Group active VRAM slots into unique expert lists (O(P) fast path when P <= 256!)
@@ -857,7 +874,8 @@ impl Exl3MoeKernels {
             let mut sk_i = sk_gu as i32;
             let mut maxm_i = maxm as i32;
             let mut slots_i = slots as i32;
-            let mut args: [*mut c_void; 16] = [
+            let (mut n_of, mut k_of) = (inters, 0u64);
+            let mut args: [*mut c_void; 18] = [
                 &mut x0 as *mut _ as *mut c_void,
                 &mut x1 as *mut _ as *mut c_void,
                 &mut tp0 as *mut _ as *mut c_void,
@@ -874,6 +892,8 @@ impl Exl3MoeKernels {
                 &mut sk_i as *mut _ as *mut c_void,
                 &mut maxm_i as *mut _ as *mut c_void,
                 &mut slots_i as *mut _ as *mut c_void,
+                &mut n_of as *mut _ as *mut c_void,
+                &mut k_of as *mut _ as *mut c_void,
             ];
             unsafe {
                 grouped_fn.launch(
@@ -916,7 +936,8 @@ impl Exl3MoeKernels {
             let mut lim = v.swiglu_limit;
             let mut up_lim = v.up_limit;
             let mut am = v.act_mode;
-            let mut args: [*mut c_void; 13] = [
+            let mut n_of = inters;
+            let mut args: [*mut c_void; 14] = [
                 &mut z as *mut _ as *mut c_void,
                 &mut pa as *mut _ as *mut c_void,
                 &mut svg as *mut _ as *mut c_void,
@@ -930,6 +951,7 @@ impl Exl3MoeKernels {
                 &mut lim as *mut _ as *mut c_void,
                 &mut up_lim as *mut _ as *mut c_void,
                 &mut am as *mut _ as *mut c_void,
+                &mut n_of as *mut _ as *mut c_void,
             ];
             unsafe {
                 self.gateup_epilogue.launch(
@@ -943,7 +965,7 @@ impl Exl3MoeKernels {
         }
 
         // 5. Grouped down projection (one matrix).
-        let sk_d = Self::pick_sk(v.inter, rows, nexp_max, sc.max_sk);
+        let sk_d = Self::pick_down_sk(v, rows, nexp_max, sc.max_sk);
         assert!(sk_d * p * v.dims <= sc.z.len() / 4, "Exl3MoeScratch.z overflow (down)");
         // Only a wave that also combines may fold: `Combine` alone cannot tell how many planes
         // `z` holds. For the same reason a ReLU² wave, which nemotron_h combines again, does not.
@@ -957,12 +979,12 @@ impl Exl3MoeKernels {
             let (mut x, mut tp, mut k2s) = (sc.xd.ptr(), v.dt_ptrs, v.k2_d);
             let (mut uids, mut ucnt, mut mem, mut z) =
                 (sc.uids.ptr(), sc.ucount.ptr(), sc.members.ptr(), sc.z.ptr());
-            let (mut k, mut n, mut m, mut slots_i) =
-                (v.inter as i32, v.dims as i32, maxm as i32, slots as i32);
+            let (mut k, mut n, mut m, mut slots_i, mut k_of) =
+                (v.inter as i32, v.dims as i32, maxm as i32, slots as i32, inters);
             let mut args = [
                 (&raw mut x).cast(), (&raw mut tp).cast(), (&raw mut k2s).cast(), (&raw mut uids).cast(),
                 (&raw mut ucnt).cast(), (&raw mut mem).cast(), (&raw mut z).cast(), (&raw mut k).cast(),
-                (&raw mut n).cast(), (&raw mut m).cast(), (&raw mut slots_i).cast(),
+                (&raw mut n).cast(), (&raw mut m).cast(), (&raw mut slots_i).cast(), (&raw mut k_of).cast(),
             ];
             unsafe {
                 self.down_folded.launch((nexp_max as u32, (v.dims / 64) as u32, 1), (128, 1, 1), 0, stream, &mut args)?;
@@ -984,7 +1006,8 @@ impl Exl3MoeKernels {
             let mut sk_i = sk_d as i32;
             let mut maxm_i = maxm as i32;
             let mut slots_i = slots as i32;
-            let mut args: [*mut c_void; 16] = [
+            let (mut n_of, mut k_of) = (0u64, inters);
+            let mut args: [*mut c_void; 18] = [
                 &mut x0 as *mut _ as *mut c_void,
                 &mut x1 as *mut _ as *mut c_void,
                 &mut tp0 as *mut _ as *mut c_void,
@@ -1001,6 +1024,8 @@ impl Exl3MoeKernels {
                 &mut sk_i as *mut _ as *mut c_void,
                 &mut maxm_i as *mut _ as *mut c_void,
                 &mut slots_i as *mut _ as *mut c_void,
+                &mut n_of as *mut _ as *mut c_void,
+                &mut k_of as *mut _ as *mut c_void,
             ];
             unsafe {
                 grouped_fn.launch(
@@ -1230,6 +1255,7 @@ impl Exl3MoeKernels {
         assert_eq!(tile_cnt.len(), n_tiles);
         assert_eq!(v.dims % 128, 0);
         assert_eq!(v.inter % 128, 0);
+        let inters = v.inters.unwrap_or(0);
 
         let b = buf_idx & 1;
         if sc.meta_armed[b] {
@@ -1306,7 +1332,8 @@ impl Exl3MoeKernels {
             let mut k_i = v.dims as i32;
             let mut n_i = v.inter as i32;
             let mut p_i = p as i32;
-            let mut args: [*mut c_void; 13] = [
+            let (mut n_of, mut k_of) = (inters, 0u64);
+            let mut args: [*mut c_void; 15] = [
                 &mut x0 as *mut _ as *mut c_void,
                 &mut x1 as *mut _ as *mut c_void,
                 &mut tp0 as *mut _ as *mut c_void,
@@ -1320,6 +1347,8 @@ impl Exl3MoeKernels {
                 &mut k_i as *mut _ as *mut c_void,
                 &mut n_i as *mut _ as *mut c_void,
                 &mut p_i as *mut _ as *mut c_void,
+                &mut n_of as *mut _ as *mut c_void,
+                &mut k_of as *mut _ as *mut c_void,
             ];
             unsafe {
                 pf_gemm_fn.launch(
@@ -1347,7 +1376,8 @@ impl Exl3MoeKernels {
             let mut lim = v.swiglu_limit;
             let mut up_lim = v.up_limit;
             let mut am = v.act_mode;
-            let mut args: [*mut c_void; 13] = [
+            let mut n_of = inters;
+            let mut args: [*mut c_void; 14] = [
                 &mut z as *mut _ as *mut c_void,
                 &mut pa as *mut _ as *mut c_void,
                 &mut svg as *mut _ as *mut c_void,
@@ -1361,6 +1391,7 @@ impl Exl3MoeKernels {
                 &mut lim as *mut _ as *mut c_void,
                 &mut up_lim as *mut _ as *mut c_void,
                 &mut am as *mut _ as *mut c_void,
+                &mut n_of as *mut _ as *mut c_void,
             ];
             unsafe {
                 self.gateup_epilogue.launch(
@@ -1388,7 +1419,8 @@ impl Exl3MoeKernels {
             let mut k_i = v.inter as i32;
             let mut n_i = v.dims as i32;
             let mut p_i = p as i32;
-            let mut args: [*mut c_void; 13] = [
+            let (mut n_of, mut k_of) = (0u64, inters);
+            let mut args: [*mut c_void; 15] = [
                 &mut x0 as *mut _ as *mut c_void,
                 &mut x1 as *mut _ as *mut c_void,
                 &mut tp0 as *mut _ as *mut c_void,
@@ -1402,6 +1434,8 @@ impl Exl3MoeKernels {
                 &mut k_i as *mut _ as *mut c_void,
                 &mut n_i as *mut _ as *mut c_void,
                 &mut p_i as *mut _ as *mut c_void,
+                &mut n_of as *mut _ as *mut c_void,
+                &mut k_of as *mut _ as *mut c_void,
             ];
             unsafe {
                 pf_gemm_fn.launch(
@@ -1633,6 +1667,7 @@ mod tests {
             experts: n_experts,
             dims,
             inter,
+            inters: None,
             swiglu_limit: 10.0,
             up_limit: 0.0,
             act_mode: 0,
@@ -1865,6 +1900,7 @@ mod tests {
             experts: 2,
             dims,
             inter,
+            inters: None,
             swiglu_limit: 4.0,
             up_limit: 25.0,
             act_mode: 2,
@@ -1968,6 +2004,7 @@ mod tests {
             let [mut g, mut u, mut d] = scales.each_ref().map(|s| s.ptr());
             let (mut out, mut nr, mut cols, mut experts, mut mode) =
                 (output.ptr(), rows as i32, n as i32, 1i32, 2i32);
+            let mut n_of = 0u64;
             let mut args = [
                 (&raw mut zp).cast(),
                 (&raw mut uid).cast(),
@@ -1982,6 +2019,7 @@ mod tests {
                 (&raw mut limit).cast(),
                 (&raw mut up_limit).cast(),
                 (&raw mut mode).cast(),
+                (&raw mut n_of).cast(),
             ];
             unsafe {
                 kernels.gateup_epilogue_items.launch((1, 1, 1), (128, 1, 1), 0, &stream, &mut args).unwrap()
@@ -2083,6 +2121,7 @@ mod tests {
             experts: slots,
             dims,
             inter,
+            inters: None,
             swiglu_limit: 0.1,
             up_limit: 0.1,
             act_mode: 0,
@@ -2214,7 +2253,7 @@ mod tests {
         let k2 = bufs.last().unwrap().ptr();
         let view = Exl3ExpertsView {
             gt_ptrs: gt, ut_ptrs: ut, dt_ptrs: dt, k2_g: k2, k2_u: k2, k2_d: k2,
-            suh_g, suh_u, svh_g, svh_u, suh_d, svh_d, experts, dims, inter,
+            suh_g, suh_u, svh_g, svh_u, suh_d, svh_d, experts, dims, inter, inters: None,
             swiglu_limit: 0.0, up_limit: 0.0, act_mode: 0, codebook: Codebook::Mul1,
         };
         SynthMoe { view, _bufs: bufs }
@@ -2346,6 +2385,331 @@ mod tests {
         }
         println!("folded down: {cases} waves ({folded} folded), 0 bit diffs");
         assert!(folded * 2 > cases, "most cases fell back to the plain kernel");
+    }
+
+    /// One expert as a ragged pack stores it: `inter` wide, with scales just as long.
+    struct RaggedExpert {
+        inter: usize,
+        k2: usize,
+        /// gate, up, down
+        tiles: [Vec<u8>; 3],
+        /// suh_g, suh_u, svh_g, svh_u, suh_d, svh_d
+        scales: [Vec<u16>; 6],
+    }
+
+    struct RaggedMoe {
+        experts: Vec<RaggedExpert>,
+        /// Tiles packed back to back, NaN in the scale slots past each width.
+        ragged: Exl3ExpertsView,
+        /// The same experts at the nominal width: other tiles past each width, zeros in the scales.
+        padded: Exl3ExpertsView,
+        _bufs: Vec<DeviceBuf>,
+    }
+
+    /// Experts of `shapes` = `(inter_e, k2)`. Each tile buffer ends with the last byte of the last expert.
+    fn ragged_moe(ctx: &Arc<CudaContext>, s: &Stream, shapes: &[(usize, usize)], dims: usize, inter: usize,
+            codebook: Codebook, act_mode: i32) -> RaggedMoe {
+        use crate::nemotron_h_ops::test_device::upload;
+        let experts: Vec<RaggedExpert> = shapes.iter().enumerate().map(|(e, &(n, k2))| {
+            let tiles = |seed: u64, kt: usize, nt: usize| gen_trellis(seed + e as u64 * 41, kt, nt, k2);
+            let scale = |phase: usize, len: usize| (0..len).map(|i| make_f16_scale((e * 7 + i) / 5 + phase)).collect();
+            RaggedExpert {
+                inter: n,
+                k2,
+                tiles: [tiles(1_000, dims / 16, n / 16), tiles(2_000, dims / 16, n / 16), tiles(3_000, n / 16, dims / 16)],
+                scales: [scale(0, dims), scale(1, dims), scale(1, n), scale(2, n), scale(2, n), scale(0, dims)],
+            }
+        }).collect();
+        let widen = |x: &RaggedExpert, c: usize| -> Vec<u8> {
+            let (kt, nt, own) = if c < 2 { (dims / 16, inter / 16, x.inter / 16) } else { (inter / 16, dims / 16, dims / 16) };
+            let mut all = gen_trellis(9_000 + c as u64, kt, nt, x.k2);
+            let tile = 16 * x.k2;
+            for (row, src) in all.chunks_exact_mut(nt * tile).zip(x.tiles[c].chunks_exact(own * tile)) {
+                row[..src.len()].copy_from_slice(src);
+            }
+            all
+        };
+        let mut bufs = Vec::new();
+        let mut keep = |buf: DeviceBuf| -> CuDevicePtr {
+            bufs.push(buf);
+            bufs.last().unwrap().ptr()
+        };
+        let k2 = keep(upload(ctx, s, &shapes.iter().map(|x| x.1 as i32).collect::<Vec<_>>()));
+        let inters = keep(upload(ctx, s, &shapes.iter().map(|x| x.0 as i32).collect::<Vec<_>>()));
+        let mut view = |wide: bool| -> Exl3ExpertsView {
+            let [gt_ptrs, ut_ptrs, dt_ptrs] = [0, 1, 2].map(|c| {
+                let (mut bytes, mut table) = (Vec::new(), Vec::new());
+                for x in &experts {
+                    table.push(bytes.len() as u64);
+                    bytes.extend(if wide { widen(x, c) } else { x.tiles[c].clone() });
+                }
+                let base = keep(upload(ctx, s, &bytes));
+                table.iter_mut().for_each(|at| *at += base);
+                keep(upload(ctx, s, &table))
+            });
+            let [suh_g, suh_u, svh_g, svh_u, suh_d, svh_d] = [dims, dims, inter, inter, inter, dims].into_iter().enumerate()
+                .map(|(i, stride)| {
+                    let mut all = vec![if wide { 0u16 } else { 0x7e00 }; experts.len() * stride];
+                    for (slot, x) in all.chunks_exact_mut(stride).zip(&experts) {
+                        slot[..x.scales[i].len()].copy_from_slice(&x.scales[i]);
+                    }
+                    keep(upload(ctx, s, &all))
+                }).collect::<Vec<_>>().try_into().unwrap();
+            Exl3ExpertsView {
+                gt_ptrs, ut_ptrs, dt_ptrs, k2_g: k2, k2_u: k2, k2_d: k2, suh_g, suh_u, svh_g, svh_u, suh_d, svh_d,
+                experts: experts.len(), dims, inter, inters: (!wide).then_some(inters),
+                swiglu_limit: 0.0, up_limit: 0.0, act_mode, codebook,
+            }
+        };
+        let (ragged, padded) = (view(false), view(true));
+        RaggedMoe { experts, ragged, padded, _bufs: bufs }
+    }
+
+    /// NaN as one f32 and as two f16: whatever a kernel should not read or write starts as this.
+    const POISON: u32 = 0x7fff_7fff;
+
+    /// One launch path over some `(input row, expert)` pairs, with the output of each pair on its own.
+    struct RaggedRun {
+        name: String,
+        pairs: Vec<(usize, usize)>,
+        out: Vec<f32>,
+    }
+
+    /// Inputs whose values are exact in bf16, f16 and f32.
+    fn ragged_inputs(rows: usize, dims: usize) -> Vec<f32> {
+        (0..rows * dims).map(|i| ((i * 29 + i / dims * 13 + 7) % 129) as f32 / 64.0 - 1.0).collect()
+    }
+
+    /// Runs `v` through every path the models launch: decode, verify (plain and folded `down`, split-K,
+    /// eager and from a graph), the wide group kernels, prefill waves, and the compact and packed ones.
+    fn ragged_runs(ctx: &Arc<CudaContext>, s: &Stream, kern: &mut Exl3MoeKernels, v: &Exl3ExpertsView) -> Vec<RaggedRun> {
+        use crate::nemotron_h_ops::test_device::{read, upload};
+        const ROWS: usize = 64;
+        let (dims, inter, experts) = (v.dims, v.inter, v.experts);
+        let x = ragged_inputs(ROWS, dims);
+        let d_x = upload(ctx, s, &x);
+        let d_x16 = upload(ctx, s, &x.iter().map(|&a| f32_to_bf16(a)).collect::<Vec<_>>());
+        let scratch = |bytes: usize| -> DeviceBuf {
+            let buf = ctx.alloc_device(bytes).unwrap();
+            s.memset_d32_async(buf.ptr(), POISON, bytes / 4).unwrap();
+            buf
+        };
+        let clear = |sc: &Exl3MoeScratch| {
+            for buf in [&sc.xg, &sc.xu, &sc.xd, &sc.z, &sc.slot_y] {
+                s.memset_d32_async(buf.ptr(), POISON, buf.len() / 4).unwrap();
+            }
+        };
+        let mut runs = Vec::new();
+
+        let slots = experts.min(4);
+        let expert_of = |r: usize, k: usize| (r * 9 + k * 5) % experts;
+        let mut wave = |name: String, first: usize, rows: usize, ahead: bool, fold: bool, graph: bool| -> RaggedRun {
+            let sc = Exl3MoeScratch::alloc(ctx, rows, slots, dims, inter, 4).unwrap();
+            clear(&sc);
+            let pairs: Vec<_> = (0..rows * slots).map(|p| (first + p / slots, expert_of(first + p / slots, p % slots))).collect();
+            let picks = upload(ctx, s, &pairs.iter().map(|p| p.1 as i32).collect::<Vec<_>>());
+            kern.fold_groups = if fold { 1 } else { usize::MAX };
+            let run = || kern.run_moe_ext(s, v, &sc, d_x.at(first * dims * 4), dims, InputDType::F32, picks.ptr(), 0, 0,
+                rows, slots, ahead, rows * slots, false).unwrap();
+            if graph {
+                s.begin_capture().unwrap();
+                run();
+                s.end_capture_instantiate().unwrap().launch(s).unwrap();
+                s.synchronize().unwrap();
+            } else {
+                run();
+            }
+            RaggedRun { name, pairs, out: read(s, &sc.slot_y) }
+        };
+        for rows in [2, 5, 8] {
+            runs.push(wave(format!("verify {rows}"), 0, rows, true, false, false));
+            runs.push(wave(format!("verify {rows} folded"), 0, rows, true, true, false));
+        }
+        runs.push(wave("verify 8 folded graph".into(), 0, 8, true, true, true));
+        runs.push(wave("verify 8 plain kernel".into(), 0, 8, false, false, false));
+        runs.push(wave("rows 9".into(), 0, 9, true, false, false));
+        runs.push(wave("rows 32".into(), 0, 32, true, false, false));
+        runs.push(wave("rows 32 plain kernel".into(), 0, 32, false, false, false));
+        let mut decode = RaggedRun { name: "decode".into(), pairs: Vec::new(), out: Vec::new() };
+        for r in 0..8 {
+            let one = wave(String::new(), r, 1, true, false, false);
+            decode.pairs.extend(one.pairs);
+            decode.out.extend(one.out);
+        }
+        runs.push(decode);
+
+        // One expert per row from here on. The last one takes 40 rows, so it fills several tiles.
+        let pairs: Vec<_> = (0..ROWS).map(|r| (r, if r < 40 { experts - 1 } else { r % experts })).collect();
+        let rows_of: Vec<Vec<i32>> =
+            (0..experts).map(|e| pairs.iter().filter(|p| p.1 == e).map(|p| p.0 as i32).collect()).collect();
+        // `(expert, rows)` of each work item, in expert order.
+        let items = |size: usize| -> Vec<(i32, &[i32])> {
+            rows_of.iter().enumerate().flat_map(|(e, rows)| rows.chunks(size).map(move |c| (e as i32, c))).collect()
+        };
+        let picks = upload(ctx, s, &pairs.iter().map(|p| p.1 as i32).collect::<Vec<_>>());
+        let ones = upload(ctx, s, &[1f32; ROWS]);
+        {
+            let tiles = items(16);
+            let mut sc = Exl3PrefillScratch::alloc(ctx, ROWS, tiles.len(), dims, inter).unwrap();
+            for buf in [&sc.xg, &sc.xu, &sc.xd, &sc.z] {
+                s.memset_d32_async(buf.ptr(), POISON, buf.len() / 4).unwrap();
+            }
+            let out = ctx.alloc_device(ROWS * dims * 4).unwrap();
+            s.memset_d32_async(out.ptr(), 0, ROWS * dims).unwrap();
+            let pair_row: Vec<i32> = tiles.iter().flat_map(|t| t.1.iter().copied()).collect();
+            let pair_slot: Vec<i32> = pair_row.iter().map(|&r| pairs[r as usize].1 as i32).collect();
+            let count: Vec<i32> = tiles.iter().map(|t| t.1.len() as i32).collect();
+            let offset: Vec<i32> = count.iter().scan(0, |at, n| Some(std::mem::replace(at, *at + n))).collect();
+            kern.run_prefill_wave(s, v, &mut sc, 0, d_x16.ptr(), dims, out.ptr(), &pair_row, &pair_slot, &[1.0; ROWS],
+                &tiles.iter().map(|t| t.0).collect::<Vec<_>>(), &offset, &count).unwrap();
+            runs.push(RaggedRun { name: "prefill".into(), pairs: pairs.clone(), out: read(s, &out) });
+        }
+        if v.codebook == Codebook::Mul1 {
+            // Members are `row << 5 | slot`, and the only slot of a row is 0.
+            let members = |items: &[(i32, &[i32])], size: usize| -> Vec<i32> {
+                items.iter().flat_map(|t| (0..size).map(|m| t.1.get(m).map_or(-1, |r| r << 5))).collect()
+            };
+            let tiles = items(16);
+            let sc = Exl3MoeScratch::alloc(ctx, ROWS, 1, dims, inter, 1).unwrap();
+            clear(&sc);
+            let uids: Vec<i32> = tiles.iter().map(|t| t.0).collect();
+            let (mem, count) = (members(&tiles, 16), [tiles.len() as i32]);
+            unsafe {
+                s.htod_async(sc.uids.ptr(), uids.as_ptr().cast(), uids.len() * 4).unwrap();
+                s.htod_async(sc.members.ptr(), mem.as_ptr().cast(), mem.len() * 4).unwrap();
+                s.htod_async(sc.ucount.ptr(), count.as_ptr().cast(), 4).unwrap();
+            }
+            let out = scratch(ROWS * dims * 4);
+            kern.run_moe_compact(s, v, &sc, d_x.ptr(), picks.ptr(), ones.ptr(), out.ptr(), ROWS, 1, tiles.len()).unwrap();
+            runs.push(RaggedRun { name: "compact".into(), pairs: pairs.clone(), out: read(s, &out) });
+
+            let packed = items(32);
+            let uids = upload(ctx, s, &packed.iter().map(|t| t.0).collect::<Vec<_>>());
+            let mem = upload(ctx, s, &members(&packed, 32));
+            let count = upload(ctx, s, &[packed.len() as i32]);
+            // Several passes and column chunks: three items and 128 columns at a time.
+            let (batch, cols) = (3 * 32, 128);
+            let (xg, xu, xd) = (scratch(batch * dims * 2), scratch(batch * dims * 2), scratch(packed.len() * 32 * inter * 2));
+            let (z_gu, z_d, out) = (scratch(2 * batch * inter * 4), scratch(ROWS * cols * 4), scratch(ROWS * dims * 4));
+            let b = Exl3PackedMoe {
+                uids: uids.ptr(), ucount: count.ptr(), members: mem.ptr(), batch_items: 3, xg: xg.ptr(), xu: xu.ptr(),
+                xd: xd.ptr(), z_gu: z_gu.ptr(), down_cols: cols, z_d: z_d.ptr(),
+            };
+            kern.run_moe_packed(s, v, &b, d_x.ptr(), picks.ptr(), ones.ptr(), out.ptr(), ROWS, 1, packed.len()).unwrap();
+            runs.push(RaggedRun { name: "packed".into(), pairs, out: read(s, &out) });
+        }
+        runs
+    }
+
+    /// Every width with every `k2`, narrowest last so that it sits at the end of the tile buffers.
+    fn ragged_shapes() -> Vec<(usize, usize)> {
+        (0..12).map(|e| ([1024, 768, 512, 256][e % 4], [6, 8, 10][e / 4])).collect()
+    }
+
+    fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
+        let err: f64 = got.iter().zip(want).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum();
+        (err / want.iter().map(|&b| (b as f64).powi(2)).sum::<f64>()).sqrt()
+    }
+
+    /// Carved experts against `exl3_ref` on tiles and scales of their own width, one pair at a time.
+    #[test]
+    fn gpu_exl3_ragged_matches_cpu_reference() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let s = ctx.stream().unwrap();
+        let mut kern = Exl3MoeKernels::load(&ctx).unwrap();
+        let dims = 256;
+        let x = ragged_inputs(64, dims);
+        for (codebook, reference) in [(Codebook::Mul1, Exl3Codebook::Mul1), (Codebook::Mcg, Exl3Codebook::Mcg)] {
+            let moe = ragged_moe(&ctx, &s, &ragged_shapes(), dims, 1024, codebook, 0);
+            let mut want = std::collections::HashMap::new();
+            for run in ragged_runs(&ctx, &s, &mut kern, &moe.ragged) {
+                let mut worst = 0f64;
+                for (&(r, e), got) in run.pairs.iter().zip(run.out.chunks_exact(dims)) {
+                    let want = want.entry((r, e)).or_insert_with(|| {
+                        let RaggedExpert { inter, k2, tiles: [g, u, d], scales: [sg, su, vg, vu, sd, vd] } = &moe.experts[e];
+                        reference_exl3_expert_mlp_cb(&x[r * dims..][..dims], g, u, d, *k2, *k2, *k2,
+                            sg, su, vg, vu, sd, vd, dims, *inter, 0.0, reference)
+                    });
+                    let rel = rel_l2(got, want);
+                    assert!(rel < 0.005, "{codebook:?} {}: row {r} expert {e} {:?} rel_l2={rel}", run.name, ragged_shapes()[e]);
+                    worst = worst.max(rel);
+                }
+                println!("ragged {codebook:?} {:22} {:3} pairs, worst rel_l2 vs reference {worst:.2e}", run.name, run.pairs.len());
+            }
+        }
+    }
+
+    /// Carved experts against the same experts zero-padded to the nominal width. `down` splits K by the
+    /// expert's width, so a narrow expert adds up in another order; a full-width one must match in every bit.
+    #[test]
+    fn gpu_exl3_ragged_matches_zero_padded() {
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let s = ctx.stream().unwrap();
+        let mut kern = Exl3MoeKernels::load(&ctx).unwrap();
+        let (dims, shapes) = (384, ragged_shapes());
+        let bits = |v: &[f32]| v.iter().map(|a| a.to_bits()).collect::<Vec<_>>();
+        for codebook in [Codebook::Mul1, Codebook::Mcg] {
+            let moe = ragged_moe(&ctx, &s, &shapes, dims, 1024, codebook, 1);
+            let ragged = ragged_runs(&ctx, &s, &mut kern, &moe.ragged);
+            let padded = ragged_runs(&ctx, &s, &mut kern, &moe.padded);
+            for (run, want) in ragged.iter().zip(&padded) {
+                let mut worst = 0f64;
+                for ((&(r, e), got), want) in run.pairs.iter().zip(run.out.chunks_exact(dims)).zip(want.out.chunks_exact(dims)) {
+                    let rel = rel_l2(got, want);
+                    assert!(rel < 1e-5, "{codebook:?} {}: row {r} expert {e} {:?} rel_l2={rel}", run.name, shapes[e]);
+                    assert!(shapes[e].0 < 1024 || bits(got) == bits(want), "{codebook:?} {}: full-width expert {e} changed", run.name);
+                    worst = worst.max(rel);
+                }
+                println!("ragged {codebook:?} {:22} worst rel_l2 vs padded {worst:.2e}", run.name);
+            }
+            // Greedy decoding and drafted verification must agree, so these paths share every bit.
+            let out = |name: &str| bits(&ragged.iter().find(|run| run.name == name).unwrap().out);
+            let verify = out("verify 8");
+            for name in ["decode", "verify 8 folded", "verify 8 folded graph", "verify 8 plain kernel"] {
+                assert!(out(name) == verify, "{codebook:?} {name} differs from verify 8");
+            }
+            for rows in [2, 5] {
+                let n = rows * 4 * dims;
+                assert!(out(&format!("verify {rows}")) == verify[..n], "{codebook:?} verify {rows} differs from verify 8");
+                assert!(out(&format!("verify {rows} folded")) == verify[..n], "{codebook:?} folded {rows} differs from verify 8");
+            }
+            if codebook == Codebook::Mul1 {
+                assert!(out("packed") == out("compact"), "packed differs from compact");
+            }
+        }
+    }
+
+    /// The narrowest expert at the very end of its tile buffers, on every path: run under `memcheck` to
+    /// see reads past them. Columns past its width must stay as they were in the scratch planes.
+    #[test]
+    fn gpu_exl3_ragged_stays_inside_its_width() {
+        use crate::nemotron_h_ops::test_device::{read, upload};
+        let ctx = CudaContext::new(0).expect("RTX 3090");
+        let s = ctx.stream().unwrap();
+        let mut kern = Exl3MoeKernels::load(&ctx).unwrap();
+        let (dims, inter) = (256, 1024);
+        for codebook in [Codebook::Mul1, Codebook::Mcg] {
+            for k2 in [6, 8, 10] {
+                let moe = ragged_moe(&ctx, &s, &[(1024, k2), (512, k2), (256, k2)], dims, inter, codebook, 1);
+                for run in ragged_runs(&ctx, &s, &mut kern, &moe.ragged) {
+                    assert!(run.out.iter().all(|v| v.is_finite()), "{codebook:?} k2={k2} {}", run.name);
+                }
+                for rows in [1, 4, 9] {
+                    let sc = Exl3MoeScratch::alloc(&ctx, rows, 3, dims, inter, 4).unwrap();
+                    s.memset_d32_async(sc.xd.ptr(), POISON, sc.xd.len() / 4).unwrap();
+                    let x = upload(&ctx, &s, &ragged_inputs(rows, dims));
+                    let picks: Vec<i32> = (0..rows * 3).map(|p| ((p + p / 3) % 3) as i32).collect();
+                    let d_picks = upload(&ctx, &s, &picks);
+                    kern.run_moe_ext(&s, &moe.ragged, &sc, x.ptr(), dims, InputDType::F32, d_picks.ptr(), 0, 0,
+                        rows, 3, true, rows * 3, false).unwrap();
+                    for (row, &e) in read::<u16>(&s, &sc.xd).chunks_exact(inter).zip(&picks) {
+                        let (live, past) = row.split_at(moe.experts[e as usize].inter);
+                        assert!(live.iter().all(|&h| h & 0x7c00 != 0x7c00), "{codebook:?} k2={k2} rows={rows} expert {e}: column missing");
+                        assert!(past.iter().all(|&h| h == 0x7fff), "{codebook:?} k2={k2} rows={rows} expert {e}: wrote past its width");
+                    }
+                }
+            }
+        }
     }
 
     /// Whole-wave time with the plain and folded `down` over expert counts, for `FOLD_MIN_GROUPS`.
@@ -2572,6 +2936,7 @@ mod tests {
             experts: n_experts,
             dims,
             inter,
+            inters: None,
             swiglu_limit: 0.0,
             up_limit: 0.0,
             act_mode: 0,
@@ -2889,6 +3254,7 @@ mod tests {
             experts,
             dims,
             inter,
+            inters: None,
             swiglu_limit: 0.0,
             up_limit: 0.0,
             act_mode: 1,
@@ -3110,6 +3476,7 @@ mod tests {
         let view = Exl3ExpertsView {
             dims,
             inter,
+            inters: None,
             experts,
             gt_ptrs: d_gt_p.ptr(),
             ut_ptrs: d_ut_p.ptr(),
@@ -3226,6 +3593,7 @@ impl Exl3MoeKernels {
         let p = rows * slots;
         let (mut p_i, mut slots_i, mut exp_i) = (p as i32, slots as i32, v.experts as i32);
         let (mut dims_i, mut inter_i) = (v.dims as i32, v.inter as i32);
+        let (mut inters, mut nominal) = (v.inters.unwrap_or(0), 0u64);
         let mut zrows_i = (b.batch_items * 32) as i32;
         let mut pa = mapped_picks;
         macro_rules! args { ($($a:expr),* $(,)?) => { [$((&raw mut $a).cast::<c_void>()),*] }; }
@@ -3243,13 +3611,14 @@ impl Exl3MoeKernels {
                 let (mut x0, mut x1, mut t0, mut t1, mut k0, mut k1) = (b.xg, b.xu, v.gt_ptrs, v.ut_ptrs, v.k2_g, v.k2_u);
                 let (mut zpack, mut col0, mut zn) = (1i32, 0i32, inter_i);
                 self.compact_packed_mul1.launch(((v.inter / 64) as u32, count as u32, 2), (128, 1, 1), 0, stream,
-                    &mut args!(x0, x1, t0, t1, k0, k1, uids, ucnt, mem, z, dims_i, inter_i, zrows_i, slots_i, zpack, col0, zn))?;
+                    &mut args!(x0, x1, t0, t1, k0, k1, uids, ucnt, mem, z, dims_i, inter_i, zrows_i, slots_i, zpack, col0, zn,
+                        inters, nominal))?;
 
                 let (mut svg, mut svu, mut sud) = (v.svh_g, v.svh_u, v.suh_d);
                 let mut xd = b.xd + (first * 32 * v.inter * 2) as u64;
                 let (mut lim, mut up_lim, mut am) = (v.swiglu_limit, v.up_limit, v.act_mode);
                 self.gateup_epilogue_items.launch(((count * 2) as u32, (v.inter / 128) as u32, 1), (128, 1, 1), 0, stream,
-                    &mut args!(z, uids, mem, svg, svu, sud, xd, zrows_i, inter_i, exp_i, lim, up_lim, am))?;
+                    &mut args!(z, uids, mem, svg, svu, sud, xd, zrows_i, inter_i, exp_i, lim, up_lim, am, inters))?;
                 first += count;
             }
 
@@ -3260,7 +3629,8 @@ impl Exl3MoeKernels {
             for c0 in (0..v.dims).step_by(b.down_cols) {
                 let mut col0 = c0 as i32;
                 self.compact_packed_mul1.launch(((b.down_cols / 64) as u32, items as u32, 1), (128, 1, 1), 0, stream,
-                    &mut args!(x0, x1, t0, t1, k0, k1, uids, ucnt, mem, zd, inter_i, dims_i, p_i, slots_i, zpack, col0, zn))?;
+                    &mut args!(x0, x1, t0, t1, k0, k1, uids, ucnt, mem, zd, inter_i, dims_i, p_i, slots_i, zpack, col0, zn,
+                        nominal, inters))?;
                 self.down_combine_cols.launch((rows as u32, (b.down_cols / 128) as u32, 1), ((slots * 32) as u32, 1, 1), 0,
                     stream, &mut args!(zd, pa, svd, wa, oa, zn, col0, dims_i, exp_i, slots_i))?;
             }

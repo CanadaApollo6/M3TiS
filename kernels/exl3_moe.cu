@@ -326,6 +326,16 @@ __device__ __forceinline__ void warp_tiles_swapped(
     }
 }
 
+// Ragged experts (`n_of` / `k_of`): an expert slot may keep only the first `n_of[slot]` output columns
+// of gate and up, and so only the first `k_of[slot]` input columns of down. Widths are multiples of
+// 256, up to the nominal `N` / `K`. The packed weights have no padding, so the stride between weight
+// rows and the K loop follow the slot's width; X and z rows keep their nominal strides. Null means
+// that every slot is nominal. Blocks past the last column return whole, before any barrier: the
+// epilogue skips the same columns of z, and the down GEMM never reads their X.
+__device__ __forceinline__ int slot_width(const int32_t* __restrict__ widths, int slot, int nominal) {
+    return widths ? widths[slot] : nominal;
+}
+
 template <int NT, int W, bool AHEAD, int MAX_M, int CB, bool COLUMN_FIRST = false>
 __device__ __forceinline__ void grouped_impl(
     const half* __restrict__ x0_all,
@@ -343,7 +353,9 @@ __device__ __forceinline__ void grouped_impl(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     // Consecutive compact prefill blocks reuse the same expert's weights and inputs.
     const int u = COLUMN_FIRST ? blockIdx.y : blockIdx.x;
@@ -358,6 +370,12 @@ __device__ __forceinline__ void grouped_impl(
 
     const half* X = mat ? x1_all : x0_all;
     const int e = uids[u];
+    const int nt0 = nblock * NT;
+    int ntiles = N >> 4;
+    if (n_of) { // `slot_width` spelled out: this form keeps the one-row MUL1 kernel at 72 registers, not 80
+        ntiles = n_of[e] >> 4;
+        if (nt0 >= ntiles) return;
+    }
     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? tp1[e] : tp0[e]);
     const int k2 = mat ? k2_1[e] : k2_0[e];
 
@@ -365,7 +383,6 @@ __device__ __forceinline__ void grouped_impl(
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int ntiles = N >> 4;
 
     __shared__ int rows_sh[16];
     if (threadIdx.x < 16) {
@@ -381,9 +398,8 @@ __device__ __forceinline__ void grouped_impl(
     const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * (size_t)K + 2 * t;
     const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * (size_t)K + 2 * t;
 
-    const int per_warp = (K >> 4) / sk / W;
+    const int per_warp = (slot_width(k_of, e, K) >> 4) / sk / W;
     const int kt0 = split * (per_warp * W) + warp * per_warp;
-    const int nt0 = nblock * NT;
 
     __shared__ __align__(16) float red[W][MAX_M][NT * 16];
     if constexpr (MAX_M <= 8) {
@@ -486,9 +502,12 @@ __device__ __forceinline__ void warp_split_tiles(
     float acc[NT][4];
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
-        ldg_lane_words<K2, SM86>(tb + j * TW, lane, nx[j]);
+        if (nkt > 0) ldg_lane_words<K2, SM86>(tb + j * TW, lane, nx[j]);
 #pragma unroll
-        for (int c = 0; c < 4; ++c) acc[j][c] = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            acc[j][c] = 0.0f;
+            sum[j][c] = 0.0f;
+        }
     }
 
     int left = per;
@@ -545,7 +564,9 @@ __device__ __forceinline__ void pf_gemm_impl(
     float* __restrict__ z,
     int32_t K,
     int32_t N,
-    int32_t P
+    int32_t P,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     constexpr int NT = 8;
     constexpr int W = 4;
@@ -559,6 +580,9 @@ __device__ __forceinline__ void pf_gemm_impl(
     const int base_p = tile_off[ti];
     const int cnt = tile_cnt[ti];
     if (cnt <= 0) return;
+    const int width = slot_width(n_of, e, N);
+    const int nt0 = nblock * NT;
+    if (nt0 * 16 >= width) return;
 
     const half* X = mat ? x1_all : x0_all;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? tp1[e] : tp0[e]);
@@ -568,16 +592,15 @@ __device__ __forceinline__ void pf_gemm_impl(
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int ntiles = N >> 4;
+    const int ntiles = width >> 4;
 
     const bool ok0 = g < cnt;
     const bool ok1 = (g + 8) < cnt;
     const half* x0 = X + (size_t)(ok0 ? (base_p + g) : 0) * (size_t)K + 2 * t;
     const half* x1 = X + (size_t)(ok1 ? (base_p + g + 8) : 0) * (size_t)K + 2 * t;
 
-    const int per_warp = (K >> 4) / W;
+    const int per_warp = (slot_width(k_of, e, K) >> 4) / W;
     const int kt0 = warp * per_warp;
-    const int nt0 = nblock * NT;
 
     float acc[NT][2][4];
 #pragma unroll
@@ -901,10 +924,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mcg_ahead_m1(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::grouped_impl<4, 4, true, 1, 1>(
-        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots, n_of, k_of
     );
 }
 
@@ -924,10 +949,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mcg_ahead_m8(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::grouped_impl<4, 4, true, 8, 1>(
-        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots, n_of, k_of
     );
 }
 
@@ -947,10 +974,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mcg_ahead(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::grouped_impl<8, 4, true, 16, 1>(
-        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots, n_of, k_of
     );
 }
 
@@ -971,10 +1000,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mcg_plain(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::grouped_impl<8, 4, false, 16, 1>(
-        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots, n_of, k_of
     );
 }
 
@@ -995,10 +1026,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_ahead_m1(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::grouped_impl<4, 4, true, 1, 2>(
-        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots, n_of, k_of
     );
 }
 
@@ -1018,17 +1051,19 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_ahead_m8(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::grouped_impl<4, 4, true, 8, 2>(
-        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots, n_of, k_of
     );
 }
 
 // MUL1 `down` GEMM of a wave of up to 8 rows with its four K-splits folded into one block, a warp
 // each: a quarter of `m3tis_exl3_grouped_mul1_ahead_m8`'s blocks, and one z plane that already holds
 // the sum the down epilogue makes of the four, bit for bit.
-// Launch: grid(experts, N / 64), block(128). K must be a multiple of 256.
+// Launch: grid(experts, N / 64), block(128). K and every width in `k_of` must be a multiple of 256.
 __global__ void __launch_bounds__(128) m3tis_exl3_down_folded(
     const half* __restrict__ x,
     const uint64_t* __restrict__ tp,
@@ -1040,7 +1075,8 @@ __global__ void __launch_bounds__(128) m3tis_exl3_down_folded(
     int32_t K,
     int32_t N,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ k_of
 ) {
     constexpr int NT = 4, M = 8;
     const int u = blockIdx.x;
@@ -1063,7 +1099,7 @@ __global__ void __launch_bounds__(128) m3tis_exl3_down_folded(
     const int r0 = rows_sh[g];
     const half* x0 = x + (size_t)(r0 < 0 ? 0 : r0) * (size_t)K + 2 * t;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(tp[e]);
-    const int per = K >> 8;
+    const int per = m3tis_exl3::slot_width(k_of, e, K) >> 8;
     const int nt0 = blockIdx.y * NT;
 
     float sum[NT][4];
@@ -1114,10 +1150,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_ahead(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::grouped_impl<8, 4, true, 16, 2>(
-        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots, n_of, k_of
     );
 }
 
@@ -1137,10 +1175,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_compact_mul1(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::grouped_impl<4, 4, true, 16, 2, true>(
-        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots, n_of, k_of
     );
 }
 
@@ -1160,10 +1200,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_grouped_mul1_plain(
     int32_t P,
     int32_t sk,
     int32_t maxm,
-    int32_t slots
+    int32_t slots,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::grouped_impl<8, 4, false, 16, 2>(
-        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots
+        x0, x1, tp0, tp1, k2_0, k2_1, uids, ucount, members, z, K, N, P, sk, maxm, slots, n_of, k_of
     );
 }
 
@@ -1181,12 +1223,14 @@ __global__ void m3tis_exl3_gateup_epilogue(
     int32_t experts,
     float limit,
     float up_limit,
-    int32_t act_mode // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU, 2 = Inkling-2 SiTU
+    int32_t act_mode, // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU, 2 = Inkling-2 SiTU
+    const int32_t* __restrict__ n_of // columns past a slot's width have no z and no Xd
 ) {
     const int p = blockIdx.x;
     const int blk = blockIdx.y;
     const int e = pick[p];
     if (e < 0 || e >= experts) return;
+    if (blk * 128 >= m3tis_exl3::slot_width(n_of, e, N)) return;
     const int lane = threadIdx.x;
     const int col = blk * 128 + 4 * lane;
 
@@ -1423,10 +1467,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_pf_gemm(
     float* __restrict__ z,
     int32_t K,
     int32_t N,
-    int32_t P
+    int32_t P,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::pf_gemm_impl<1>(
-        x0_all, x1_all, tp0, tp1, k2_0, k2_1, tile_slot, tile_off, tile_cnt, z, K, N, P
+        x0_all, x1_all, tp0, tp1, k2_0, k2_1, tile_slot, tile_off, tile_cnt, z, K, N, P, n_of, k_of
     );
 }
 
@@ -1444,10 +1490,12 @@ __global__ void __launch_bounds__(128) m3tis_exl3_pf_gemm_mul1(
     float* __restrict__ z,
     int32_t K,
     int32_t N,
-    int32_t P
+    int32_t P,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     m3tis_exl3::pf_gemm_impl<2>(
-        x0_all, x1_all, tp0, tp1, k2_0, k2_1, tile_slot, tile_off, tile_cnt, z, K, N, P
+        x0_all, x1_all, tp0, tp1, k2_0, k2_1, tile_slot, tile_off, tile_cnt, z, K, N, P, n_of, k_of
     );
 }
 
@@ -1819,17 +1867,22 @@ __global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
     int32_t slots,
     int32_t zpack,
     int32_t col0,
-    int32_t zn
+    int32_t zn,
+    const int32_t* __restrict__ n_of,
+    const int32_t* __restrict__ k_of
 ) {
     constexpr int NT = 4, W = 4, MAXM = 32;
     const int u = blockIdx.y;
     if (u >= ucount[0]) return;
     const int nblock = blockIdx.x, mat = blockIdx.z;
     const int e = uids[u];
+    const int width = m3tis_exl3::slot_width(n_of, e, N);
+    const int nt0 = (col0 >> 4) + nblock * NT;
+    if (nt0 * 16 >= width) return;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? tp1[e] : tp0[e]);
     const int k2 = mat ? k2_1[e] : k2_0[e];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    const int ntiles = N >> 4;
+    const int ntiles = width >> 4;
 
     __shared__ int rows_sh[MAXM];
     if (threadIdx.x < MAXM) {
@@ -1839,7 +1892,8 @@ __global__ void __launch_bounds__(128) m3tis_exl3_compact_packed_mul1(
     __syncthreads();
     // Members fill an item in order, so a second tile exists only when its first row does.
     const bool two = rows_sh[16] >= 0;
-    const int kts = K >> 4, per_warp = kts / W, kt0 = warp * per_warp, nt0 = (col0 >> 4) + nblock * NT;
+    const int kts = K >> 4; // k-tiles per row of X, whatever the slot's width
+    const int per_warp = (m3tis_exl3::slot_width(k_of, e, K) >> 4) / W, kt0 = warp * per_warp;
     const uint4* X = mat ? xp1 : xp0;
     const uint4* xa = X + ((size_t)(2 * u) * kts + kt0) * 32 + lane;
     const uint4* xb = xa + (size_t)kts * 32;
@@ -1909,7 +1963,8 @@ __global__ void __launch_bounds__(128) m3tis_exl3_gateup_epilogue_items(
     int32_t experts,
     float limit,
     float up_limit,
-    int32_t act_mode // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU, 2 = Inkling-2 SiTU
+    int32_t act_mode, // 0 = bf16-rounded GLM SwiGLU, 1 = fp32 SwiGLU, 2 = Inkling-2 SiTU
+    const int32_t* __restrict__ n_of
 ) {
     const int tile = blockIdx.x;
     const int blk = blockIdx.y;
@@ -1917,6 +1972,7 @@ __global__ void __launch_bounds__(128) m3tis_exl3_gateup_epilogue_items(
     if (mem[0] < 0) return;
     const int e = uids[tile >> 1];
     if (e < 0 || e >= experts) return;
+    if (blk * 128 >= m3tis_exl3::slot_width(n_of, e, N)) return;
     __shared__ __align__(16) half sh[16][136];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int col = blk * 128 + 4 * lane;

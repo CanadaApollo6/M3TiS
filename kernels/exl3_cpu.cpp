@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -305,6 +306,35 @@ static inline void tile_k2_6(
     accum_q_group<CB, M, 27, 3, 3>(w1, w2, mask16, xk, acc0, acc1);
 }
 
+// 4 bits per weight: word `4 * c + q` ends in the eight states of column `c`'s row group `q`.
+template <Codebook CB, int M>
+static inline void tile_k2_8(
+    const uint32_t* t,
+    const float* const (&xk)[M],
+    __m256 (&acc0)[M],
+    __m256 (&acc1)[M]
+) {
+    const __m256i mask16 = _mm256_set1_epi32(0xFFFF);
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + 8));
+    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + 16));
+    const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + 24));
+
+    const __m256i lo01 = _mm256_unpacklo_epi32(v0, v1), hi01 = _mm256_unpackhi_epi32(v0, v1);
+    const __m256i lo23 = _mm256_unpacklo_epi32(v2, v3), hi23 = _mm256_unpackhi_epi32(v2, v3);
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i w0 = _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(lo01, lo23), order);
+    const __m256i w1 = _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(lo01, lo23), order);
+    const __m256i w2 = _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(hi01, hi23), order);
+    const __m256i w3 = _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(hi01, hi23), order);
+    const __m256i w3_r1 = _mm256_permutevar8x32_epi32(w3, _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6));
+
+    accum_q_group<CB, M, 20, 4, 0>(w3_r1, w0, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 20, 4, 1>(w0, w1, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 20, 4, 2>(w1, w2, mask16, xk, acc0, acc1);
+    accum_q_group<CB, M, 20, 4, 3>(w2, w3, mask16, xk, acc0, acc1);
+}
+
 template <Codebook CB>
 static inline void tile_generic(
     const uint32_t* t,
@@ -368,8 +398,11 @@ static void matmul_chunk128_specialized(
             }
             if constexpr (K2 == 4) {
                 tile_k2_4<CB, M>(row_t + ti * TW, xk, a0, a1);
-            } else {
+            } else if constexpr (K2 == 6) {
                 tile_k2_6<CB, M>(row_t + ti * TW, xk, a0, a1);
+            } else {
+                static_assert(K2 == 8);
+                tile_k2_8<CB, M>(row_t + ti * TW, xk, a0, a1);
             }
             for (int r = 0; r < M; ++r) {
                 _mm256_store_ps(buf[ti][r], a0[r]);
@@ -402,13 +435,14 @@ static void matmul_chunk128(
     const float* const* x_rows,
     float z_out[][128]
 ) {
-    if (k2 == 4 || k2 == 6) {
+    if (k2 == 4 || k2 == 6 || k2 == 8) {
         // One decode serves every row of a pass.
         for (int r0 = 0; r0 < num_rows;) {
             const int m = std::min(num_rows - r0, 4);
             const auto run = [&]<int M>() {
                 if (k2 == 4) matmul_rows<CB, 4, M>(T, kt, nt, ni0, x_rows + r0, z_out + r0);
-                else matmul_rows<CB, 6, M>(T, kt, nt, ni0, x_rows + r0, z_out + r0);
+                else if (k2 == 6) matmul_rows<CB, 6, M>(T, kt, nt, ni0, x_rows + r0, z_out + r0);
+                else matmul_rows<CB, 8, M>(T, kt, nt, ni0, x_rows + r0, z_out + r0);
             };
             if (m == 4) run.template operator()<4>();
             else if (m == 3) run.template operator()<3>();
@@ -761,7 +795,9 @@ struct Mul1Job {
     uint32_t k2[3], rows; // twice the bits per weight of gate, up and down
     uint32_t row_idx[MAX_JOB_ROWS];
     uint32_t out_slot[MAX_JOB_ROWS];
+    uint32_t inter; // columns of gate and up, rows of down
 };
+static_assert(sizeof(Mul1Job) == 160 && offsetof(Mul1Job, inter) == 152); // `CpuMul1Job` in cpu_mul1.rs
 
 // Round to binary16 and widen again, as the GPU stores its GEMM inputs.
 static inline __m256 half8(__m256 x) {
@@ -791,7 +827,7 @@ static inline __m256 exp8(__m256 x) {
     return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), e));
 }
 
-// An expert is one ticket that rotates its input, `inter / 128` that turn it into the intermediate vector, and
+// An expert is one ticket that rotates its input, `job.inter / 128` that turn it into the intermediate vector, and
 // `dims / 128` that write its output rows. A ticket can only be claimed once all it reads is written: the first
 // unlocks the second kind, and the last of those unlocks the third. So the owner of a ticket never waits for
 // another thread, and a preempted worker holds up nothing but the ticket it is on and what that unlocks.
@@ -800,6 +836,7 @@ class Mul1Pool {
         // The batch in the upper half, then the tickets claimed so far and those unlocked, 16 bits each.
         std::atomic<uint64_t> tickets{0};
         std::atomic<uint32_t> first_left{0}; // first-half tickets not finished
+        std::atomic<uint32_t> first{0};      // first-half tickets in all. `claim` only orders by it, so it may be stale.
     };
     struct Ticket {
         size_t job, index;
@@ -810,7 +847,7 @@ class Mul1Pool {
     static constexpr int IDLE_SPINS = 1500;
 
     std::vector<std::thread> workers;
-    // The current batch in the upper half, then its experts and their first-half tickets, 16 bits each.
+    // The current batch in the upper half, then its experts.
     alignas(64) std::atomic<uint64_t> batch{0};
     alignas(64) std::atomic<uint32_t> signal{0}; // changes when there are new tickets
     alignas(64) std::atomic<uint32_t> sleeping{0};
@@ -824,7 +861,7 @@ class Mul1Pool {
     size_t row0[MAX_JOBS]; // the expert's first row in the scratch buffers
     const uint16_t* input = nullptr;
     float* output = nullptr;
-    size_t dims = 0, inter = 0;
+    size_t dims = 0, stride = 0; // floats per row of `rotated` and `hidden`
     float limit = 0.f;
     std::vector<float> rotated, hidden;
 
@@ -856,7 +893,7 @@ class Mul1Pool {
     // Gate and up GEMMs of 128 columns, then the fp32 SwiGLU of `m3tis_exl3_gateup_epilogue` (act_mode 1).
     void first_half(size_t job, size_t col0) {
         const Mul1Job& j = jobs[job];
-        const int kt = int(dims / 16), nt = int(inter / 16), ni0 = int(col0 / 16);
+        const int kt = int(dims / 16), nt = int(j.inter / 16), ni0 = int(col0 / 16);
         const float *xg[MAX_JOB_ROWS], *xu[MAX_JOB_ROWS];
         for (size_t r = 0; r < j.rows; ++r) {
             xg[r] = input_of(job, r, 0);
@@ -882,7 +919,7 @@ class Mul1Pool {
                 _mm256_store_ps(v + c, _mm256_mul_ps(act, load_half8(j.suh_d + col0 + c)));
             }
             fwht128_avx2(v);
-            float* out = hidden.data() + (row0[job] + r) * inter + col0;
+            float* out = hidden.data() + (row0[job] + r) * stride + col0;
             for (size_t c = 0; c < 128; c += 8) _mm256_storeu_ps(out + c, half8(_mm256_load_ps(v + c)));
         }
     }
@@ -890,10 +927,10 @@ class Mul1Pool {
     void second_half(size_t job, size_t col0) {
         const Mul1Job& j = jobs[job];
         const float* x[MAX_JOB_ROWS];
-        for (size_t r = 0; r < j.rows; ++r) x[r] = hidden.data() + (row0[job] + r) * inter;
+        for (size_t r = 0; r < j.rows; ++r) x[r] = hidden.data() + (row0[job] + r) * stride;
         alignas(32) float z[MAX_JOB_ROWS][128];
         matmul_chunk128<MUL1>(
-            j.down, int(j.k2[2]), int(inter / 16), int(dims / 16), int(col0 / 16), int(j.rows), x, z
+            j.down, int(j.k2[2]), int(j.inter / 16), int(dims / 16), int(col0 / 16), int(j.rows), x, z
         );
         for (size_t r = 0; r < j.rows; ++r) {
             fwht128_avx2(z[r]);
@@ -907,10 +944,11 @@ class Mul1Pool {
     // Takes a ticket that is ready to run, if there is one. Second halves come last: they unlock nothing.
     bool claim(Ticket& t) {
         const uint64_t b = batch.load(std::memory_order_acquire);
-        const size_t count = b >> 16 & 0xffff, first = b & 0xffff;
-        for (const size_t end : {first + 1, size_t(0xffff)}) {
+        const size_t count = b & 0xffffffff;
+        for (const bool second : {false, true}) {
             for (size_t job = 0; job < count; ++job) {
                 std::atomic<uint64_t>& tickets = progress[job].tickets;
+                const size_t end = second ? 0xffff : progress[job].first.load(std::memory_order_relaxed) + 1;
                 uint64_t w = tickets.load(std::memory_order_relaxed);
                 for (;;) {
                     const size_t index = w >> 16 & 0xffff;
@@ -934,7 +972,7 @@ class Mul1Pool {
     }
 
     void run(Ticket t) {
-        const size_t first = inter / 128;
+        const size_t first = size_t(jobs[t.job].inter) / 128;
         if (t.index == 0) {
             rotate_input(t.job);
             unlock(t.job, first);
@@ -1016,25 +1054,27 @@ class Mul1Pool {
         input = x;
         output = out;
         dims = width;
-        inter = mid;
+        stride = mid;
         limit = clamp;
-        size_t rows = 0;
+        size_t rows = 0, tickets = 0;
         for (size_t i = 0; i < count; ++i) {
             jobs[i] = list[i];
             row0[i] = rows;
             rows += list[i].rows;
+            tickets += 1 + size_t(list[i].inter) / 128 + dims / 128;
         }
         if (rotated.size() < 2 * rows * dims) rotated.resize(2 * rows * dims);
-        if (hidden.size() < rows * inter) hidden.resize(rows * inter);
-        const size_t first = inter / 128;
+        if (hidden.size() < rows * stride) hidden.resize(rows * stride);
         const uint64_t id = uint64_t(uint32_t(batch.load(std::memory_order_relaxed) >> 32) + 1) << 32;
-        remaining.store(count * (1 + first + dims / 128), std::memory_order_relaxed);
+        remaining.store(tickets, std::memory_order_relaxed);
         done.store(0, std::memory_order_relaxed);
         for (size_t i = 0; i < count; ++i) {
-            progress[i].first_left.store(uint32_t(first), std::memory_order_relaxed);
+            const uint32_t first = uint32_t(list[i].inter) / 128;
+            progress[i].first.store(first, std::memory_order_relaxed);
+            progress[i].first_left.store(first, std::memory_order_relaxed);
             progress[i].tickets.store(id | 1, std::memory_order_release);
         }
-        batch.store(id | count << 16 | first, std::memory_order_release);
+        batch.store(id | count, std::memory_order_release);
         signal.fetch_add(1);
         // One wake-up is all the caller pays for. The first ticket to finish wakes the other workers.
         if (sleeping.load()) signal.notify_one();
@@ -1120,6 +1160,15 @@ void m3tis_cpu_mul1_submit(
 
 void m3tis_cpu_mul1_wait(m3tis_cpu::Mul1Pool* pool) {
     pool->wait();
+}
+
+// The GEMM of 128 columns behind a job, for tests of its tiles: `z[r] = x[r] * W[:, 16 * ni0 .. 16 * ni0 + 128]`.
+void m3tis_cpu_mul1_matmul(
+    const uint32_t* trellis, int k2, int kt, int nt, int ni0, int rows, const float* x, float (*z)[128]
+) {
+    const float* x_rows[m3tis_cpu::MAX_JOB_ROWS];
+    for (int r = 0; r < rows; ++r) x_rows[r] = x + r * kt * 16;
+    m3tis_cpu::matmul_chunk128<m3tis_cpu::MUL1>(trellis, k2, kt, nt, ni0, rows, x_rows, z);
 }
 
 // Decodes `8 * n` trellis states, for tests against the GPU's decoder.

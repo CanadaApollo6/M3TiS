@@ -5563,6 +5563,7 @@ mod tests {
             experts: e_cnt,
             dims,
             inter,
+            inters: None,
             gt_ptrs: d_gt.ptr(),
             ut_ptrs: d_ut.ptr(),
             dt_ptrs: d_dt.ptr(),

@@ -87,11 +87,17 @@ pub(crate) struct DuplexSwap {
     /// Last write-back into each RAM slot.
     ram: Vec<WriteBack>,
     /// Oldest first, by VRAM partition.
-    pub spares: [VecDeque<Spare>; 2],
+    pub spares: Vec<VecDeque<Spare>>,
 }
 
 impl DuplexSwap {
-    pub fn new(ctx: &Arc<CudaContext>, ram_slots: usize, able: bool, on: bool) -> Result<Self, CudaError> {
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        ram_slots: usize,
+        partitions: usize,
+        able: bool,
+        on: bool,
+    ) -> Result<Self, CudaError> {
         Ok(Self {
             able,
             on: able && on,
@@ -99,7 +105,7 @@ impl DuplexSwap {
             lanes: [Marks::new(ctx)?, Marks::new(ctx)?],
             ordered: 0,
             ram: vec![WriteBack::NONE; ram_slots],
-            spares: Default::default(),
+            spares: vec![VecDeque::new(); partitions],
         })
     }
 

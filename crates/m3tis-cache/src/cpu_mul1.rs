@@ -121,18 +121,26 @@ pub struct CpuMul1Job {
     pub rows: u32,
     pub row_idx: [u32; MAX_ROWS],
     pub out_slot: [u32; MAX_ROWS],
+    /// Columns of gate and up, rows of down. At most the `inter` of the batch.
+    pub inter: u32,
 }
 
+// `struct Mul1Job` in exl3_cpu.cpp.
+const _: () = assert!(size_of::<CpuMul1Job>() == 160 && std::mem::offset_of!(CpuMul1Job, inter) == 152);
+
 impl CpuMul1Job {
-    /// Whether the kernel has a vectorised tile for this expert: 2 or 3 bits per weight in every
+    /// Whether the kernel has a vectorised tile for this expert: 2, 3 or 4 bits per weight in every
     /// matrix. Other widths run too, but far slower than PCIe would bring the expert over.
     pub fn is_fast(pool: &TieredExpertPool, key: usize) -> bool {
-        pool.catalog.entries[key].components.iter().all(|c| matches!(c.k2, 4 | 6))
+        let entry = &pool.catalog.entries[key];
+        !entry.is_pruned() && entry.components.iter().all(|c| matches!(c.k2, 4 | 6 | 8))
     }
 
     /// A job without rows for an expert in RAM. Waits for a write-back into its RAM slot, if one is
     /// still on its way. The slot must keep this expert until the job is done.
+    /// `None` for an expert that is not in RAM, or pruned.
     pub fn for_expert(pool: &TieredExpertPool, scales: &Exl3ScaleBank, key: usize) -> Option<Self> {
+        let inter = pool.inter(key).unwrap_or(scales.inter);
         let ([gate, up, down], k2) = pool.ram_expert_ptrs(key)?;
         let [suh_g, suh_u, svh_g, svh_u, suh_d, svh_d] =
             std::array::from_fn(|i| scales.ram_scale_ptr(i, key));
@@ -142,6 +150,7 @@ impl CpuMul1Job {
             rows: 0,
             row_idx: [0; MAX_ROWS],
             out_slot: [0; MAX_ROWS],
+            inter: inter as u32,
         })
     }
 
@@ -152,9 +161,9 @@ impl CpuMul1Job {
         self.rows += 1;
     }
 
-    /// Size of the expert's matrices, of `dims` by `inter` weights each.
-    pub fn weight_bytes(&self, dims: usize, inter: usize) -> usize {
-        dims * inter / 16 * self.k2.iter().sum::<u32>() as usize
+    /// Size of the expert's matrices, of `dims` by `self.inter` weights each.
+    pub fn weight_bytes(&self, dims: usize) -> usize {
+        dims * self.inter as usize / 16 * self.k2.iter().sum::<u32>() as usize
     }
 
     pub fn out_slots(&self) -> &[u32] {
@@ -239,11 +248,12 @@ impl CpuMul1Engine {
         unsafe { m3tis_cpu_mul1_threads(self.pool) }
     }
 
-    /// Writes FP32 expert outputs to `out[out_slot[r] * dims..][..dims]`. Returns at once.
+    /// Writes FP32 expert outputs to `out[out_slot[r] * dims..][..dims]`. Returns at once. No job may be
+    /// wider than `inter`.
     ///
     /// # Safety
     /// The pointers of each job must address immutable, complete matrices and scales of an expert of
-    /// `dims` by `inter` until the batch joins. Every `out_slot` across all jobs must be unique. Do
+    /// `dims` by `job.inter` until the batch joins. Every `out_slot` across all jobs must be unique. Do
     /// not forget the batch guard.
     pub unsafe fn submit_async<'a>(
         &'a mut self,
@@ -260,6 +270,7 @@ impl CpuMul1Engine {
         for j in jobs {
             assert!((1..=MAX_ROWS).contains(&(j.rows as usize)));
             assert!(j.k2.iter().all(|k2| (2..=16).contains(k2)));
+            assert!(j.inter > 0 && j.inter.is_multiple_of(128) && j.inter as usize <= inter);
             for r in 0..j.rows as usize {
                 assert!((j.row_idx[r] as usize) < x.len() / dims);
                 assert!((j.out_slot[r] as usize) < out.len() / dims);

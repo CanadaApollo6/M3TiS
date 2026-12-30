@@ -650,6 +650,7 @@ fn load_exl3_resident_experts(
         experts: e_cnt,
         dims: h,
         inter: padded_inter,
+        inters: None,
         swiglu_limit: 0.0,
         up_limit: 0.0,
         act_mode: 0,

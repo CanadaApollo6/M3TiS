@@ -834,19 +834,20 @@ impl SlotCache {
     }
 }
 
-/// Dual-partition compact slot cache for mixed-bitwidth `.m3tis` v2 packs (`hot` 3b slots `0..hot_cap`
-/// + `cold` 2b slots `hot_cap..hot_cap+cold_cap`), eliminating 33% dead padding on 2b experts AND
-/// physically isolating hot super-experts from cold tail evictions! For uniform v1 packs, `cold` is `None`.
+/// Slot cache with one partition per slot size, so a small expert never pads a large slot and a scan
+/// over one size never evicts another. Slots are numbered across partitions: partition 0 first.
+///
+/// Mixed-bitwidth packs use two partitions (`hot` 3b slots, then `cold` 2b slots), ragged EXL3 packs
+/// one per expert width, uniform packs only the first.
 pub struct SplitSlotCache {
-    hot: SlotCache,
-    cold: Option<SlotCache>,
-    is_cold: Vec<bool>,
-    hot_cap: usize,
+    parts: Vec<SlotCache>,
+    /// First slot of each partition.
+    bases: Vec<usize>,
+    class_of: Vec<u8>,
     pinned_count: usize,
     map: Vec<i32>,
     current: Vec<usize>,
-    hot_tmp: Vec<usize>,
-    cold_tmp: Vec<usize>,
+    demand: Vec<Vec<usize>>,
 }
 
 impl SplitSlotCache {
@@ -857,75 +858,98 @@ impl SplitSlotCache {
         is_cold: Vec<bool>,
         policy: EvictionPolicy,
     ) -> Self {
+        if cold_cap == 0 {
+            return Self::by_class(&[hot_cap], vec![0; num_keys], policy);
+        }
         assert_eq!(is_cold.len(), num_keys);
-        let hot = SlotCache::new(num_keys, hot_cap, policy);
-        let cold = if cold_cap > 0 {
-            Some(SlotCache::new(num_keys, cold_cap, policy))
-        } else {
-            None
-        };
+        Self::by_class(&[hot_cap, cold_cap], is_cold.into_iter().map(u8::from).collect(), policy)
+    }
+
+    /// `caps[c]` slots for the keys with `class_of[key] == c`.
+    fn by_class(caps: &[usize], class_of: Vec<u8>, policy: EvictionPolicy) -> Self {
+        assert!(!caps.is_empty() && caps.len() <= MAX_RAM_BUCKETS);
+        assert!(class_of.iter().all(|&c| (c as usize) < caps.len()));
+        let num_keys = class_of.len();
+        let bases = caps.iter().scan(0, |next, &cap| Some(std::mem::replace(next, *next + cap))).collect();
         Self {
-            hot,
-            cold,
-            is_cold,
-            hot_cap,
+            parts: caps.iter().map(|&cap| SlotCache::new(num_keys, cap, policy)).collect(),
+            bases,
+            class_of,
             pinned_count: 0,
             map: vec![ABSENT; num_keys],
-            current: Vec::with_capacity((hot_cap + cold_cap).min(1024)),
-            hot_tmp: Vec::with_capacity(hot_cap.min(512)),
-            cold_tmp: Vec::with_capacity(cold_cap.min(512)),
+            current: Vec::with_capacity(caps.iter().sum::<usize>().min(1024)),
+            demand: caps.iter().map(|&cap| Vec::with_capacity(cap.min(512))).collect(),
         }
     }
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.hot_cap + self.cold.as_ref().map_or(0, |c| c.capacity())
+        self.parts.iter().map(SlotCache::capacity).sum()
     }
 
     #[inline]
     pub fn free_or_evictable_capacity(&self) -> usize {
-        self.hot.free_or_evictable_capacity()
-            + self.cold.as_ref().map_or(0, SlotCache::free_or_evictable_capacity)
+        self.parts.iter().map(SlotCache::free_or_evictable_capacity).sum()
+    }
+
+    /// The partition `key` lives in.
+    #[inline]
+    fn class_of(&self, key: usize) -> usize {
+        self.class_of[key] as usize
+    }
+
+    #[inline]
+    fn is_cold(&self, key: usize) -> bool {
+        self.class_of[key] != 0
+    }
+
+    #[inline]
+    fn part(&self, key: usize) -> &SlotCache {
+        &self.parts[self.class_of(key)]
+    }
+
+    #[inline]
+    fn part_mut(&mut self, key: usize) -> (&mut SlotCache, usize) {
+        let class = self.class_of(key);
+        (&mut self.parts[class], self.bases[class])
+    }
+
+    /// Set in every partition or in none.
+    #[inline]
+    fn layer_lru(&self) -> Option<&layer_lru::LayerLru> {
+        self.parts[0].layer_lru.as_ref()
     }
 
     fn is_pinned(&self, key: usize) -> bool {
-        if self.pinned_count == 0 {
-            return false;
-        }
-        match &self.cold {
-            Some(c) if self.is_cold[key] => c.is_pinned(key),
-            _ => self.hot.is_pinned(key),
-        }
+        self.pinned_count != 0 && self.part(key).is_pinned(key)
     }
 
     pub fn pin_permanent(&mut self, key: usize) -> bool {
         if key >= self.map.len() {
             return false;
         }
-        let cache = match &mut self.cold {
-            Some(c) if self.is_cold[key] => c,
-            _ => &mut self.hot,
-        };
+        let (cache, _) = self.part_mut(key);
         let before = cache.pinned_count;
         let ready = cache.pin_permanent(key);
-        self.pinned_count += cache.pinned_count - before;
+        let added = cache.pinned_count - before;
+        self.pinned_count += added;
         ready
     }
 
+    /// Whether `used[c]` unpinned keys of every class `c` can be leased together.
     #[inline]
-    fn fits_dynamic(&self, [hot, cold]: [usize; 2]) -> bool {
-        hot <= self.hot.free_or_evictable_capacity()
-            && cold <= self.cold.as_ref().map_or(0, SlotCache::free_or_evictable_capacity)
+    fn fits_dynamic(&self, used: [usize; MAX_RAM_BUCKETS]) -> bool {
+        self.parts.iter().zip(used).all(|(p, n)| n <= p.free_or_evictable_capacity())
     }
 
     #[inline]
     pub fn hot_capacity(&self) -> usize {
-        self.hot_cap
+        self.parts[0].capacity()
     }
 
     #[inline]
     pub fn cold_capacity(&self) -> usize {
-        self.cold.as_ref().map_or(0, |c| c.capacity())
+        self.capacity() - self.hot_capacity()
     }
 
     #[inline]
@@ -940,16 +964,12 @@ impl SplitSlotCache {
 
     #[inline]
     pub fn protected_count(&self) -> usize {
-        self.hot.protected_count() + self.cold.as_ref().map_or(0, |c| c.protected_count())
+        self.parts.iter().map(SlotCache::protected_count).sum()
     }
 
     #[inline]
     pub fn hist_freq(&self, key: usize) -> u16 {
-        if self.cold.is_some() && self.is_cold[key] {
-            self.cold.as_ref().unwrap().hist_freq(key)
-        } else {
-            self.hot.hist_freq(key)
-        }
+        self.part(key).hist_freq(key)
     }
 
     #[inline]
@@ -960,90 +980,60 @@ impl SplitSlotCache {
 
     #[inline]
     pub fn promote_prewarm_soft(&mut self, key: usize) {
-        if self.cold.is_some() && self.is_cold[key] {
-            self.cold.as_mut().unwrap().promote_prewarm_soft(key);
-        } else {
-            self.hot.promote_prewarm_soft(key);
-        }
+        self.part_mut(key).0.promote_prewarm_soft(key);
     }
 
     pub fn touch_hit(&mut self, key: usize) {
-        if self.cold.is_some() && self.is_cold[key] {
-            self.cold.as_mut().unwrap().touch_hit(key);
-        } else {
-            self.hot.touch_hit(key);
-        }
+        self.part_mut(key).0.touch_hit(key);
     }
 
     #[inline]
     pub fn pending(&self, key: usize) -> Option<Ticket> {
-        if self.cold.is_some() && self.is_cold[key] {
-            self.cold.as_ref().unwrap().pending(key).map(|t| Ticket {
-                key: t.key,
-                slot: self.hot_cap + t.slot,
-                generation: t.generation,
-            })
-        } else {
-            self.hot.pending(key)
-        }
+        let base = self.bases[self.class_of(key)];
+        self.part(key).pending(key).map(|t| Ticket { slot: base + t.slot, ..t })
     }
 
     pub fn release(&mut self) {
-        self.hot.release();
-        if let Some(c) = self.cold.as_mut() {
-            c.release();
+        for p in &mut self.parts {
+            p.release();
         }
         self.current.clear();
     }
 
     pub fn protect(&mut self, keys: &[usize]) -> io::Result<()> {
-        self.hot_tmp.clear();
-        self.cold_tmp.clear();
+        for d in &mut self.demand {
+            d.clear();
+        }
         self.current.clear();
-        let has_cold = self.cold.is_some();
         for &k in keys {
-            if has_cold && self.is_cold[k] {
-                self.cold_tmp.push(k);
-            } else {
-                self.hot_tmp.push(k);
+            self.demand[self.class_of[k] as usize].push(k);
+        }
+        for i in 0..self.parts.len() {
+            if self.demand[i].is_empty() {
+                continue;
             }
-        }
-        if !self.hot_tmp.is_empty() {
-            self.hot.protect(&self.hot_tmp)?;
-            self.current.extend_from_slice(self.hot.current_keys());
-        }
-        if let Some(c) = self.cold.as_mut() {
-            if !self.cold_tmp.is_empty() {
-                if let Err(e) = c.protect(&self.cold_tmp) {
-                    self.hot.release();
-                    self.current.clear();
-                    return Err(e);
+            if let Err(e) = self.parts[i].protect(&self.demand[i]) {
+                for p in &mut self.parts[..i] {
+                    p.release();
                 }
-                self.current.extend_from_slice(c.current_keys());
+                self.current.clear();
+                return Err(e);
             }
+            self.current.extend_from_slice(self.parts[i].current_keys());
         }
         Ok(())
     }
 
     #[inline]
     pub fn has_free_slot_for(&self, key: usize) -> bool {
-        if self.cold.is_some() && self.is_cold[key] {
-            self.cold.as_ref().unwrap().free_slots() > 0
-        } else {
-            self.hot.free_slots() > 0
-        }
+        self.part(key).free_slots() > 0
     }
 
     pub fn evict_key(&mut self, key: usize) -> Option<usize> {
-        let res = if self.cold.is_some() && self.is_cold[key] {
-            self.cold.as_mut().unwrap().evict_key(key).map(|s| self.hot_cap + s)
-        } else {
-            self.hot.evict_key(key)
-        };
-        if res.is_some() {
-            self.map[key] = ABSENT;
-        }
-        res
+        let (cache, base) = self.part_mut(key);
+        let slot = base + cache.evict_key(key)?;
+        self.map[key] = ABSENT;
+        Some(slot)
     }
 
     pub fn reserve_if_hotter(
@@ -1052,44 +1042,18 @@ impl SplitSlotCache {
         in_hits: u64,
         expert_hits: &[u64],
     ) -> io::Result<Option<(Ticket, Option<usize>)>> {
-        if self.cold.is_some() && self.is_cold[key] {
-            let c = self.cold.as_mut().unwrap();
-            if let Some((t, evicted)) = c.reserve_if_hotter(key, in_hits, expert_hits)? {
-                if let Some(ok) = evicted {
-                    self.map[ok] = ABSENT;
-                }
-                Ok(Some((
-                    Ticket {
-                        key: t.key,
-                        slot: self.hot_cap + t.slot,
-                        generation: t.generation,
-                    },
-                    evicted,
-                )))
-            } else {
-                Ok(None)
-            }
-        } else if let Some((t, evicted)) = self.hot.reserve_if_hotter(key, in_hits, expert_hits)? {
-            if let Some(ok) = evicted {
-                self.map[ok] = ABSENT;
-            }
-            Ok(Some((t, evicted)))
-        } else {
-            Ok(None)
+        let (cache, base) = self.part_mut(key);
+        let taken = cache.reserve_if_hotter(key, in_hits, expert_hits)?;
+        Ok(self.unmap_evicted(taken, base))
+    }
+
+    /// Forget the expert a partition evicted and number its slot across partitions.
+    fn unmap_evicted(&mut self, taken: Option<(Ticket, Option<usize>)>, base: usize) -> Option<(Ticket, Option<usize>)> {
+        let (t, evicted) = taken?;
+        if let Some(old) = evicted {
+            self.map[old] = ABSENT;
         }
-    }
-
-    /// The partition `key` lives in: 0 (hot) or 1 (cold).
-    fn class_of(&self, key: usize) -> usize {
-        usize::from(self.cold.is_some() && self.is_cold[key])
-    }
-
-    fn class(&self, class: usize) -> &SlotCache {
-        if class == 0 { &self.hot } else { self.cold.as_ref().unwrap() }
-    }
-
-    fn class_mut(&mut self, class: usize) -> (&mut SlotCache, usize) {
-        if class == 0 { (&mut self.hot, 0) } else { (self.cold.as_mut().unwrap(), self.hot_cap) }
+        Some((Ticket { slot: base + t.slot, ..t }, evicted))
     }
 
     /// [`SlotCache::hold_colder`] in `key`'s partition.
@@ -1100,7 +1064,7 @@ impl SplitSlotCache {
         expert_hits: &[u64],
         may_leave: impl Fn(usize) -> bool,
     ) -> Option<(usize, Option<usize>)> {
-        let (cache, base) = self.class_mut(self.class_of(key));
+        let (cache, base) = self.part_mut(key);
         let (slot, old_key) = cache.hold_colder(key, in_hits, expert_hits, may_leave)?;
         if let Some(k) = old_key {
             self.map[k] = ABSENT;
@@ -1109,42 +1073,19 @@ impl SplitSlotCache {
     }
 
     fn fill_held(&mut self, key: usize, slot: usize) -> Ticket {
-        let (cache, base) = self.class_mut(self.class_of(key));
+        let (cache, base) = self.part_mut(key);
         let t = cache.fill_held(key, slot - base);
         Ticket { slot, ..t }
     }
 
     fn free_held(&mut self, class: usize, slot: usize) {
-        let (cache, base) = self.class_mut(class);
-        cache.free_held(slot - base);
+        self.parts[class].free_held(slot - self.bases[class]);
     }
 
     pub fn reserve_evict(&mut self, key: usize, is_prefetch: bool) -> io::Result<Option<(Ticket, Option<usize>)>> {
-        if self.cold.is_some() && self.is_cold[key] {
-            let c = self.cold.as_mut().unwrap();
-            if let Some((t, evicted)) = c.reserve_evict(key, is_prefetch)? {
-                if let Some(ok) = evicted {
-                    self.map[ok] = ABSENT;
-                }
-                Ok(Some((
-                    Ticket {
-                        key: t.key,
-                        slot: self.hot_cap + t.slot,
-                        generation: t.generation,
-                    },
-                    evicted,
-                )))
-            } else {
-                Ok(None)
-            }
-        } else if let Some((t, evicted)) = self.hot.reserve_evict(key, is_prefetch)? {
-            if let Some(ok) = evicted {
-                self.map[ok] = ABSENT;
-            }
-            Ok(Some((t, evicted)))
-        } else {
-            Ok(None)
-        }
+        let (cache, base) = self.part_mut(key);
+        let taken = cache.reserve_evict(key, is_prefetch)?;
+        Ok(self.unmap_evicted(taken, base))
     }
 
     pub fn reserve(&mut self, key: usize, is_prefetch: bool) -> io::Result<Option<Ticket>> {
@@ -1152,53 +1093,30 @@ impl SplitSlotCache {
     }
 
     pub fn publish(&mut self, ticket: Ticket) -> io::Result<()> {
-        if self.cold.is_some() && self.is_cold[ticket.key] {
-            let local = Ticket {
-                key: ticket.key,
-                slot: ticket.slot - self.hot_cap,
-                generation: ticket.generation,
-            };
-            self.cold.as_mut().unwrap().publish(local)?;
-        } else {
-            self.hot.publish(ticket)?;
-        }
+        let (cache, base) = self.part_mut(ticket.key);
+        cache.publish(Ticket { slot: ticket.slot - base, ..ticket })?;
         self.map[ticket.key] = ticket.slot as i32;
         Ok(())
     }
 
     pub fn abort(&mut self, ticket: Ticket) -> io::Result<()> {
-        if self.cold.is_some() && self.is_cold[ticket.key] {
-            let local = Ticket {
-                key: ticket.key,
-                slot: ticket.slot - self.hot_cap,
-                generation: ticket.generation,
-            };
-            self.cold.as_mut().unwrap().abort(local)?;
-        } else {
-            self.hot.abort(ticket)?;
-        }
-        Ok(())
+        let (cache, base) = self.part_mut(ticket.key);
+        cache.abort(Ticket { slot: ticket.slot - base, ..ticket })
     }
 
     pub fn seed_zipf_prior(&mut self, ranks: &[u32]) {
-        if self.cold.is_some() {
-            self.hot.seed_zipf_prior_filtered(ranks, Some(&self.is_cold), false);
-            self.cold
-                .as_mut()
-                .unwrap()
-                .seed_zipf_prior_filtered(ranks, Some(&self.is_cold), true);
-        } else {
-            self.hot.seed_zipf_prior(ranks);
+        for (i, p) in self.parts.iter_mut().enumerate() {
+            let mask: Vec<_> = self.class_of.iter().map(|&c| c as usize == i).collect();
+            p.seed_zipf_prior_filtered(ranks, Some(&mask), true);
         }
     }
 
     pub fn clear_entries_keep_freq(&mut self) {
-        self.hot.clear_entries_keep_freq();
-        if let Some(c) = self.cold.as_mut() {
-            c.clear_entries_keep_freq();
+        for p in &mut self.parts {
+            p.clear_entries_keep_freq();
         }
         for (k, slot) in self.map.iter_mut().enumerate() {
-            if self.hot.map[k] == ABSENT && self.cold.as_ref().is_none_or(|c| c.map[k] == ABSENT) {
+            if self.parts[self.class_of[k] as usize].map[k] == ABSENT {
                 *slot = ABSENT;
             }
         }
@@ -1207,10 +1125,14 @@ impl SplitSlotCache {
 
     #[cfg(any(test, debug_assertions))]
     pub fn assert_invariants(&self) {
-        assert_eq!(self.pinned_count, self.hot.pinned_count + self.cold.as_ref().map_or(0, |c| c.pinned_count));
-        self.hot.assert_invariants();
-        if let Some(c) = self.cold.as_ref() {
-            c.assert_invariants();
+        assert_eq!(self.pinned_count, self.parts.iter().map(|p| p.pinned_count).sum::<usize>());
+        for p in &self.parts {
+            p.assert_invariants();
+        }
+        for (k, &slot) in self.map.iter().enumerate() {
+            let base = self.bases[self.class_of(k)] as i32;
+            let local = self.part(k).map[k];
+            assert_eq!(slot, if local == ABSENT { ABSENT } else { base + local });
         }
     }
 }
@@ -1254,9 +1176,9 @@ const PREWARM_BATCH_SLOTS: usize = 16;
 pub const PF_WAVE_SLOTS: usize = 8;
 pub const PF_RING_BUFS: usize = 2;
 pub const PF_STAGE_SLOTS: usize = PF_WAVE_SLOTS * PF_RING_BUFS;
-/// Host width rows per stage buffer: a mixed-width pack can queue this many waves into one buffer
+/// Host table rows per stage buffer: a mixed-width pack can queue this many waves into one buffer
 /// before the host has to wait for a copy. Both buffers together cover 512 experts.
-const PF_K2_ROWS: usize = 32;
+const PF_META_ROWS: usize = 32;
 
 fn classify_cold_experts(
     strides: impl Iterator<Item = [usize; 3]> + Clone,
@@ -1404,12 +1326,22 @@ struct RamLayout {
 }
 
 fn ranked_experts(catalog: &PackCatalog, is_cold: &[bool], pin_first: bool) -> [Vec<usize>; 2] {
+    ranked_by_class(catalog, 2, |k| usize::from(is_cold[k]), pin_first).try_into().unwrap()
+}
+
+/// The live experts of every class, most wanted first.
+fn ranked_by_class(
+    catalog: &PackCatalog,
+    classes: usize,
+    class_of: impl Fn(usize) -> usize,
+    pin_first: bool,
+) -> Vec<Vec<usize>> {
     let epl = catalog.experts_per_layer.max(1);
     // `m3tis pack` initializes `zipf_rank = key` (`0..N`) and synthetic fixtures use `0`.
     // Only treat `zipf_rank` as a real traffic ranking when it differs from both defaults;
     // otherwise pin the widest (highest-saliency REAP++) experts first to minimize RAM slab bytes.
     let has_real_zipf = !has_default_identity_ranks(catalog);
-    let mut groups = [Vec::new(), Vec::new()];
+    let mut groups = vec![Vec::new(); classes];
     // Calibrated ranks are a dense permutation. Partition them in linear time
     // while trying cutoffs. Older packs can have gaps or duplicate ranks.
     if has_real_zipf && !pin_first {
@@ -1423,14 +1355,14 @@ fn ranked_experts(catalog: &PackCatalog, is_cold: &[bool], pin_first: bool) -> [
         });
         if dense {
             for key in order.into_iter().filter(|&k| k != usize::MAX) {
-                groups[usize::from(is_cold[key])].push(key);
+                groups[class_of(key)].push(key);
             }
             return groups;
         }
     }
     for (k, entry) in catalog.entries.iter().enumerate() {
         if !entry.is_pruned() {
-            groups[usize::from(is_cold[k])].push(k);
+            groups[class_of(k)].push(k);
         }
     }
     for group in &mut groups {
@@ -1488,8 +1420,8 @@ fn classify_ram_buckets_dp(
         };
         let sizes: Vec<_> = starts.windows(2).map(|w| maxima(w[0], w[1])).collect();
         let count = n.min(limit);
-        let mut cost = vec![[u128::MAX; MAX_RAM_BUCKETS / 2 + 1]; n + 1];
-        let mut prev = vec![[0; MAX_RAM_BUCKETS / 2 + 1]; n + 1];
+        let mut cost = vec![[u128::MAX; MAX_RAM_BUCKETS + 1]; n + 1];
+        let mut prev = vec![[0; MAX_RAM_BUCKETS + 1]; n + 1];
         cost[0][0] = 0;
         for end in 1..=n {
             let mut stride = [0usize; 3];
@@ -1835,11 +1767,11 @@ impl MultiBucketRamCache {
     }
 
     fn can_demand(&self, vram: &SplitSlotCache, keys: &[usize], pending: &[Option<Ticket>]) -> bool {
-        let mut dynamic = [0; 2];
+        let mut dynamic = [0; MAX_RAM_BUCKETS];
         let mut ram = [0; MAX_RAM_BUCKETS];
         for &key in keys {
             if !vram.is_pinned(key) {
-                dynamic[vram.is_cold[key] as usize] += 1;
+                dynamic[vram.class_of(key)] += 1;
             }
             if vram.peek(key).is_none() {
                 ram[self.bucket_of[key] as usize] += 1;
@@ -2047,15 +1979,17 @@ impl MultiBucketRamCache {
         &self, catalog: &PackCatalog, vram: &SplitSlotCache,
         fill_cold: bool, keep_hot: bool,
     ) -> PrewarmPlan {
-        let lru = vram.hot.layer_lru.as_ref();
-        let ranked = ranked_experts(catalog, &vram.is_cold, lru.is_some_and(|l| l.pin_first));
+        let lru = vram.layer_lru();
+        let ranked = ranked_by_class(
+            catalog, vram.parts.len(), |k| vram.class_of(k), lru.is_some_and(|l| l.pin_first),
+        );
         let mut pins = Vec::new();
         let mut dynamic = Vec::new();
         let mut soft_vram = Vec::new();
         let mut per_bucket = vec![Vec::new(); self.buckets.len()];
         for (side, keys) in ranked.iter().enumerate() {
-            if side == 1 && !fill_cold { continue; }
-            let take = keys.len().min([vram.hot_capacity(), vram.cold_capacity()][side]);
+            if side > 0 && !fill_cold { continue; }
+            let take = keys.len().min(vram.parts[side].capacity());
             let fixed = match self.residency {
                 RamResidency::Resident { pins } => pins[side],
                 _ => 0,
@@ -2543,9 +2477,109 @@ struct PoolLayout {
     ahead_slots: usize,
     slots: ExpertSlotBudget,
     layout: RamLayout,
+    /// VRAM slots of every class of `layout`, for packs split by width instead of hot and cold.
+    by_width: Option<Vec<usize>>,
+}
+
+/// RAM slots a width class keeps free beyond the experts VRAM has no room for. Every swap parks its
+/// victim in one until its batch ends, and duplex swaps hold a few more.
+const WIDTH_SLACK: usize = duplex::SPARES + duplex::MIN_FREE_RAM + 10;
+
+/// Raise `slots` towards `limit` in `order` while `budget` lasts. The first `slots[c]` experts of
+/// class `c` in that order are already paid for.
+fn grow_slots(slots: &mut [usize], limit: &[usize], bytes: &[usize], order: &[u8], budget: &mut usize) {
+    let mut seen = vec![0; slots.len()];
+    for &c in order {
+        let c = c as usize;
+        seen[c] += 1;
+        if seen[c] > slots[c] && slots[c] < limit[c] && bytes[c] <= *budget {
+            slots[c] += 1;
+            *budget -= bytes[c];
+        }
+    }
 }
 
 impl PoolLayout {
+    /// One partition per expert size in VRAM, and the same one in RAM, so experts of different
+    /// widths never pad each other. Experts live in either tier and swap within their own class.
+    fn by_width(catalog: &PackCatalog, mut vram: usize, mut ram: usize) -> Self {
+        let total = catalog.total_experts();
+        let epl = catalog.experts_per_layer;
+        let mut layout = classify_ram_buckets_dp(catalog, &vec![false; total], MAX_RAM_BUCKETS);
+        layout.residency = RamResidency::Legacy;
+        let classes = layout.classes.len();
+        let live: Vec<_> = layout.classes.iter().map(|c| c.live).collect();
+        let bytes: Vec<_> = layout.classes.iter().map(RamClass::bytes).collect();
+        let stage_bytes = PF_STAGE_SLOTS * catalog.max_strides.iter().sum::<usize>();
+        if vram > stage_bytes * 2 {
+            vram -= stage_bytes;
+        }
+        let ahead_slots = if ram < 4 << 30 { 0 } else { layer_stream::AHEAD_RING_SLOTS };
+
+        // A whole layer has to fit at once, whatever the budget.
+        let mut widest_layer = vec![0; classes];
+        let mut by_layer = [vec![0; catalog.layers], vec![0; catalog.layers]];
+        for (l, layer) in catalog.entries.chunks(epl).enumerate() {
+            let mut n = vec![0; classes];
+            for e in layer.iter().filter(|e| !e.is_pruned()) {
+                n[layout.bucket_of[e.key] as usize] += 1;
+            }
+            by_layer[0][l] = n[0];
+            by_layer[1][l] = n[1..].iter().sum();
+            for (widest, n) in widest_layer.iter_mut().zip(n) {
+                *widest = n.max(*widest);
+            }
+        }
+        // Reading an expert back costs in proportion to its size, so a byte of VRAM is worth the same
+        // for every width: go by rank alone. Without ranks, give each class the same share.
+        let profiled = !has_default_identity_ranks(catalog);
+        let mut seen = vec![0u64; classes];
+        let mut order: Vec<_> = catalog.entries.iter().filter(|e| !e.is_pruned()).map(|e| {
+            let c = layout.bucket_of[e.key];
+            let i = &mut seen[c as usize];
+            *i += 1;
+            let at = if profiled { e.zipf_rank as u64 } else { (*i << 32) / live[c as usize] as u64 };
+            (at, c)
+        }).collect();
+        order.sort_unstable();
+        let order: Vec<_> = order.into_iter().map(|(_, c)| c).collect();
+
+        let floor = |least: usize, spare: usize| -> Vec<usize> {
+            widest_layer.iter().zip(&live).map(|(&n, &live)| (n + spare).max(least).min(live)).collect()
+        };
+        let cost = |slots: &[usize]| slots.iter().zip(&bytes).map(|(n, b)| n * b).sum::<usize>();
+        let mut in_vram = floor(16, 0);
+        vram = vram.saturating_sub(cost(&in_vram));
+        grow_slots(&mut in_vram, &live, &bytes, &order, &mut vram);
+
+        let mut in_ram = floor(32, MAX_SPEC_INFLIGHT);
+        ram = ram.saturating_sub(cost(&in_ram));
+        for slack in [0, WIDTH_SLACK, usize::MAX] {
+            let limit: Vec<_> = live.iter().zip(&in_vram)
+                .map(|(&n, &v)| (n - v).saturating_add(slack).min(n)).collect();
+            grow_slots(&mut in_ram, &limit, &bytes, &order, &mut ram);
+        }
+        for (i, (class, &cap)) in layout.classes.iter_mut().zip(&in_ram).enumerate() {
+            class.is_vram_cold = i != 0;
+            class.cap = cap;
+        }
+        let split = |slots: &[usize]| (slots[0], slots[1..].iter().sum());
+        let [hot_by_layer, cold_by_layer] = by_layer;
+        Self {
+            packed: None,
+            is_cold: layout.bucket_of.iter().map(|&c| c != 0).collect(),
+            cold_strides: layout.classes.get(1).map_or([0; 3], |c| c.strides),
+            hot_by_layer,
+            cold_by_layer,
+            ahead_slots,
+            slots: ExpertSlotBudget {
+                vram: split(&in_vram), ram: split(&in_ram), pin_first: false, keep_hot_in_ram: false,
+            },
+            layout,
+            by_width: Some(in_vram),
+        }
+    }
+
     fn plan(catalog: &PackCatalog, vram: usize, ram: usize, mode: SlotMode) -> io::Result<Self> {
         let mode = match mode {
             SlotMode::Packed(shape) if !shape.compatible(catalog) => SlotMode::LayerWide,
@@ -2670,7 +2704,7 @@ impl PoolLayout {
         {
             return Ok(Self {
                 packed: Some(packed), is_cold, cold_strides, hot_by_layer, cold_by_layer,
-                ahead_slots: 0, slots, layout,
+                ahead_slots: 0, slots, layout, by_width: None,
             });
         }
         let budget_mode = if is_native_mx && matches!(slot_mode, SlotMode::LayerWide | SlotMode::Packed(_)) {
@@ -2712,7 +2746,10 @@ impl PoolLayout {
             let (s, l) = plan_with(default_ahead_slots)?;
             (default_ahead_slots, s, l)
         };
-        Ok(Self { packed: None, is_cold, cold_strides, hot_by_layer, cold_by_layer, ahead_slots, slots, layout })
+        Ok(Self {
+            packed: None, is_cold, cold_strides, hot_by_layer, cold_by_layer, ahead_slots, slots, layout,
+            by_width: None,
+        })
     }
 }
 
@@ -2756,6 +2793,39 @@ pub struct LayerPrefetchPlan {
     boundaries: Vec<usize>,
 }
 
+/// The half-bits of gate, up and down, then the EXL3 width where it is known.
+fn slot_meta(catalog: &PackCatalog, inters: Option<&[u32]>, key: usize) -> [i32; 4] {
+    let [g, u, d] = catalog.entries[key].components.map(|c| c.k2 as i32);
+    [g, u, d, inters.map_or(0, |all| all[key] as i32)]
+}
+
+/// The slots of one [`SplitSlotCache`] partition inside the VRAM slabs.
+struct VramPart {
+    slot_base: usize,
+    byte_base: [usize; 3],
+    strides: [usize; 3],
+}
+
+impl VramPart {
+    /// One partition of `caps[i]` slots of `strides[i]` bytes after another, and the slab sizes.
+    fn lay_out(caps: impl Iterator<Item = usize>, strides: &[[usize; 3]]) -> (Vec<Self>, [usize; 3]) {
+        let mut slot_base = 0;
+        let mut byte_base = [0; 3];
+        let parts = caps.zip(strides).map(|(cap, &strides)| {
+            let part = Self { slot_base, byte_base, strides };
+            slot_base += cap;
+            byte_base = std::array::from_fn(|p| byte_base[p] + cap * strides[p]);
+            part
+        }).collect();
+        (parts, byte_base)
+    }
+
+    fn offset(parts: &[Self], comp: usize, slot: usize) -> usize {
+        let part = parts.iter().rev().find(|p| p.slot_base <= slot).unwrap();
+        part.byte_base[comp] + (slot - part.slot_base) * part.strides[comp]
+    }
+}
+
 struct LayerWriteback {
     stream: Stream,
     uploaded: Vec<Event>,
@@ -2786,20 +2856,23 @@ pub struct TieredExpertPool {
     packed: Option<PackedLayout>,
     pub ram_cache: MultiBucketRamCache,
     hot_strides: [usize; 3],
-    cold_strides: [usize; 3],
-    vram_hot_slots: usize,
-    vram_cold_slots: usize,
+    vram_parts: Vec<VramPart>,
     ram_hot_slots: usize,
     ram_cold_slots: usize,
     keep_hot_in_ram: bool,
+    /// EXL3 width of every expert, 0 if pruned. Known to pools opened with [`Self::open_exl3`].
+    inters: Option<Vec<u32>>,
     vram_slabs: [DeviceBuf; 3],
     ram_slabs: [PinnedHostBuf; 3],
     host_map: PinnedHostBuf,
     dev_map: DeviceBuf,
-    h_k2: [PinnedHostBuf; 3],
-    d_k2: [DeviceBuf; 3],
+    /// What kernels look up by slot: the half-bits of gate, up and down, then on ragged packs the
+    /// width. `i32` each.
+    h_slot_meta: Vec<PinnedHostBuf>,
+    d_slot_meta: Vec<DeviceBuf>,
+    /// Slots whose device entries are out of date.
+    stale_meta: Vec<usize>,
     is_mixed: bool,
-    k2_dirty: bool,
     dev_map_dirty: bool,
     pub copy_stream: Stream,
     copy_done: Event,
@@ -2821,9 +2894,10 @@ pub struct TieredExpertPool {
     layer_writeback: Option<LayerWriteback>,
     pub layer_writeback_bytes: u64,
     pf_stage_ptrs: [DeviceBuf; 3],
-    pf_h_k2: [[PinnedHostBuf; 3]; PF_RING_BUFS], // [PF_K2_ROWS, PF_WAVE_SLOTS] i32 each
-    pf_k2_next: [usize; PF_RING_BUFS],           // first row no queued copy reads
-    pf_d_k2: [DeviceBuf; 3],
+    // Same tables as `h_slot_meta`, for the stage slots.
+    pf_h_meta: [Vec<PinnedHostBuf>; PF_RING_BUFS], // [PF_META_ROWS, PF_WAVE_SLOTS] i32 each
+    pf_meta_next: [usize; PF_RING_BUFS],           // first row no queued copy reads
+    pf_d_meta: Vec<DeviceBuf>,
     pf_copy_done: [Event; PF_RING_BUFS],
     pf_compute_done: [Event; PF_RING_BUFS],
     pf_copy_armed: [bool; PF_RING_BUFS],
@@ -2868,7 +2942,27 @@ impl TieredExpertPool {
         policy: EvictionPolicy,
         want_sqpoll: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerWide, false)
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerWide, false, None)
+    }
+
+    /// [`Self::open`] for EXL3 experts of `dims` x at most `max_inter`. A ragged pack, whose experts
+    /// keep different numbers of intermediate channels, gets one slot size per width in both tiers.
+    /// Its engine must pass [`Self::vram_inter_ptr`] and [`Self::pf_stage_inter_ptr`] to the kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_exl3(
+        ctx: &Arc<CudaContext>,
+        pack_path: &Path,
+        vram_gib: f64,
+        ram_gib: f64,
+        policy: EvictionPolicy,
+        want_sqpoll: bool,
+        dims: usize,
+        max_inter: usize,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_inner(
+            ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerWide, false,
+            Some((dims, max_inter)),
+        )
     }
 
     /// Opt in only for engines that translate logical VRAM slots to block indices
@@ -2883,7 +2977,7 @@ impl TieredExpertPool {
         packing: Option<MxVram>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mode = packing.map_or(SlotMode::LayerWide, SlotMode::Packed);
-        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, mode, false)
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, mode, false, None)
     }
 
     /// Use smaller hot partitions when the caller bounds each cache demand.
@@ -2898,7 +2992,7 @@ impl TieredExpertPool {
         want_sqpoll: bool,
         max_demand_keys: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::Bounded(max_demand_keys), false)
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::Bounded(max_demand_keys), false, None)
     }
 
     /// Use per-layer VRAM recency for Flash-Next. Preserve the physical widths of the slabs.
@@ -2925,9 +3019,10 @@ impl TieredExpertPool {
         decode_width: usize,
         prioritized_io: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerLru(decode_width), prioritized_io)
+        Self::open_inner(ctx, pack_path, vram_gib, ram_gib, policy, want_sqpoll, SlotMode::LayerLru(decode_width), prioritized_io, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_inner(
         ctx: &Arc<CudaContext>,
         pack_path: &Path,
@@ -2937,8 +3032,12 @@ impl TieredExpertPool {
         want_sqpoll: bool,
         slot_mode: SlotMode,
         prioritized_io: bool,
+        exl3: Option<(usize, usize)>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let catalog = PackCatalog::open(pack_path)?;
+        let inters = exl3.map(|(dims, inter)| catalog.exl3_inters(dims, inter)).transpose()?;
+        let ragged = inters.as_ref().zip(exl3)
+            .is_some_and(|(all, (_, inter))| all.iter().any(|&n| n != 0 && n as usize != inter));
         let layer_decode_width = match slot_mode {
             SlotMode::LayerLru(width) => Some(width),
             _ => None,
@@ -2948,13 +3047,29 @@ impl TieredExpertPool {
         let hot_strides = catalog.max_strides;
         let epl = catalog.experts_per_layer;
         let layer_lru = layer_decode_width.is_some();
+        let vram_bytes = (vram_gib * (1u64 << 30) as f64) as usize;
+        let ram_bytes = (ram_gib * (1u64 << 30) as f64) as usize;
         let PoolLayout {
-            packed, is_cold, cold_strides, hot_by_layer, cold_by_layer, ahead_slots, slots, layout,
-        } = PoolLayout::plan(
-            &catalog, (vram_gib * (1u64 << 30) as f64) as usize,
-            (ram_gib * (1u64 << 30) as f64) as usize, slot_mode,
-        )?;
+            packed, is_cold, cold_strides, hot_by_layer, cold_by_layer, ahead_slots, slots, layout, by_width,
+        } = if ragged {
+            PoolLayout::by_width(&catalog, vram_bytes, ram_bytes)
+        } else {
+            PoolLayout::plan(&catalog, vram_bytes, ram_bytes, slot_mode)?
+        };
         let (vram_hot_slots, vram_cold_slots) = slots.vram;
+        let vram_policy = if layer_lru { EvictionPolicy::PlainClock } else { policy };
+        let (mut vram_cache, class_strides): (_, Vec<_>) = match by_width {
+            Some(caps) => (
+                SplitSlotCache::by_class(&caps, layout.bucket_of.clone(), vram_policy),
+                layout.classes.iter().map(|c| c.strides).collect(),
+            ),
+            None => (
+                SplitSlotCache::new(total, vram_hot_slots, vram_cold_slots, is_cold, vram_policy),
+                vec![hot_strides, cold_strides],
+            ),
+        };
+        let (vram_parts, vram_slab_bytes) =
+            VramPart::lay_out(vram_cache.parts.iter().map(SlotCache::capacity), &class_strides);
         let pin_first = slots.pin_first;
         let keep_hot_in_ram = slots.keep_hot_in_ram && layout.residency == RamResidency::Legacy;
         let mut ram_cache = MultiBucketRamCache::new(layout, policy);
@@ -2967,7 +3082,7 @@ impl TieredExpertPool {
                 ram_hot_slots += b.cache.capacity();
             }
         }
-        let vram_slots = vram_hot_slots + vram_cold_slots;
+        let vram_slots = vram_cache.capacity();
 
         let file = DirectFile::open(pack_path)?;
         let mut io = if prioritized_io {
@@ -2978,10 +3093,7 @@ impl TieredExpertPool {
         let mut vram_slabs_v = Vec::with_capacity(3);
         let mut ram_slabs_v = Vec::with_capacity(3);
         for p in 0..3 {
-            let vb = packed.as_ref().map_or_else(
-                || vram_hot_slots * hot_strides[p] + vram_cold_slots * cold_strides[p],
-                |layout| layout.slab_bytes(p),
-            );
+            let vb = packed.as_ref().map_or(vram_slab_bytes[p], |layout| layout.slab_bytes(p));
             let rb = ram_cache.slab_bytes[p];
             vram_slabs_v.push(ctx.alloc_device(vb)?);
             ram_slabs_v.push(ctx.alloc_pinned(rb)?);
@@ -3023,52 +3135,33 @@ impl TieredExpertPool {
         host_map.as_i32_mut().fill(ABSENT);
         let dev_map = ctx.alloc_device(map_bytes)?;
 
-        // Per-slot EXL3 k2 tables (2 * bits) for gate/up/down -> hot slots prefilled with hot bits, cold with cold bits!
-        let first_live_k2 = catalog
-            .entries
-            .iter()
-            .find(|e| !e.is_pruned())
-            .map(|e| e.components.map(|c| c.k2))
+        // Every slot starts with the half-bits (and width) of the first expert of its class.
+        let slot_meta = |key: usize| slot_meta(&catalog, inters.as_deref(), key);
+        let first_live = catalog.entries.iter().position(|e| !e.is_pruned())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pack has zero live experts"))?;
-        let first_hot_k2 = catalog
-            .entries
-            .iter()
-            .enumerate()
-            .find(|&(k, e)| !e.is_pruned() && !is_cold[k])
-            .map(|(_, e)| e.components.map(|c| c.k2))
-            .unwrap_or(first_live_k2);
-        let first_cold_k2 = catalog
-            .entries
-            .iter()
-            .enumerate()
-            .find(|&(k, e)| !e.is_pruned() && is_cold[k])
-            .map(|(_, e)| e.components.map(|c| c.k2))
-            .unwrap_or(first_hot_k2);
-        let is_mixed = catalog.entries.iter().filter(|e| !e.is_pruned()).any(|e| {
-            e.components[0].k2 != first_hot_k2[0]
-                || e.components[1].k2 != first_hot_k2[1]
-                || e.components[2].k2 != first_hot_k2[2]
-        });
-        let k2_bytes = vram_slots * std::mem::size_of::<i32>();
-        let mut h_k2_vec = Vec::with_capacity(3);
-        let mut d_k2_vec = Vec::with_capacity(3);
+        let first_of: Vec<_> = (0..vram_cache.parts.len()).map(|c| {
+            let first = (0..total).find(|&k| !catalog.entries[k].is_pruned() && vram_cache.class_of(k) == c);
+            slot_meta(first.unwrap_or(first_live))
+        }).collect();
+        let is_mixed = (0..total)
+            .any(|k| !catalog.entries[k].is_pruned() && slot_meta(k)[..3] != first_of[0][..3]);
+        let tables = if ragged { 4 } else { 3 };
+        let table_bytes = vram_slots * std::mem::size_of::<i32>();
+        let mut h_slot_meta = Vec::with_capacity(tables);
+        let mut d_slot_meta = Vec::with_capacity(tables);
         let copy_stream = ctx.stream()?;
-        for p in 0..3 {
-            let mut hk = ctx.alloc_pinned(k2_bytes)?;
-            {
-                let sl = hk.as_i32_mut();
-                sl[..vram_hot_slots].fill(first_hot_k2[p] as i32);
-                sl[vram_hot_slots..vram_slots].fill(first_cold_k2[p] as i32);
+        for t in 0..tables {
+            let mut host = ctx.alloc_pinned(table_bytes)?;
+            for ((part, &base), first) in vram_cache.parts.iter().zip(&vram_cache.bases).zip(&first_of) {
+                host.as_i32_mut()[base..base + part.capacity()].fill(first[t]);
             }
-            let dk = ctx.alloc_device(k2_bytes)?;
+            let dev = ctx.alloc_device(table_bytes)?;
             unsafe {
-                copy_stream.htod_async(dk.ptr(), hk.as_ptr(), k2_bytes)?;
+                copy_stream.htod_async(dev.ptr(), host.as_ptr(), table_bytes)?;
             }
-            h_k2_vec.push(hk);
-            d_k2_vec.push(dk);
+            h_slot_meta.push(host);
+            d_slot_meta.push(dev);
         }
-        let h_k2: [PinnedHostBuf; 3] = h_k2_vec.try_into().ok().unwrap();
-        let d_k2: [DeviceBuf; 3] = d_k2_vec.try_into().ok().unwrap();
 
         copy_stream.memset_d32_async(dev_map.ptr(), ABSENT as u32, total)?;
         copy_stream.synchronize()?;
@@ -3076,11 +3169,8 @@ impl TieredExpertPool {
         let copy_done = ctx.event()?;
         let prev_compute_done = ctx.event()?;
 
-        // Pre-populate streaming prefill VRAM pointer tables & per-buffer k2 metadata
+        // Pre-populate streaming prefill VRAM pointer tables & per-buffer slot metadata
         let mut pf_stage_ptrs_v = Vec::with_capacity(3);
-        let mut pf_d_k2_v = Vec::with_capacity(3);
-        let mut pf_h_k2_0 = Vec::with_capacity(3);
-        let mut pf_h_k2_1 = Vec::with_capacity(3);
         for p in 0..3 {
             let mut h_ptrs = vec![0u64; PF_STAGE_SLOTS];
             let base = pf_stage_vram[p].ptr();
@@ -3092,25 +3182,20 @@ impl TieredExpertPool {
                 copy_stream.htod_async(d_ptrs.ptr(), h_ptrs.as_ptr() as *const u8, PF_STAGE_SLOTS * 8)?;
             }
             pf_stage_ptrs_v.push(d_ptrs);
-            let d_k2_buf = ctx.alloc_device(PF_STAGE_SLOTS * 4)?;
-            if !is_mixed {
-                let uni = first_hot_k2[p] as i32;
-                let init_k2 = vec![uni; PF_STAGE_SLOTS];
-                unsafe {
-                    copy_stream.htod_async(d_k2_buf.ptr(), init_k2.as_ptr() as *const u8, PF_STAGE_SLOTS * 4)?;
-                }
+        }
+        let mut pf_d_meta = Vec::with_capacity(tables);
+        let mut pf_h_meta: [Vec<PinnedHostBuf>; PF_RING_BUFS] = Default::default();
+        for t in 0..tables {
+            let table = ctx.alloc_device(PF_STAGE_SLOTS * 4)?;
+            // Waves of mixed or ragged packs bring their own values.
+            copy_stream.memset_d32_async(table.ptr(), first_of[0][t] as u32, PF_STAGE_SLOTS)?;
+            pf_d_meta.push(table);
+            for rows in &mut pf_h_meta {
+                rows.push(ctx.alloc_pinned(PF_META_ROWS * PF_WAVE_SLOTS * 4)?);
             }
-            pf_d_k2_v.push(d_k2_buf);
-            pf_h_k2_0.push(ctx.alloc_pinned(PF_K2_ROWS * PF_WAVE_SLOTS * 4)?);
-            pf_h_k2_1.push(ctx.alloc_pinned(PF_K2_ROWS * PF_WAVE_SLOTS * 4)?);
         }
         copy_stream.synchronize()?;
         let pf_stage_ptrs: [DeviceBuf; 3] = pf_stage_ptrs_v.try_into().ok().unwrap();
-        let pf_d_k2: [DeviceBuf; 3] = pf_d_k2_v.try_into().ok().unwrap();
-        let pf_h_k2: [[PinnedHostBuf; 3]; PF_RING_BUFS] = [
-            pf_h_k2_0.try_into().ok().unwrap(),
-            pf_h_k2_1.try_into().ok().unwrap(),
-        ];
         let pf_copy_done = [ctx.event()?, ctx.event()?];
         let pf_compute_done = [ctx.event()?, ctx.event()?];
         let ahead = if ahead_slots > 0 {
@@ -3119,12 +3204,10 @@ impl TieredExpertPool {
             None
         };
 
-        let vram_policy = if layer_lru { EvictionPolicy::PlainClock } else { policy };
-        let mut vram_cache = SplitSlotCache::new(total, vram_hot_slots, vram_cold_slots, is_cold, vram_policy);
         if let Some(decode_width) = layer_decode_width {
-            vram_cache.hot.layer_lru = Some(layer_lru::LayerLru::new(&hot_by_layer, epl, vram_hot_slots, pin_first, decode_width));
-            if let Some(cold) = &mut vram_cache.cold {
-                cold.layer_lru = Some(layer_lru::LayerLru::new(&cold_by_layer, epl, vram_cold_slots, pin_first, decode_width));
+            for (part, by_layer) in vram_cache.parts.iter_mut().zip([&hot_by_layer, &cold_by_layer]) {
+                let slots = part.capacity();
+                part.layer_lru = Some(layer_lru::LayerLru::new(by_layer, epl, slots, pin_first, decode_width));
             }
         }
         if catalog.version != m3tis_format::PackVersion::V1Uniform {
@@ -3136,7 +3219,7 @@ impl TieredExpertPool {
         // Only an exclusive pool writes victims back.
         let duplex = if ram_cache.residency == RamResidency::Legacy && layer_decode_width.is_none() {
             let on = std::env::var("M3TIS_DUPLEX_SWAP").map_or(true, |v| v != "0");
-            Some(DuplexSwap::new(ctx, ram_cache.capacity(), packed.is_none(), on)?)
+            Some(DuplexSwap::new(ctx, ram_cache.capacity(), vram_cache.parts.len(), packed.is_none(), on)?)
         } else {
             None
         };
@@ -3150,20 +3233,19 @@ impl TieredExpertPool {
             file,
             io,
             hot_strides,
-            cold_strides,
-            vram_hot_slots,
-            vram_cold_slots,
+            vram_parts,
             ram_hot_slots,
             ram_cold_slots,
             keep_hot_in_ram,
+            inters,
             vram_slabs,
             ram_slabs,
             host_map,
             dev_map,
-            h_k2,
-            d_k2,
+            h_slot_meta,
+            d_slot_meta,
+            stale_meta: Vec::new(),
             is_mixed,
-            k2_dirty: false,
             dev_map_dirty: false,
             copy_stream,
             copy_done,
@@ -3186,9 +3268,9 @@ impl TieredExpertPool {
             } else { None },
             layer_writeback_bytes: 0,
             pf_stage_ptrs,
-            pf_h_k2,
-            pf_k2_next: [0; PF_RING_BUFS],
-            pf_d_k2,
+            pf_h_meta,
+            pf_meta_next: [0; PF_RING_BUFS],
+            pf_d_meta,
             pf_copy_done,
             pf_compute_done,
             pf_copy_armed: [false; PF_RING_BUFS],
@@ -3226,11 +3308,8 @@ impl TieredExpertPool {
     pub fn vram_slot_byte_offset(&self, comp: usize, vslot: usize) -> usize {
         if let Some(packed) = &self.packed {
             packed.offset(comp, vslot)
-        } else if vslot < self.vram_hot_slots {
-            vslot * self.hot_strides[comp]
         } else {
-            self.vram_hot_slots * self.hot_strides[comp]
-                + (vslot - self.vram_hot_slots) * self.cold_strides[comp]
+            VramPart::offset(&self.vram_parts, comp, vslot)
         }
     }
 
@@ -3259,10 +3338,14 @@ impl TieredExpertPool {
 
     pub fn fits_exclusive_vram_plus_ram(&self) -> bool {
         match self.ram_cache.residency {
+            // Both tiers split the experts into the same classes.
             RamResidency::Legacy => {
-                let (hot, cold) = self.live_hot_cold_counts();
-                self.vram_hot_slots + self.ram_hot_slots >= hot
-                    && self.vram_cold_slots + self.ram_cold_slots >= cold
+                let mut live = [0; MAX_RAM_BUCKETS];
+                for (k, _) in self.catalog.entries.iter().enumerate().filter(|(_, e)| !e.is_pruned()) {
+                    live[self.vram_cache.class_of(k)] += 1;
+                }
+                let ram = self.ram_cache.capacities();
+                self.vram_cache.parts.iter().zip(ram).zip(live).all(|((vram, ram), n)| vram.capacity() + ram >= n)
             }
             RamResidency::Partial => false,
             RamResidency::Resident { .. } => true,
@@ -3284,22 +3367,17 @@ impl TieredExpertPool {
     pub fn stage_next_prefill_layer(&mut self, current: usize, next: usize, scales: &mut scales::Exl3ScaleBank)
         -> Result<usize, Box<dyn std::error::Error>> {
         let n = self.catalog.experts_per_layer;
-        let first_pinned = self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
-        let mut hot = 0;
-        let mut cold = 0;
+        let first_pinned = self.vram_cache.layer_lru().is_some_and(|lru| lru.pin_first);
+        let mut used = [0; MAX_RAM_BUCKETS];
         for l in [Some(current), Some(next), (first_pinned && current != 0 && next != 0).then_some(0)].into_iter().flatten() {
             for k in l * n..(l + 1) * n {
                 if self.catalog.entries[k].is_pruned() || self.vram_cache.is_pinned(k) {
                     continue;
                 }
-                if self.vram_cache.cold.is_some() && self.vram_cache.is_cold[k] {
-                    cold += 1;
-                } else {
-                    hot += 1;
-                }
+                used[self.vram_cache.class_of(k)] += 1;
             }
         }
-        if !self.vram_cache.fits_dynamic([hot, cold]) { return Ok(0); }
+        if !self.vram_cache.fits_dynamic(used) { return Ok(0); }
         let next_live_keys: Vec<usize> = (next * n..(next + 1) * n)
             .filter(|&k| !self.catalog.entries[k].is_pruned())
             .collect();
@@ -3419,15 +3497,15 @@ impl TieredExpertPool {
     /// A layer-wide lease must fit both physical widths, including the permanent first layer.
     pub fn can_lease_layer(&self, layer: usize) -> bool {
         let n = self.catalog.experts_per_layer;
-        let first_pinned = layer > 0 && self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first);
-        let mut vram = [0; 2];
+        let first_pinned = layer > 0 && self.vram_cache.layer_lru().is_some_and(|lru| lru.pin_first);
+        let mut vram = [0; MAX_RAM_BUCKETS];
         let mut ram = [0; MAX_RAM_BUCKETS];
         for l in [Some(layer), first_pinned.then_some(0)].into_iter().flatten() {
             for k in l * n..(l + 1) * n {
                 if self.catalog.entries[k].is_pruned() || self.vram_cache.is_pinned(k) {
                     continue;
                 }
-                vram[self.vram_cache.is_cold[k] as usize] += 1;
+                vram[self.vram_cache.class_of(k)] += 1;
                 if l == layer {
                     ram[self.ram_cache.bucket_of[k] as usize] += 1;
                 }
@@ -3500,7 +3578,7 @@ impl TieredExpertPool {
 
     /// Load the pinned first layer once. Small pools need those slots for wide demands.
     pub fn prewarm_first_layer(&mut self, stream: &Stream, scales: &mut scales::Exl3ScaleBank) -> Result<usize, Box<dyn std::error::Error>> {
-        if !self.vram_cache.hot.layer_lru.as_ref().is_some_and(|lru| lru.pin_first) {
+        if !self.vram_cache.layer_lru().is_some_and(|lru| lru.pin_first) {
             return Ok(0);
         }
         let n = self.catalog.experts_per_layer;
@@ -3553,7 +3631,7 @@ impl TieredExpertPool {
 
     #[inline]
     pub fn vram_hot_cold_slots(&self) -> (usize, usize) {
-        (self.vram_hot_slots, self.vram_cold_slots)
+        (self.vram_cache.hot_capacity(), self.vram_cache.cold_capacity())
     }
 
     #[inline]
@@ -3569,7 +3647,7 @@ impl TieredExpertPool {
             if entry.is_pruned() {
                 continue;
             }
-            if self.vram_cache.is_cold[k] {
+            if self.vram_cache.is_cold(k) {
                 cold += 1;
             } else {
                 hot += 1;
@@ -3585,7 +3663,31 @@ impl TieredExpertPool {
 
     #[inline]
     pub fn vram_k2_ptr(&self, comp: usize) -> CuDevicePtr {
-        self.d_k2[comp].ptr()
+        self.d_slot_meta[comp].ptr()
+    }
+
+    /// EXL3 width (intermediate channels) of `key`, for pools opened with [`Self::open_exl3`].
+    #[inline]
+    pub fn inter(&self, key: usize) -> Option<usize> {
+        self.inters.as_ref().map(|all| all[key] as usize)
+    }
+
+    /// Width per VRAM slot, `i32` each. `None` unless the pack is ragged.
+    #[inline]
+    pub fn vram_inter_ptr(&self) -> Option<CuDevicePtr> {
+        self.d_slot_meta.get(3).map(DeviceBuf::ptr)
+    }
+
+    /// Width per stage slot, `i32` each. `None` unless the pack is ragged.
+    #[inline]
+    pub fn pf_stage_inter_ptr(&self) -> Option<CuDevicePtr> {
+        self.pf_d_meta.get(3).map(DeviceBuf::ptr)
+    }
+
+    /// Whether slots hold experts of different widths, so the kernels need the width tables.
+    #[inline]
+    pub fn is_ragged(&self) -> bool {
+        self.d_slot_meta.len() > 3
     }
 
     #[inline]
@@ -3615,12 +3717,12 @@ impl TieredExpertPool {
 
     #[inline]
     pub fn cold_stride(&self, comp: usize) -> usize {
-        self.cold_strides[comp]
+        self.vram_parts.get(1).map_or(0, |p| p.strides[comp])
     }
 
     #[inline]
     pub fn vram_hot_slots(&self) -> usize {
-        self.vram_hot_slots
+        self.vram_cache.hot_capacity()
     }
 
     #[inline]
@@ -4179,11 +4281,12 @@ impl TieredExpertPool {
                 }
             }
         }
-        if miss_len == 0 && (self.dev_map_dirty || self.k2_dirty) {
+        // Wave 1 reads the slot tables even when misses put off the new `dev_map`.
+        if (miss_len == 0 && self.dev_map_dirty) || !self.stale_meta.is_empty() {
             if self.has_prev_compute {
                 self.copy_stream.wait(&self.prev_compute_done)?;
             }
-            if self.dev_map_dirty {
+            if miss_len == 0 && self.dev_map_dirty {
                 self.fill_host_map_tiered();
                 let total_bytes = self.vram_cache.map_slice().len() * std::mem::size_of::<i32>();
                 unsafe {
@@ -4191,15 +4294,7 @@ impl TieredExpertPool {
                 }
                 self.dev_map_dirty = false;
             }
-            if self.k2_dirty {
-                let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
-                for p in 0..3 {
-                    unsafe {
-                        self.copy_stream.htod_async(self.d_k2[p].ptr(), self.h_k2[p].as_ptr(), k2_bytes)?;
-                    }
-                }
-                self.k2_dirty = false;
-            }
+            self.flush_slot_meta(false)?;
             need_fence = true;
         }
         if need_fence {
@@ -4240,16 +4335,9 @@ impl TieredExpertPool {
             self.dev_map_dirty = false;
             need_fence = true;
         }
-        if self.k2_dirty {
+        if !self.stale_meta.is_empty() {
             wait_prev(&self.copy_stream, self.has_prev_compute, &self.prev_compute_done)?;
-            let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
-            for p in 0..3 {
-                unsafe {
-                    self.copy_stream
-                        .htod_async(self.d_k2[p].ptr(), self.h_k2[p].as_ptr(), k2_bytes)?;
-                }
-            }
-            self.k2_dirty = false;
+            self.flush_slot_meta(false)?;
             need_fence = true;
         }
         // Mirror scales for every currently resident VRAM slot if not already mirrored on GPU.
@@ -4376,22 +4464,7 @@ impl TieredExpertPool {
         unsafe {
             self.copy_stream.htod_async(self.dev_map.ptr(), self.host_map.as_ptr(), total_bytes)?;
         }
-        if self.k2_dirty {
-            for &key in &self.miss_buf {
-                if let Some(vslot) = self.vram_cache.peek(key) {
-                    for p in 0..3 {
-                        unsafe {
-                            self.copy_stream.htod_async(
-                                self.d_k2[p].at(vslot * 4),
-                                self.h_k2[p].as_ptr().add(vslot * 4),
-                                4,
-                            )?;
-                        }
-                    }
-                }
-            }
-            self.k2_dirty = false;
-        }
+        self.flush_slot_meta(true)?;
         self.dev_map_dirty = false;
         self.copy_done.record(&self.copy_stream)?;
         compute_stream.wait(&self.copy_done)?;
@@ -4512,7 +4585,7 @@ impl TieredExpertPool {
         origin: UploadSource,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let key = target.key;
-        let upload = if let Some(bank) = scales.filter(|_| self.vram_cache.hot.layer_lru.is_some()) {
+        let upload = if let Some(bank) = scales.filter(|_| self.vram_cache.layer_lru().is_some()) {
             let copies = std::array::from_fn(|p| self.trellis_copy(key, source, target.slot, p));
             bank.stage_expert(&self.copy_stream, key, target.slot, copies)
                 .map(|()| self.record_batch_htod(key, target.slot, origin))
@@ -4683,19 +4756,7 @@ impl TieredExpertPool {
                     }
                 }
             }
-            if self.k2_dirty {
-                let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
-                for p in 0..3 {
-                    unsafe {
-                        self.copy_stream.htod_async(
-                            self.d_k2[p].ptr(),
-                            self.h_k2[p].as_ptr(),
-                            k2_bytes,
-                        )?;
-                    }
-                }
-                self.k2_dirty = false;
-            }
+            self.flush_slot_meta(false)?;
             self.copy_done.record(&self.copy_stream)?;
             compute_stream.wait(&self.copy_done)?;
             self.dev_map_dirty = false;
@@ -4710,7 +4771,7 @@ impl TieredExpertPool {
                 self.ram_cache.protect(extra_ram_protect)?;
             }
             let mut need_fence = self.bg_copy_pending;
-            if self.dev_map_dirty || self.k2_dirty {
+            if self.dev_map_dirty || !self.stale_meta.is_empty() {
                 if self.has_prev_compute {
                     self.copy_stream.wait(&self.prev_compute_done)?;
                 }
@@ -4726,19 +4787,7 @@ impl TieredExpertPool {
                     }
                     self.dev_map_dirty = false;
                 }
-                if self.k2_dirty {
-                    let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
-                    for p in 0..3 {
-                        unsafe {
-                            self.copy_stream.htod_async(
-                                self.d_k2[p].ptr(),
-                                self.h_k2[p].as_ptr(),
-                                k2_bytes,
-                            )?;
-                        }
-                    }
-                    self.k2_dirty = false;
-                }
+                self.flush_slot_meta(false)?;
                 need_fence = true;
             }
             if let Some(sb) = scales.as_deref_mut() {
@@ -4894,7 +4943,7 @@ impl TieredExpertPool {
 
     /// Flush any deferred `dev_map` / `d_k2` updates before a zero-demand GPU pass (`DraftResident`/`WarpZeroSync`).
     pub fn flush_dev_map_if_dirty(&mut self, compute_stream: &Stream) -> Result<(), m3tis_cuda::CudaError> {
-        if !self.dev_map_dirty && !self.k2_dirty && !self.bg_copy_pending {
+        if !self.dev_map_dirty && self.stale_meta.is_empty() && !self.bg_copy_pending {
             return Ok(());
         }
         if self.has_prev_compute {
@@ -4913,19 +4962,7 @@ impl TieredExpertPool {
             }
             self.dev_map_dirty = false;
         }
-        if self.k2_dirty {
-            let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
-            for p in 0..3 {
-                unsafe {
-                    self.copy_stream.htod_async(
-                        self.d_k2[p].ptr(),
-                        self.h_k2[p].as_ptr(),
-                        k2_bytes,
-                    )?;
-                }
-            }
-            self.k2_dirty = false;
-        }
+        self.flush_slot_meta(false)?;
         self.copy_done.record(&self.copy_stream)?;
         compute_stream.wait(&self.copy_done)?;
         Ok(())
@@ -4961,7 +4998,7 @@ impl TieredExpertPool {
 
     #[inline]
     pub fn pf_stage_k2_ptr(&self, comp: usize) -> CuDevicePtr {
-        self.pf_d_k2[comp].ptr()
+        self.pf_d_meta[comp].ptr()
     }
 
     #[inline]
@@ -5257,21 +5294,21 @@ impl TieredExpertPool {
             self.copy_stream.wait(&self.pf_compute_done[buf])?;
         }
         // Only sync previous `pf_copy_done[buf]` on host if we must overwrite `pf_stage_ram[buf]` (NVMe
-        // prefill) or a mixed-width pack ran out of `pf_h_k2[buf]` rows. Other Tier-2 RAM streaming is
+        // prefill) or a mixed-width pack ran out of `pf_h_meta[buf]` rows. Other Tier-2 RAM streaming is
         // 100% async with ZERO host sync!
-        let need_k2_upload = self.is_mixed || !from_tier2_ram;
+        let upload_meta = self.slot_meta_varies() || !from_tier2_ram;
         let origin = if from_tier2_ram { UploadSource::RamHit } else { UploadSource::ColdRead };
-        let rows_full = self.is_mixed && self.pf_k2_next[buf] == PF_K2_ROWS;
+        let rows_full = self.slot_meta_varies() && self.pf_meta_next[buf] == PF_META_ROWS;
         if self.pf_copy_armed[buf] && (!from_tier2_ram || rows_full) {
             self.pf_copy_done[buf].synchronize()?;
             self.pf_copy_armed[buf] = false;
         }
         if !self.pf_copy_armed[buf] {
-            self.pf_k2_next[buf] = 0;
+            self.pf_meta_next[buf] = 0;
         }
-        let k2_row = self.pf_k2_next[buf] * PF_WAVE_SLOTS;
-        if need_k2_upload {
-            self.pf_k2_next[buf] += 1;
+        let row = self.pf_meta_next[buf] * PF_WAVE_SLOTS;
+        if upload_meta {
+            self.pf_meta_next[buf] += 1;
         }
         let slot_base = buf * PF_WAVE_SLOTS;
         for (i, &key) in keys.iter().enumerate() {
@@ -5297,22 +5334,16 @@ impl TieredExpertPool {
                     self.copy_stream.htod_async(dst, src, len)?;
                 }
                 self.stats.record_upload(origin, len);
-                if need_k2_upload {
-                    self.pf_h_k2[buf][p].as_i32_mut()[k2_row + i] = entry.components[p].k2 as i32;
-                }
+            }
+            if upload_meta {
+                self.write_stage_meta(buf, row + i, key);
             }
             if let Some(sb) = scales {
                 sb.pf_copy_slot_async(&self.copy_stream, key, stage_slot)?;
             }
         }
-        if need_k2_upload {
-            for p in 0..3 {
-                let dst = self.pf_d_k2[p].at(slot_base * 4);
-                unsafe {
-                    let src = self.pf_h_k2[buf][p].as_ptr().add(k2_row * 4);
-                    self.copy_stream.htod_async(dst, src, keys.len() * 4)?;
-                }
-            }
+        if upload_meta {
+            self.copy_stage_meta(buf, row, keys.len())?;
         }
         if from_tier2_ram {
             self.stats.ram_hits += keys.len() as u64;
@@ -5320,6 +5351,23 @@ impl TieredExpertPool {
         }
         self.pf_copy_done[buf].record(&self.copy_stream)?;
         self.pf_copy_armed[buf] = true;
+        Ok(())
+    }
+
+    fn write_stage_meta(&mut self, buf: usize, at: usize, key: usize) {
+        let values = slot_meta(&self.catalog, self.inters.as_deref(), key);
+        for (table, value) in self.pf_h_meta[buf].iter_mut().zip(values) {
+            table.as_i32_mut()[at] = value;
+        }
+    }
+
+    /// Queue `n` table entries from host row offset `row` for the first slots of stage buffer `buf`.
+    fn copy_stage_meta(&self, buf: usize, row: usize, n: usize) -> Result<(), m3tis_cuda::CudaError> {
+        for (host, dev) in self.pf_h_meta[buf].iter().zip(&self.pf_d_meta) {
+            unsafe {
+                self.copy_stream.htod_async(dev.at(buf * PF_WAVE_SLOTS * 4), host.as_ptr().add(row * 4), n * 4)?;
+            }
+        }
         Ok(())
     }
 
@@ -5360,7 +5408,7 @@ impl TieredExpertPool {
         }
     }
 
-    /// Synchronize any in-flight `pf_copy_done` events, which also frees their `pf_h_k2` rows. Costs
+    /// Synchronize any in-flight `pf_copy_done` events, which also frees their `pf_h_meta` rows. Costs
     /// next to nothing once the compute stream has drained, because every wave waits for its copy.
     pub fn pf_sync_copies(&mut self) -> Result<(), m3tis_cuda::CudaError> {
         for b in 0..PF_RING_BUFS {
@@ -5463,7 +5511,7 @@ impl TieredExpertPool {
             self.pf_copy_done[buf].synchronize()?;
             self.pf_copy_armed[buf] = false;
         }
-        self.pf_k2_next[buf] = 1; // This wave fills row 0.
+        self.pf_meta_next[buf] = 1; // This wave fills row 0.
         let ah = self.ahead.as_ref().ok_or("LayerAheadStreamer not initialized")?;
         if let Some(rel) = release_tail_on_sync {
             ah.release_up_to(rel);
@@ -5480,18 +5528,15 @@ impl TieredExpertPool {
                     self.copy_stream.htod_async(dst, src, len)?;
                 }
                 self.stats.record_upload(UploadSource::ColdRead, len);
-                self.pf_h_k2[buf][p].as_i32_mut()[i] = entry.components[p].k2 as i32;
             }
             if let Some(sb) = scales {
                 sb.pf_copy_slot_async(&self.copy_stream, key, stage_slot)?;
             }
         }
-        for p in 0..3 {
-            let dst = self.pf_d_k2[p].at(slot_base * 4);
-            unsafe {
-                self.copy_stream.htod_async(dst, self.pf_h_k2[buf][p].as_ptr(), items.len() * 4)?;
-            }
+        for (i, &(key, _)) in items.iter().enumerate() {
+            self.write_stage_meta(buf, i, key);
         }
+        self.copy_stage_meta(buf, 0, items.len())?;
         self.pf_copy_done[buf].record(&self.copy_stream)?;
         self.pf_copy_armed[buf] = true;
         compute_stream.wait(&self.pf_copy_done[buf])?;
@@ -5609,11 +5654,11 @@ impl TieredExpertPool {
         if fill_ram {
             if self.keep_hot_in_ram {
                 for &key in &plan.dynamic {
-                    if self.vram_cache.is_cold[key] {
+                    if self.vram_cache.is_cold(key) {
                         self.ram_cache.evict_key(key);
                     }
                 }
-            } else if let Some(lru) = self.vram_cache.hot.layer_lru.as_ref()
+            } else if let Some(lru) = self.vram_cache.layer_lru()
                 .filter(|_| self.ram_cache.residency == RamResidency::Legacy)
             {
                 // Only retain LRU bounce copies in space unused by the exclusive tier.
@@ -5622,7 +5667,8 @@ impl TieredExpertPool {
                     spare[self.ram_cache.bucket_of[key] as usize] -= 1;
                 }
                 // Prefer the original training ranks when deciding which copies to retain.
-                let ranked = ranked_experts(&self.catalog, &self.vram_cache.is_cold, lru.pin_first);
+                let vram = &self.vram_cache;
+                let ranked = ranked_by_class(&self.catalog, vram.parts.len(), |k| vram.class_of(k), lru.pin_first);
                 for &key in ranked.iter().flatten() {
                     if self.vram_cache.peek(key).is_none() || self.ram_cache.peek(key).is_none() {
                         continue;
@@ -5671,15 +5717,7 @@ impl TieredExpertPool {
                 self.vram_cache.map_slice().len() * std::mem::size_of::<i32>(),
             )?;
         }
-        if self.k2_dirty {
-            let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
-            for p in 0..3 {
-                unsafe {
-                    self.copy_stream.htod_async(self.d_k2[p].ptr(), self.h_k2[p].as_ptr(), k2_bytes)?;
-                }
-            }
-            self.k2_dirty = false;
-        }
+        self.flush_slot_meta(false)?;
         self.copy_done.record(&self.copy_stream)?;
         compute_stream.wait(&self.copy_done)?;
         self.copy_stream.synchronize()?;
@@ -5763,19 +5801,7 @@ impl TieredExpertPool {
                         slice_map.len() * std::mem::size_of::<i32>(),
                     )?;
                 }
-                if self.k2_dirty {
-                    let k2_bytes = self.vram_slots() * std::mem::size_of::<i32>();
-                    for p in 0..3 {
-                        unsafe {
-                            self.copy_stream.htod_async(
-                                self.d_k2[p].ptr(),
-                                self.h_k2[p].as_ptr(),
-                                k2_bytes,
-                            )?;
-                        }
-                    }
-                    self.k2_dirty = false;
-                }
+                self.flush_slot_meta(false)?;
                 self.dev_map_dirty = false;
                 self.copy_done.record(&self.copy_stream)?;
                 self.bg_copy_pending = true;
@@ -5911,7 +5937,7 @@ impl TieredExpertPool {
     /// pool cannot keep any, or needs none.
     fn ready_spares(&mut self, key: usize, in_hits: u64) -> Result<bool, Box<dyn std::error::Error>> {
         let class = self.vram_cache.class_of(key);
-        if !self.duplex_swap() || self.vram_cache.class(class).capacity() < duplex::MIN_CLASS_SLOTS {
+        if !self.duplex_swap() || self.vram_cache.parts[class].capacity() < duplex::MIN_CLASS_SLOTS {
             return Ok(false);
         }
         loop {
@@ -6036,6 +6062,13 @@ impl TieredExpertPool {
         let mut vram_hits = Vec::with_capacity(active_keys.len());
         let mut ram_misses = Vec::with_capacity(active_keys.len());
         let mut need_fence = self.bg_copy_pending;
+        if !self.stale_meta.is_empty() {
+            if self.has_prev_compute {
+                self.copy_stream.wait(&self.prev_compute_done)?;
+            }
+            self.flush_slot_meta(false)?;
+            need_fence = true;
+        }
         for &key in active_keys {
             if count_hits && key < self.expert_hits.len() {
                 self.expert_hits[key] += 1;
@@ -6116,7 +6149,7 @@ impl TieredExpertPool {
         self.ram_cache.release();
         for &k_in in promoted {
             if !self.ram_cache.keep_all_unpinned_in_ram()
-                && (!self.keep_hot_in_ram || self.vram_cache.is_cold[k_in])
+                && (!self.keep_hot_in_ram || self.vram_cache.is_cold(k_in))
             {
                 self.ram_cache.evict_key(k_in);
             }
@@ -6179,18 +6212,7 @@ impl TieredExpertPool {
             };
             let step_res: Result<(), m3tis_cuda::CudaError> = (|| {
                 self.enqueue_htod(k_in, src_rslot, vticket.slot, UploadSource::RamHit)?;
-                if self.k2_dirty {
-                    for p in 0..3 {
-                        unsafe {
-                            self.copy_stream.htod_async(
-                                self.d_k2[p].at(vticket.slot * 4),
-                                self.h_k2[p].as_ptr().add(vticket.slot * 4),
-                                4,
-                            )?;
-                        }
-                    }
-                    self.k2_dirty = false;
-                }
+                self.flush_slot_meta(true)?;
                 if let Some(sb) = scales.as_deref_mut() {
                     sb.sync_slot_async(&self.copy_stream, k_in, vticket.slot)?;
                 }
@@ -6261,21 +6283,49 @@ impl TieredExpertPool {
         for component in &self.catalog.entries[key].components {
             self.stats.record_upload(origin, component.len);
         }
-        self.update_slot_k2(key, vram_slot);
+        self.update_slot_meta(key, vram_slot);
     }
 
-    fn update_slot_k2(&mut self, key: usize, vram_slot: usize) {
-        if self.is_mixed {
-            let entry = &self.catalog.entries[key];
-            for p in 0..3 {
-                let want_k2 = entry.components[p].k2 as i32;
-                let cur_k2 = &mut self.h_k2[p].as_i32_mut()[vram_slot];
-                if *cur_k2 != want_k2 {
-                    *cur_k2 = want_k2;
-                    self.k2_dirty = true;
+    /// Whether the slot tables depend on which expert a slot holds.
+    #[inline]
+    fn slot_meta_varies(&self) -> bool {
+        self.is_mixed || self.is_ragged()
+    }
+
+    fn update_slot_meta(&mut self, key: usize, vram_slot: usize) {
+        if !self.slot_meta_varies() {
+            return;
+        }
+        let mut changed = false;
+        for (table, want) in self.h_slot_meta.iter_mut().zip(slot_meta(&self.catalog, self.inters.as_deref(), key)) {
+            let cur = &mut table.as_i32_mut()[vram_slot];
+            changed |= *cur != want;
+            *cur = want;
+        }
+        if changed {
+            self.stale_meta.push(vram_slot);
+        }
+    }
+
+    /// Queue the table entries of every slot that changed hands. The copy stream must already wait
+    /// for the last wave that read those slots. `beside_wave` leaves the entries of all other slots
+    /// alone, for a wave that is reading them right now.
+    fn flush_slot_meta(&mut self, beside_wave: bool) -> Result<(), m3tis_cuda::CudaError> {
+        if self.stale_meta.is_empty() {
+            return Ok(());
+        }
+        let table_bytes = self.vram_slots() * 4;
+        for (host, dev) in self.h_slot_meta.iter().zip(&self.d_slot_meta) {
+            if beside_wave || self.stale_meta.len() <= 2 {
+                for &slot in &self.stale_meta {
+                    unsafe { self.copy_stream.htod_async(dev.at(slot * 4), host.as_ptr().add(slot * 4), 4)?; }
                 }
+            } else {
+                unsafe { self.copy_stream.htod_async(dev.ptr(), host.as_ptr(), table_bytes)?; }
             }
         }
+        self.stale_meta.clear();
+        Ok(())
     }
 
     fn enqueue_htod(
@@ -6298,7 +6348,7 @@ impl TieredExpertPool {
             unsafe { self.copy_stream.htod_async(dst, src, len)?; }
             self.stats.record_upload(origin, len);
         }
-        self.update_slot_k2(key, vram_slot);
+        self.update_slot_meta(key, vram_slot);
         Ok(())
     }
 
@@ -6356,6 +6406,230 @@ mod tests {
             version: m3tis_format::PackVersion::V4Mxfp4,
             layers: entries.len().div_ceil(epl), experts_per_layer: epl, max_strides,
             file_bytes: offset, entries, pruned_provenance: None,
+        }
+    }
+
+    const EXL3_DIMS: usize = 3072;
+
+    /// An EXL3 catalog of `(width, k2)` experts with shuffled traffic ranks. Width 0 is pruned.
+    fn synthetic_exl3(experts: impl IntoIterator<Item = (usize, u8)>, epl: usize) -> PackCatalog {
+        let align4k = |b: usize| b.next_multiple_of(4096);
+        let experts: Vec<_> = experts.into_iter().collect();
+        let sizes = experts.iter().map(|&(inter, k2)| [align4k(EXL3_DIMS * inter * k2 as usize / 16); 3]);
+        let mut cat = synthetic_mx(sizes, epl);
+        cat.version = m3tis_format::PackVersion::V3HalfBit;
+        let n = cat.entries.len();
+        for (e, &(inter, k2)) in cat.entries.iter_mut().zip(&experts) {
+            // 7919 is coprime to every catalog size used here.
+            e.zipf_rank = (e.key * 7919 % n) as u32;
+            for c in &mut e.components {
+                c.k2 = if inter == 0 { 0 } else { k2 };
+                c.len = EXL3_DIMS * inter * k2 as usize / 16;
+            }
+        }
+        cat
+    }
+
+    /// 48 layers of 256 experts, 15% pruned and 45% of the channels gone.
+    fn ragged_122b() -> (PackCatalog, Vec<usize>) {
+        let mut seed = 7u64;
+        let widths: Vec<_> = (0..48 * 256).map(|_| match lcg(&mut seed) % 100 {
+            0..15 => 0,
+            15..40 => 256,
+            40..65 => 512,
+            65..82 => 768,
+            _ => 1024,
+        }).collect();
+        (synthetic_exl3(widths.iter().map(|&w| (w, 8)), 256), widths)
+    }
+
+    #[test]
+    fn ragged_exl3_slabs_take_exactly_the_bytes_of_the_experts() {
+        let (cat, widths) = ragged_122b();
+        let live = cat.live_experts();
+        let payload: usize = cat.entries.iter().map(|e| e.total_disk_bytes()).sum();
+        let stage = PF_STAGE_SLOTS * cat.max_strides.iter().sum::<usize>();
+        let inters = cat.exl3_inters(EXL3_DIMS, 1024).unwrap();
+        assert!(inters.iter().zip(&widths).all(|(&a, &b)| a as usize == b));
+
+        let slabs = |plan: &PoolLayout| {
+            let caps = plan.by_width.as_ref().unwrap();
+            let strides: Vec<_> = plan.layout.classes.iter().map(|c| c.strides).collect();
+            let (parts, slab) = VramPart::lay_out(caps.iter().copied(), &strides);
+            // Every slot lies behind the one before it, right up to the end of the slab.
+            for p in 0..3 {
+                let mut end = 0;
+                for (class, &cap) in caps.iter().enumerate() {
+                    for i in 0..cap {
+                        assert_eq!(VramPart::offset(&parts, p, parts[class].slot_base + i), end);
+                        end += strides[class][p];
+                    }
+                }
+                assert_eq!(end, slab[p]);
+            }
+            slab.iter().sum::<usize>()
+        };
+
+        // Room for everything: both slabs are the payload, to the byte.
+        let full = PoolLayout::by_width(&cat, payload + stage, payload);
+        assert_eq!(full.layout.classes.len(), 4);
+        for (e, &class) in cat.entries.iter().zip(&full.layout.bucket_of).filter(|(e, _)| !e.is_pruned()) {
+            assert_eq!(full.layout.classes[class as usize].strides, e.components.map(|c| c.aligned_len));
+        }
+        assert_eq!(slabs(&full), payload);
+        assert_eq!(full.layout.slab_bytes(), payload);
+        assert_eq!(full.slots.vram.0 + full.slots.vram.1, live);
+
+        // Two slot sizes round 256, 512 and 768 up to 768.
+        let hot_cold = PoolLayout::plan(&cat, 64 * GIB, 64 * GIB, SlotMode::LayerWide).unwrap();
+        assert!(hot_cold.by_width.is_none());
+        let unit = 3 * EXL3_DIMS * 256 * 8 / 16;
+        let count = |w: usize| widths.iter().filter(|&&x| x == w).count();
+        let padding = (2 * count(256) + count(512)) * unit;
+        assert_eq!(hot_cold.layout.slab_bytes(), payload + padding);
+
+        // A 3090's share of VRAM, and just enough RAM for the rest with room to swap.
+        let vram = 12 * GIB;
+        let tight = PoolLayout::by_width(&cat, vram, 0);
+        let caps = tight.by_width.clone().unwrap();
+        let left: usize = tight.layout.classes.iter().zip(&caps)
+            .map(|(c, v)| (c.live - v + WIDTH_SLACK).min(c.live) * c.bytes()).sum();
+        let split = PoolLayout::by_width(&cat, vram, left);
+        assert_eq!(split.by_width.as_ref(), Some(&caps));
+        let slab = slabs(&split);
+        assert!(slab + stage <= vram && vram - slab - stage < unit, "VRAM budget left unused");
+        assert_eq!(split.layout.slab_bytes(), left);
+        assert_eq!(split.layout.residency, RamResidency::Legacy);
+        for (c, &v) in split.layout.classes.iter().zip(&caps) {
+            assert_eq!(v + c.cap, c.live + WIDTH_SLACK);
+        }
+        // The same budgets leave experts on disk when narrow ones are padded.
+        let padded = PoolLayout::plan(&cat, vram, left, SlotMode::LayerWide).unwrap();
+        let slots = padded.slots.vram.0 + padded.slots.vram.1 + padded.slots.ram.0 + padded.slots.ram.1;
+        assert!(slots < live, "{slots} of {live}");
+        eprintln!(
+            "payload {:.2} GiB, hot/cold slab {:.2} GiB, slots {slots}/{live} at the same budgets",
+            payload as f64 / GIB as f64, hot_cold.layout.slab_bytes() as f64 / GIB as f64,
+        );
+
+        // VRAM takes the most wanted experts whatever their width.
+        let picked: usize = ranked_by_class(&cat, 4, |k| split.layout.bucket_of[k] as usize, false)
+            .iter().zip(&caps).flat_map(|(keys, &n)| &keys[..n])
+            .filter(|&&k| (cat.entries[k].zipf_rank as usize) < caps.iter().sum::<usize>() * 11 / 10)
+            .count();
+        assert!(picked * 100 > caps.iter().sum::<usize>() * 85, "{picked}");
+    }
+
+    #[test]
+    fn ragged_exl3_layout_covers_layers_and_odd_catalogs() {
+        // No budget at all still fits one whole layer, plus the reads in flight in RAM.
+        let (mut cat, widths) = ragged_122b();
+        for (ranks, name) in [(true, "ranked"), (false, "unranked")] {
+            if !ranks {
+                cat.entries.iter_mut().for_each(|e| e.zipf_rank = e.key as u32);
+            }
+            for (vram, ram) in [(0, 0), (GIB, GIB), (6 * GIB, 10 * GIB)] {
+                let plan = PoolLayout::by_width(&cat, vram, ram);
+                let caps = plan.by_width.as_ref().unwrap();
+                for (class, c) in plan.layout.classes.iter().enumerate() {
+                    let width = c.strides[0] * 16 / (EXL3_DIMS * 8);
+                    let layer = widths.chunks(256).map(|l| l.iter().filter(|&&w| w == width).count()).max().unwrap();
+                    assert!((layer..=c.live).contains(&caps[class]), "{name} {width}");
+                    assert!((layer + MAX_SPEC_INFLIGHT..=c.live).contains(&c.cap), "{name} {width}");
+                }
+            }
+            // Without ranks every width gets the same share.
+            let plan = PoolLayout::by_width(&cat, 8 * GIB, 0);
+            let share: Vec<_> = plan.layout.classes.iter().zip(plan.by_width.unwrap())
+                .map(|(c, v)| v as f64 / c.live as f64).collect();
+            if !ranks {
+                assert!(share.iter().all(|s| (s - share[0]).abs() < 0.01), "{share:?}");
+            }
+        }
+
+        // Equal sizes share a class even if width and bits differ, so slots need per-slot widths.
+        let cat = synthetic_exl3([(512, 8), (1024, 4), (256, 8), (512, 4)].into_iter().cycle().take(64), 16);
+        assert_eq!(PoolLayout::by_width(&cat, GIB, GIB).layout.classes.len(), 2);
+        // More sizes than classes: neighbours share, nothing outgrows its slot.
+        let many = (0..320).map(|i| ([256, 512, 768, 1024][i % 4], [4, 5, 6, 7, 8][i / 4 % 5]));
+        let cat = synthetic_exl3(many, 32);
+        let plan = PoolLayout::by_width(&cat, GIB, GIB);
+        assert_eq!(plan.layout.classes.len(), MAX_RAM_BUCKETS);
+        for (e, &class) in cat.entries.iter().zip(&plan.layout.bucket_of) {
+            assert!((0..3).all(|p| e.components[p].aligned_len <= plan.layout.classes[class as usize].strides[p]));
+        }
+    }
+
+    #[test]
+    fn ragged_exl3_swaps_stay_inside_their_width() {
+        let widths = [0, 256, 512, 768, 1024, 256, 512, 256];
+        let cat = synthetic_exl3((0..768).map(|i| (widths[i * 5 % 8], 8)), 32);
+        let payload: usize = cat.entries.iter().map(|e| e.total_disk_bytes()).sum();
+        let plan = PoolLayout::by_width(&cat, payload / 2, payload * 3 / 4);
+        let caps = plan.by_width.unwrap();
+        let class_of = plan.layout.bucket_of.clone();
+        let mut vram = SplitSlotCache::by_class(&caps, class_of.clone(), EvictionPolicy::TwoQLfu);
+        let mut ram = MultiBucketRamCache::new(plan.layout, EvictionPolicy::TwoQLfu);
+        let live: Vec<_> = (0..768).filter(|&k| !cat.entries[k].is_pruned()).collect();
+
+        let warm = ram.prewarm_plan(&cat, &vram, true, false);
+        assert!(warm.pins.is_empty());
+        assert_eq!(warm.dynamic.len(), vram.capacity());
+        for &k in &warm.dynamic {
+            let t = vram.reserve(k, true).unwrap().unwrap();
+            vram.publish(t).unwrap();
+        }
+        for &k in &warm.ram {
+            let t = ram.reserve(k, true).unwrap().unwrap();
+            ram.publish(t).unwrap();
+        }
+        assert!(ram.covers_all(&vram));
+
+        let mut seed = 3u64;
+        let mut hits = vec![0u64; 768];
+        let mut swaps = vec![0; caps.len()];
+        for _ in 0..4000 {
+            let key = live[lcg(&mut seed) as usize % live.len()];
+            hits[key] += 1 + (lcg(&mut seed) % 8) as u64;
+            vram.release();
+            ram.release();
+            if vram.peek(key).is_some() {
+                continue;
+            }
+            vram.protect(&[key]).unwrap();
+            ram.protect(&[key]).unwrap();
+            let Some((slot, victim)) = vram.hold_colder(key, hits[key], &hits, |k| ram.has_free_slot_for(k)) else {
+                continue;
+            };
+            let class = class_of[key] as usize;
+            assert!((vram.bases[class]..vram.bases[class] + caps[class]).contains(&slot));
+            if let Some(old) = victim {
+                assert_eq!(class_of[old], class_of[key]);
+                let t = ram.reserve_exclusive_writeback(old).unwrap().unwrap();
+                ram.publish(t).unwrap();
+                swaps[class] += 1;
+            }
+            let t = vram.fill_held(key, slot);
+            vram.publish(t).unwrap();
+            ram.release();
+            assert!(ram.evict_key(key).is_some());
+            assert!(vram.peek(key) == Some(slot) && ram.peek(key).is_none());
+        }
+        assert!(ram.covers_all(&vram));
+        assert!(swaps.iter().all(|&n| n > 50), "{swaps:?}");
+        vram.assert_invariants();
+        ram.assert_invariants();
+
+        // Leases count every width on its own.
+        vram.release();
+        let widest = |class: u8, n: usize| live.iter().copied().filter(|&k| class_of[k] == class).take(n).collect::<Vec<_>>();
+        for class in 0..caps.len() {
+            let mut keys = widest(class as u8, caps[class] + 1);
+            let last = keys.pop().unwrap();
+            vram.protect(&keys).unwrap();
+            vram.release();
+            keys.push(last);
+            assert!(vram.protect(&keys).is_err());
         }
     }
 
@@ -6549,7 +6823,7 @@ mod tests {
                 assert!(len <= size && off + size <= pool.vram_slab(p).len());
                 let expected = if fixed {
                     len
-                } else if pool.vram_cache.is_cold[key] {
+                } else if pool.vram_cache.is_cold(key) {
                     pool.cold_stride(p)
                 } else {
                     pool.hot_stride(p)
@@ -6568,7 +6842,7 @@ mod tests {
             if !moved.is_empty() {
                 assert_eq!(moved, [k]);
                 assert!(pool.vram_block(pool.vram_cache.peek(k).unwrap()) >= end);
-                promoted[pool.vram_cache.is_cold[k] as usize] += 1;
+                promoted[pool.vram_cache.is_cold(k) as usize] += 1;
             }
         }
         stream.synchronize().unwrap();
@@ -7044,8 +7318,8 @@ mod tests {
         let mut ram = MultiBucketRamCache::new(layout(full / 2, mode).unwrap(), EvictionPolicy::TwoQLfu);
         let mut vram = SplitSlotCache::new(768, 96, 160, cold, EvictionPolicy::TwoQLfu);
         // S1 regression: prefetch reserve_upload returns Ok(None) on WouldBlock even when canonical_ready is false.
-        let lease_hot: Vec<_> = (0..768).filter(|&k| !vram.is_cold[k]).take(96).collect();
-        let extra_hot = (0..768).filter(|&k| !vram.is_cold[k]).nth(96).unwrap();
+        let lease_hot: Vec<_> = (0..768).filter(|&k| !vram.is_cold(k)).take(96).collect();
+        let extra_hot = (0..768).filter(|&k| !vram.is_cold(k)).nth(96).unwrap();
         vram.protect(&lease_hot).unwrap();
         for &k in &lease_hot {
             let t = vram.reserve(k, false).unwrap().unwrap();
@@ -7881,7 +8155,7 @@ mod tests {
         let _ = std::fs::remove_file(&dst);
     }
 
-    /// Mixed-width waves queued far past `PF_K2_ROWS`, without the caller ever waiting, each reach
+    /// Mixed-width waves queued far past `PF_META_ROWS`, without the caller ever waiting, each reach
     /// the GPU with their own widths and bytes. Then a promotion fenced late does too.
     #[test]
     fn mixed_width_waves_and_late_fenced_promotions_arrive_intact() {
@@ -7908,7 +8182,7 @@ mod tests {
         // What the GPU sees of each wave: its widths and the first and last word of every matrix.
         let ram: Vec<usize> = (0..KEYS).filter(|&k| pool.ram_cache.peek(k).is_some()).collect();
         assert!(ram.len() >= PF_WAVE_SLOTS, "{} experts in RAM", ram.len());
-        let waves = 2 * PF_RING_BUFS * PF_K2_ROWS + 5;
+        let waves = 2 * PF_RING_BUFS * PF_META_ROWS + 5;
         let keys_of = |w: usize| -> Vec<usize> { (0..PF_WAVE_SLOTS).map(|i| ram[(w * 3 + i) % ram.len()]).collect() };
         const WORDS: usize = 3 * PF_WAVE_SLOTS * 3;
         let mut seen = ctx.alloc_pinned(waves * WORDS * 4).unwrap();

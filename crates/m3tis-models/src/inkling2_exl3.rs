@@ -468,6 +468,7 @@ impl Inkling2Exl3Moe {
             experts,
             dims: cfg.hidden,
             inter: self.scales.inter,
+            inters: None,
             swiglu_limit: cfg.gate_softcap,
             up_limit: cfg.up_softcap,
             act_mode: 2,

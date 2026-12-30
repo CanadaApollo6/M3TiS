@@ -64,7 +64,7 @@ use m3tis_format::image::DecodedImage;
 use m3tis_format::json::{parse_json, JsonVal};
 use m3tis_format::lora::PeftLoraAdapter;
 use m3tis_format::safetensors::{fast_digest_bytes, SafetensorsIndex};
-use m3tis_format::PackCatalog;
+use m3tis_format::{Exl3BlockMap, PackCatalog};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
@@ -251,13 +251,9 @@ impl Qwen35MoeConfig {
             }
         }
 
-        let codebook = if st
-            .tensors
-            .contains_key(&format!("{prefix}layers.0.mlp.experts.0.gate_proj.mul1"))
-            || st
-                .tensors
-                .contains_key(&format!("{prefix}layers.0.mlp.gate_proj.mul1"))
-        {
+        // A pruned expert may have no tensors, so expert 0 alone cannot tell.
+        let mul1 = |module: String| st.tensors.contains_key(&format!("{prefix}layers.0.mlp.{module}gate_proj.mul1"));
+        let codebook = if (0..num_experts).any(|e| mul1(format!("experts.{e}."))) || mul1(String::new()) {
             Codebook::Mul1
         } else {
             Codebook::Mcg
@@ -5401,6 +5397,7 @@ impl MoeRuntime {
             experts: self.pool.vram_slots(),
             dims,
             inter,
+            inters: self.pool.vram_inter_ptr(),
             swiglu_limit: 0.0,
             up_limit: 0.0,
             act_mode: 1,
@@ -6060,6 +6057,7 @@ impl Qwen35MoeModel {
                 )
                 .into());
             }
+            check_expert_widths(pack_path, &catalog, &cfg)?;
             let pack_gib = catalog.file_bytes as f64 / (1u64 << 30) as f64;
             let (free_vram_pre, _) = ctx.mem_info()?;
             let fits_all_vram_est =
@@ -6434,7 +6432,10 @@ impl Qwen35MoeModel {
                 // If 100% of experts fit in VRAM, keep pinned RAM bounce buffer tiny (0.5 GiB instead of 10+ GiB!)
                 let ram_gib = if fits_all_vram { opts.ram_gib.min(0.6) } else { opts.ram_gib };
 
-                let mut pool = TieredExpertPool::open(ctx, pack_path, vram_gib, ram_gib, opts.ram_policy, opts.sqpoll)?;
+                let inter = cfg.moe_intermediate_size;
+                let mut pool = TieredExpertPool::open_exl3(
+                    ctx, pack_path, vram_gib, ram_gib, opts.ram_policy, opts.sqpoll, d, inter,
+                )?;
                 pool.set_duplex_swap(pool.duplex_swap() && env_on("M3TIS_Q35_DUPLEX_SWAP"))?;
                 pool.catalog.require_exl3()?;
                 crate::engine::validate_pack_live_experts(
@@ -6445,12 +6446,20 @@ impl Qwen35MoeModel {
                 let live_experts = pool.catalog.live_experts();
                 initial_pack_meta = Some(fs::metadata(format!("/proc/self/fd/{}", pool.pack_fd())));
                 let vram_slots = pool.vram_slots();
-                let mut scales = Exl3ScaleBank::alloc(ctx, total_experts, vram_slots, d, cfg.moe_intermediate_size)?;
+                let mut scales = Exl3ScaleBank::alloc(ctx, total_experts, vram_slots, d, inter)?;
+                let sparse = pool.is_ragged() || pool.catalog.has_pruned();
                 for l in 0..cfg.num_hidden_layers {
                     for e in 0..cfg.num_experts {
                         let key = l * cfg.num_experts + e;
-                        scales.load_expert_from_safetensors(&st, pfx, l, e, key)?;
+                        match pool.inter(key).filter(|_| sparse) {
+                            Some(inter_e) => scales.load_expert_ragged(&st, pfx, l, e, key, inter_e)?,
+                            None => scales.load_expert_from_safetensors(&st, pfx, l, e, key)?,
+                        }
                     }
+                }
+                if pool.is_ragged() {
+                    let widths: Vec<_> = (0..total_experts).filter_map(|key| pool.inter(key)).collect();
+                    eprintln!("[qwen3_5_moe] ragged EXL3 pack: {}", describe_expert_widths(&widths, inter));
                 }
                 dense_cid = st.content_digest();
                 shards_meta_cid = st.shards_meta_digest();
@@ -6462,7 +6471,12 @@ impl Qwen35MoeModel {
                 let (_vram_hot_slots_pre, _vram_cold_slots_pre) = pool.vram_hot_cold_slots();
                 let (ram_hot_slots_pre, ram_cold_slots_pre) = pool.ram_hot_cold_slots();
                 let ram_slots_total = ram_hot_slots_pre + ram_cold_slots_pre;
-                let fits_vram_plus_ram = vram_slots + ram_slots_total >= live_experts;
+                // With a slot size per width, every width needs enough slots of its own.
+                let fits_vram_plus_ram = if pool.is_ragged() {
+                    pool.fits_exclusive_vram_plus_ram()
+                } else {
+                    vram_slots + ram_slots_total >= live_experts
+                };
                 let do_prewarm_vram = opts.prewarm_vram || vram_slots >= live_experts || fits_vram_plus_ram;
                 let do_prewarm_ram = (opts.prewarm_ram || fits_vram_plus_ram) && vram_slots < live_experts;
                 let (prewarm_loaded, prewarm_ram_loaded, prewarm_secs) = if do_prewarm_vram {
@@ -6630,6 +6644,11 @@ impl Qwen35MoeModel {
                 };
                 if pruned_hash != 0 {
                     moe_route_suffix.push_str(&format!(":reap={pruned_hash:016x}"));
+                }
+                // Full-width packs keep the fingerprint of their existing stores.
+                if let Some(m) = moe.as_ref().filter(|m| m.pool.is_ragged()) {
+                    let widths = m.pool.catalog.expert_widths_hash(cfg.hidden_size, cfg.moe_intermediate_size)?;
+                    moe_route_suffix.push_str(&format!(":widths={widths:016x}"));
                 }
                 let fp_str = format!(
                     "qwen35v3:dense={}:l={}:d={}:v={}:e={}:hq={}:hkv={}:lkh={}:lvh={}:pack={}:{}:{:016x}:cfg={:016x}:w={:016x}:sm={:016x}:wp={}:hp={}{}{}:lora={}:{:016x}{}:drm={}:dr={:016x}:drcfg={:016x}:drcap={}:kv={}:vis={}",
@@ -6855,6 +6874,7 @@ impl Qwen35MoeModel {
             experts: PF_SCALE_SLOTS,
             dims: cfg.hidden_size,
             inter: cfg.moe_intermediate_size,
+            inters: mr.pool.pf_stage_inter_ptr(),
             swiglu_limit: 0.0,
             up_limit: 0.0,
             act_mode: 1,
@@ -7265,8 +7285,7 @@ impl Qwen35MoeModel {
         }
         cpu_wave.map(|wave| wave.join(&self.compute_stream)).transpose()?;
         if let Some(cpu) = cpu.filter(|_| !gpu_sums) {
-            let inter = self.cfg.moe_intermediate_size;
-            cpu.timed_bytes = Some(cpu_jobs.iter().map(|j| j.weight_bytes(d, inter)).sum());
+            cpu.timed_bytes = Some(cpu_jobs.iter().map(|j| j.weight_bytes(d)).sum());
             cpu.upload(&self.compute_stream, ms.exl3_sc.slot_y.ptr(), d, &cpu_jobs)?;
             let (map, wts) = (&mut cpu.mapped.as_i32_mut()[..p_cnt], &mut cpu.wts.as_f32_mut()[..p_cnt]);
             split.fill(WaveOut::Combine, skip_v, map, wts, |_| None);
@@ -7668,12 +7687,7 @@ impl Qwen35MoeModel {
         // holds, fall straight through to the unbounded flat-tile streaming prefill path below.
         let mut small_active_keys: Vec<usize> = Vec::new();
         let fits_small_cache = if m <= st.verify_max_rows {
-            let cache_safe_cap = {
-                let mr = self.moe.as_ref().unwrap();
-                let (vh, vc) = mr.pool.vram_hot_cold_slots();
-                let (rh, rc) = mr.pool.ram_hot_cold_slots();
-                min_split_cache_partition_cap(vh, vc).min(min_split_cache_partition_cap(rh, rc))
-            };
+            let cache_safe_cap = small_wave_cap(&self.moe.as_ref().unwrap().pool);
             let ms = st.moe.as_mut().unwrap();
             let picks = &ms.h_picks.as_i32_mut()[..p_cnt];
             small_active_keys.reserve(p_cnt);
@@ -13919,7 +13933,8 @@ impl Qwen35MoeModel {
 
         // Bound lockstep wave width by the tiered expert cache capacity so a wave's worst-case
         // union of `wave_b * top_k` distinct experts can never exceed any VRAM/RAM cache partition.
-        let (vram_hc, ram_hc) = self.moe.as_ref().map_or((None, None), |mr| {
+        // A ragged pool holds any one layer whole, so it sets no bound.
+        let (vram_hc, ram_hc) = self.moe.as_ref().filter(|mr| !mr.pool.is_ragged()).map_or((None, None), |mr| {
             (
                 Some(mr.pool.vram_hot_cold_slots()),
                 Some(mr.pool.ram_hot_cold_slots()),
@@ -14628,6 +14643,47 @@ fn min_split_cache_partition_cap(hot_slots: usize, cold_slots: usize) -> usize {
     } else {
         hot_slots
     }
+}
+
+/// Most distinct experts of one layer that both tiers can lease at once. A ragged pool has a partition
+/// per width, each with room for all the experts of that width in any layer.
+fn small_wave_cap(pool: &TieredExpertPool) -> usize {
+    if pool.is_ragged() {
+        return pool.catalog.experts_per_layer;
+    }
+    let ((vh, vc), (rh, rc)) = (pool.vram_hot_cold_slots(), pool.ram_hot_cold_slots());
+    min_split_cache_partition_cap(vh, vc).min(min_split_cache_partition_cap(rh, rc))
+}
+
+/// Reject a pack whose experts do not fit the config before anything large is allocated.
+fn check_expert_widths(pack: &Path, catalog: &PackCatalog, cfg: &Qwen35MoeConfig) -> std::io::Result<()> {
+    let inter = cfg.moe_intermediate_size;
+    let carved = catalog.exl3_inters(cfg.hidden_size, inter)?.iter().any(|&n| n != 0 && n as usize != inter);
+    let masks = Exl3BlockMap::path(pack);
+    if carved && masks.exists() {
+        // The scales behind such a pack are still full width, and this engine does not mask them.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("{}: qwen3_5_moe reads carved experts without a block mask only", masks.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// `live=3/4, mean_inter=448.0/1024 (56.2% pruned), widths={256:1, 512:1, 1024:1}`. The mean counts a
+/// pruned expert (`0`) as empty.
+fn describe_expert_widths(widths: &[usize], inter: usize) -> String {
+    let mut counts = std::collections::BTreeMap::new();
+    widths.iter().filter(|&&w| w > 0).for_each(|&w| *counts.entry(w).or_insert(0usize) += 1);
+    let mean = widths.iter().sum::<usize>() as f64 / widths.len() as f64;
+    let each: Vec<String> = counts.iter().map(|(width, n)| format!("{width}:{n}")).collect();
+    format!(
+        "live={}/{}, mean_inter={mean:.1}/{inter} ({:.1}% pruned), widths={{{}}}",
+        counts.values().sum::<usize>(),
+        widths.len(),
+        100.0 * (1.0 - mean / inter as f64),
+        each.join(", "),
+    )
 }
 
 /// Maximum lockstep batch wave width whose worst-case distinct expert union (`wave_b * top_k`)
@@ -17433,6 +17489,12 @@ mod tests {
             let end = self.data.len();
             self.headers.push((name, "F16".to_owned(), shape, start, end));
         }
+        /// `bits` in the first `own` of `len` entries, zeros after them.
+        fn add_f16_head(&mut self, name: String, len: usize, own: usize, bits: u16) {
+            self.add_f16_const(name, vec![len], bits);
+            let zeros = self.data.len() - (len - own) * 2;
+            self.data[zeros..].fill(0);
+        }
         fn add_f32(&mut self, name: String, shape: Vec<usize>, vals: Vec<f32>) {
             let n: usize = shape.iter().product();
             assert_eq!(n, vals.len());
@@ -17540,6 +17602,12 @@ mod tests {
         /// `exl3_k2` stores the projections as native EXL3 at that many half-bits instead of BF16.
         /// The head and the routers stay BF16.
         fn write_ckpt_dense(&self, dir: &Path, exl3_k2: Option<usize>) {
+            self.write_ckpt_carved(dir, exl3_k2, |_| self.inter, false);
+        }
+
+        /// Expert `key` keeps `inter_of(key)` columns, with scales just as long and no tensors at all when
+        /// that is 0. `padded` stores the same expert at full width, its other columns scaled by zero.
+        fn write_ckpt_carved(&self, dir: &Path, exl3_k2: Option<usize>, inter_of: impl Fn(usize) -> usize, padded: bool) {
             let add_proj = |st_b: &mut StBuilder, base: String, n: usize, k: usize| match exl3_k2 {
                 Some(k2) => st_b.add_exl3(&base, n, k, k2, self.mul1),
                 None => st_b.add_bf16(format!("{base}.weight"), vec![n, k], 0.05, 0.0),
@@ -17621,14 +17689,19 @@ mod tests {
                 add_proj(&mut st_b, format!("{lp}.mlp.shared_expert.down_proj"), d, sh_inter);
                 for e in 0..num_experts {
                     let ep = format!("{lp}.mlp.experts.{e}");
+                    let own = inter_of(l * num_experts + e);
+                    if own == 0 && !padded {
+                        continue;
+                    }
                     if self.mul1 {
                         st_b.add_f16_const(format!("{ep}.gate_proj.mul1"), vec![1], 0x3c00);
                     }
+                    let cols = if padded { inter } else { own };
                     st_b.add_f16_const(format!("{ep}.gate_proj.suh"), vec![d], 0x3800); // 0.5
                     st_b.add_f16_const(format!("{ep}.up_proj.suh"), vec![d], 0x3800);
-                    st_b.add_f16_const(format!("{ep}.gate_proj.svh"), vec![inter], 0x2c00); // 0.0625
-                    st_b.add_f16_const(format!("{ep}.up_proj.svh"), vec![inter], 0x2c00);
-                    st_b.add_f16_const(format!("{ep}.down_proj.suh"), vec![inter], 0x3800);
+                    st_b.add_f16_head(format!("{ep}.gate_proj.svh"), cols, own, 0x2c00); // 0.0625
+                    st_b.add_f16_head(format!("{ep}.up_proj.svh"), cols, own, 0x2c00);
+                    st_b.add_f16_head(format!("{ep}.down_proj.suh"), cols, own, 0x3800);
                     st_b.add_f16_const(format!("{ep}.down_proj.svh"), vec![d], 0x2c00);
                 }
             }
@@ -17639,10 +17712,16 @@ mod tests {
 
         /// `width_of(key)` is the bit width of all three matrices of an expert.
         fn write_pack(&self, path: &Path, width_of: impl Fn(usize) -> u8) {
+            self.write_pack_carved(path, width_of, |_| self.inter);
+        }
+
+        /// `write_pack` with only the tiles of the first `inter_of(key)` columns of each expert, which is
+        /// pruned when that is 0.
+        fn write_pack_carved(&self, path: &Path, width_of: impl Fn(usize) -> u8, inter_of: impl Fn(usize) -> usize) {
             let mut pseed = 0x55aa_1234_9876_fedcu64;
             let trellises: Vec<[Vec<u8>; 3]> = (0..Self::LAYERS * self.experts)
                 .map(|key| {
-                    std::array::from_fn(|_| {
+                    std::array::from_fn(|c| {
                         // A 16x16 tile takes 32 bytes per bit of width.
                         let n_u32 = (self.d / 16) * (self.inter / 16) * (8 * width_of(key) as usize);
                         let mut buf = Vec::with_capacity(n_u32 * 4);
@@ -17652,7 +17731,19 @@ mod tests {
                             pseed ^= pseed << 17;
                             buf.extend_from_slice(&(pseed as u32).to_le_bytes());
                         }
-                        buf
+                        // Pruned experts stay whole until the copy below drops them.
+                        let own = match inter_of(key) {
+                            0 => self.inter,
+                            own => own,
+                        };
+                        // Gate and up have a row of `inter / 16` tiles per input tile, down a row per inner tile.
+                        let row = buf.len() / if c < 2 { self.d / 16 } else { self.inter / 16 };
+                        if c < 2 {
+                            buf.chunks_exact(row).flat_map(|r| &r[..row / self.inter * own]).copied().collect()
+                        } else {
+                            buf.truncate(row * (own / 16));
+                            buf
+                        }
                     })
                 })
                 .collect();
@@ -17661,7 +17752,15 @@ mod tests {
                 .enumerate()
                 .map(|(k, comps)| (k as u32, comps.each_ref().map(|c| (c.as_slice(), width_of(k)))))
                 .collect();
-            PackCatalog::write_v2(path, Self::LAYERS, self.experts, &payloads).unwrap();
+            let live: Vec<bool> = (0..payloads.len()).map(|key| inter_of(key) > 0).collect();
+            if live.contains(&false) {
+                let whole = path.with_extension("whole");
+                PackCatalog::write_v2(&whole, Self::LAYERS, self.experts, &payloads).unwrap();
+                PackCatalog::write_pruned_copy(&whole, path, &live, None).unwrap();
+                fs::remove_file(whole).unwrap();
+            } else {
+                PackCatalog::write_v2(path, Self::LAYERS, self.experts, &payloads).unwrap();
+            }
         }
     }
 
@@ -18353,7 +18452,6 @@ mod tests {
         let ctx = CudaContext::new(0).expect("CUDA device 0 required");
         let calls: Vec<(usize, usize, u64)> =
             (0..160).map(|i| (i % SynthMoe::LAYERS, [5, 1, 8, 2, 5, 3, 8, 1, 16][i % 9], 1 + i as u64)).collect();
-        // 4 bpw runs on the CPU too, but too slowly to be worth it.
         for widths in [&[3u8][..], &[2, 3, 4]] {
             let pack = base.join(format!("experts{}.m3tis", widths.len()));
             synth.write_pack(&pack, |key| widths[key % widths.len()]);
@@ -19135,6 +19233,19 @@ mod tests {
         out
     }
 
+    /// A step for `synth_logits_with`: the launches a graph captures, one by one. With graphs off,
+    /// `forward_chunk` splits attention by position instead and rounds differently.
+    fn eager_step(model: &mut Qwen35MoeModel, st: &mut Qwen35MoeState, toks: &[i32], commit: bool) {
+        let (m, pos, opts) = (toks.len(), st.pos, ForwardOpts::default());
+        // Embeds the tokens, fills the control block, and leaves the state alone.
+        model.forward_chunk(st, toks, pos, false, m, false, false, opts).unwrap();
+        let bytes = m * model.cfg.hidden_size * 4;
+        unsafe { model.compute_stream.htod_async(st.x_f32.ptr(), st.h_embed.as_ptr(), bytes).unwrap() };
+        model.compute_stream.memset_d32_async(st.d_logits.ptr(), 0, m * SynthMoe::VOCAB).unwrap();
+        let ctrl = st.d_step_ctrl.ptr();
+        model.launch_forward_chunk_body(st, m, pos, commit, m, false, false, opts, ctrl, 0, SoloSpecPassMode::Normal).unwrap();
+    }
+
     /// Every dense weight of a model.
     fn dense_weights(model: &Qwen35MoeModel) -> Vec<&DenseWeight> {
         let mut out = Vec::new();
@@ -19190,18 +19301,7 @@ mod tests {
         assert!(model.graphs_enabled);
         let graphed = synth_logits(&mut model, &mut st);
         assert_eq!(st.decode_graphs.len(), 3, "expected prefill, decode and verify graphs");
-        // The launches a graph captures, one by one. With graphs off, `forward_chunk` splits
-        // attention by position instead and rounds differently, LoRA or not.
-        let eager = synth_logits_with(&mut model, &mut st, |model, st, toks, commit| {
-            let (m, pos, opts) = (toks.len(), st.pos, ForwardOpts::default());
-            // Embeds the tokens, fills the control block, and leaves the state alone.
-            model.forward_chunk(st, toks, pos, false, m, false, false, opts).unwrap();
-            let bytes = m * model.cfg.hidden_size * 4;
-            unsafe { model.compute_stream.htod_async(st.x_f32.ptr(), st.h_embed.as_ptr(), bytes).unwrap() };
-            model.compute_stream.memset_d32_async(st.d_logits.ptr(), 0, m * SynthMoe::VOCAB).unwrap();
-            let ctrl = st.d_step_ctrl.ptr();
-            model.launch_forward_chunk_body(st, m, pos, commit, m, false, false, opts, ctrl, 0, SoloSpecPassMode::Normal).unwrap();
-        });
+        let eager = synth_logits_with(&mut model, &mut st, eager_step);
         let diffs = graphed.iter().zip(&eager).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         assert_eq!(diffs, 0, "decode graphs differ from eager execution");
         drop((model, st));
@@ -19364,6 +19464,342 @@ mod tests {
             write_peft(&bad, &pairs, 0.01, &[full]);
             let err = load(Some(&bad)).err().expect("a bad adapter loaded").to_string();
             assert!(err.contains(want), "bad{i}: {err}");
+        }
+    }
+
+    #[test]
+    fn expert_widths_summary_counts_pruned_experts_as_empty() {
+        assert_eq!(
+            describe_expert_widths(&[256, 0, 512, 1024], 1024),
+            "live=3/4, mean_inter=448.0/1024 (56.2% pruned), widths={256:1, 512:1, 1024:1}"
+        );
+    }
+
+    /// A model of carved experts in `ragged/`, and in `padded/` the same experts at full width with
+    /// their extra columns scaled by zero. Each has a `ckpt` directory and an `experts.m3tis`.
+    struct Carved {
+        dir: TempDir,
+        synth: SynthMoe,
+    }
+
+    /// Pruned, 1024, 768, 512 and 256 wide in turn, shifted by one in each layer. The first expert of the
+    /// first layer is pruned.
+    fn carve(experts: usize) -> impl Fn(usize) -> usize + Copy {
+        move |key| [0, 1024, 768, 512, 256][(key % experts + key / experts) % 5]
+    }
+
+    impl Carved {
+        /// 4 bits per weight, except 3 in every seventh expert.
+        fn new(tag: &str, synth: SynthMoe, inter_of: impl Fn(usize) -> usize + Copy) -> Self {
+            let dir = TempDir::new(tag);
+            let bits = |key: usize| if key % 7 == 6 { 3 } else { 4 };
+            for padded in [false, true] {
+                let (ckpt, pack) = Self::paths(&dir, padded);
+                fs::create_dir_all(&ckpt).unwrap();
+                synth.write_ckpt_carved(&ckpt, None, inter_of, padded);
+                synth.write_pack_carved(&pack, bits, |key| if padded && inter_of(key) > 0 { synth.inter } else { inter_of(key) });
+            }
+            Self { dir, synth }
+        }
+
+        fn paths(dir: &TempDir, padded: bool) -> (PathBuf, PathBuf) {
+            let base = dir.0.join(if padded { "padded" } else { "ragged" });
+            (base.join("ckpt"), base.join("experts.m3tis"))
+        }
+
+        fn load(&self, ctx: &Arc<CudaContext>, padded: bool, opts: &LoadOptions) -> (Qwen35MoeModel, Qwen35MoeState) {
+            let (ckpt, pack) = Self::paths(&self.dir, padded);
+            let (model, st) = Qwen35MoeModel::load(ctx, &ckpt, &pack, opts).unwrap();
+            assert_eq!(model.moe.as_ref().unwrap().pool.is_ragged(), !padded);
+            assert_eq!(model.cfg.codebook, if self.synth.mul1 { Codebook::Mul1 } else { Codebook::Mcg });
+            assert_eq!(model.cfg.moe_intermediate_size, self.synth.inter);
+            (model, st)
+        }
+
+        /// VRAM for `share` of the carved experts, RAM for all of them.
+        fn tiered(&self, share: f64) -> LoadOptions {
+            let bytes = fs::metadata(Self::paths(&self.dir, false).1).unwrap().len() as f64 / (1u64 << 30) as f64;
+            let opts = synth_opts(DenseExl3Mode::Auto, false, None);
+            LoadOptions { vram_gib: Some(share * bytes), ram_gib: 1.5 * bytes, ..opts }
+        }
+    }
+
+    /// What loading reads from a carved pack before it needs a GPU.
+    #[test]
+    fn carved_pack_loads_its_codebook_and_widths() {
+        for mul1 in [true, false] {
+            let synth = SynthMoe { d: 128, inter: 1024, experts: 10, top_k: 4, mul1 };
+            let carved = Carved::new(&format!("carved_cpu_{mul1}"), synth, carve(10));
+            for padded in [false, true] {
+                let (ckpt, pack) = Carved::paths(&carved.dir, padded);
+                let st = SafetensorsIndex::open_dir(&ckpt).unwrap();
+                let first = "model.layers.0.mlp.experts.0.gate_proj.suh";
+                assert_eq!(st.tensors.contains_key(first), padded, "a pruned expert has no tensors");
+                let cfg = Qwen35MoeConfig::from_checkpoint(&ckpt, &st).unwrap();
+                assert_eq!(cfg.codebook, if mul1 { Codebook::Mul1 } else { Codebook::Mcg });
+                let catalog = PackCatalog::open(&pack).unwrap();
+                check_expert_widths(&pack, &catalog, &cfg).unwrap();
+                let widths = catalog.exl3_inters(cfg.hidden_size, cfg.moe_intermediate_size).unwrap();
+                let want = |key: usize| match carve(10)(key) {
+                    own if own > 0 && padded => 1024,
+                    own => own,
+                };
+                assert!(widths.iter().enumerate().all(|(key, &w)| w as usize == want(key)), "{widths:?}");
+
+                // Block masks belong to packs whose experts were all cut the same way.
+                let masks = Exl3BlockMap::path(&pack);
+                fs::write(&masks, b"").unwrap();
+                let checked = check_expert_widths(&pack, &catalog, &cfg).map_err(|e| e.kind());
+                assert_eq!(checked, if padded { Ok(()) } else { Err(std::io::ErrorKind::Unsupported) });
+                fs::remove_file(masks).unwrap();
+
+                let narrow = Qwen35MoeConfig { moe_intermediate_size: 768, ..cfg };
+                let err = check_expert_widths(&pack, &catalog, &narrow).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "wider than the config");
+            }
+        }
+    }
+
+    /// Carved experts give each layer the output of their zero-padded twins, up to the order `down` sums
+    /// in: with every expert in VRAM (the fused route and the split one), from a pool that swaps, and
+    /// through prefill waves (32 rows).
+    #[test]
+    fn gpu_qwen35_ragged_experts_match_zero_padded_twins() {
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let calls: Vec<(usize, usize, u64)> =
+            (0..48).map(|i| (i % SynthMoe::LAYERS, [1, 5, 2, 8, 32, 3, 16, 9, 32][i % 9], 1 + i as u64)).collect();
+        let run = |(model, st): &mut (Qwen35MoeModel, Qwen35MoeState)| -> Vec<Vec<u32>> {
+            calls.iter().map(|&(l, rows, seed)| moe_layer_bits(model, st, l, rows, seed).unwrap().0).collect()
+        };
+        for mul1 in [true, false] {
+            let synth = SynthMoe { d: 256, inter: 1024, experts: 40, top_k: 8, mul1 };
+            let carved = Carved::new(&format!("ragged_twin_{mul1}"), synth, carve(40));
+            let resident = synth_opts(DenseExl3Mode::Auto, false, None);
+            let all_in_vram = |padded: bool, fused: bool| {
+                let mut loaded = carved.load(&ctx, padded, &resident);
+                assert!(loaded.0.all_experts_in_vram);
+                (loaded.0.all_experts_in_vram, loaded.0.all_experts_in_vram_plus_ram) = (fused, true);
+                run(&mut loaded)
+            };
+            // Golden reference: the zero-padded twin with every expert resident on Fast Path A.
+            let want = all_in_vram(true, true);
+            for fused in [true, false] {
+                let got = all_in_vram(false, fused);
+                let compare = |name: &str, got: &[Vec<u32>]| {
+                    let mut close = Closeness::default();
+                    got.iter().zip(&want).for_each(|(a, b)| close.add_bits(a, b));
+                    println!("ragged vs padded, mul1={mul1} fused={fused} {name}: {close}");
+                    assert!(close.rel_rms < 1e-5, "mul1={mul1} fused={fused} {name}: {close}");
+                };
+                compare("resident", &got);
+                if fused {
+                    continue;
+                }
+                for slot_combine in [true, false] {
+                    let mut loaded = carved.load(&ctx, false, &carved.tiered(0.5));
+                    assert!(!loaded.0.all_experts_in_vram && loaded.0.all_experts_in_vram_plus_ram);
+                    (loaded.0.cpu_mul1, loaded.0.slot_combine) = (None, slot_combine);
+                    let tiered = run(&mut loaded);
+                    let stats = loaded.0.moe.as_ref().unwrap().pool.stats;
+                    assert!(stats.vram_misses > 200 && stats.ram_to_vram_bytes > 0, "nothing was swapped");
+                    compare(&format!("half in VRAM, slot_combine={slot_combine}"), &tiered);
+                    // Summed slot by slot, the split between hits and misses leaves no trace.
+                    let same = tiered.iter().zip(&got).zip(&calls).filter(|(_, c)| c.1 <= 16).all(|((a, b), _)| a == b);
+                    assert!(same || !slot_combine, "a swap changed the bits of a decode or verify layer");
+                }
+            }
+        }
+    }
+
+    /// A one-layer DFlash2 drafter with random weights for a model `d` wide.
+    fn write_synth_dflash2(dir: &Path, d: usize) {
+        const VOCAB: usize = SynthMoe::VOCAB;
+        let (ff, rank, q, kv) = (2 * d, 32, 4 * 128, 128);
+        fs::create_dir_all(dir).unwrap();
+        let config = format!(
+            r#"{{"architectures": ["DFlash2DraftModel"], "num_hidden_layers": 1, "hidden_size": {d},
+                "intermediate_size": {ff}, "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 128,
+                "vocab_size": {VOCAB}, "sliding_window": 64, "layer_types": ["sliding_attention"],
+                "dflash_config": {{"block_size": 8, "conv_group_size": 16, "mask_token_id": 62,
+                    "selector_rank": {rank}, "target_layer_ids": [1, 3]}}}}"#
+        );
+        fs::write(dir.join("config.json"), config).unwrap();
+        let mut st = StBuilder { headers: Vec::new(), data: Vec::new(), rng: 0x2f1a_5b2d };
+        for norm in ["hidden_norm", "norm", "layers.0.input_layernorm", "layers.0.post_attention_layernorm"] {
+            st.add_bf16(format!("{norm}.weight"), vec![d], 0.05, 1.0);
+        }
+        for norm in ["q_norm", "k_norm"] {
+            st.add_bf16(format!("layers.0.self_attn.{norm}.weight"), vec![128], 0.05, 1.0);
+        }
+        for conv in ["attention_conv", "mlp_conv"] {
+            st.add_bf16(format!("layers.0.{conv}.base_kernel"), vec![2, 2, d], 0.05, 0.5);
+        }
+        for (name, n, k) in [
+            ("fc.weight", d, 2 * d),
+            ("layers.0.attention_conv.kernel_projection.weight", 4 * (d / 16), d),
+            ("layers.0.mlp_conv.kernel_projection.weight", 4 * (d / 16), d),
+            ("layers.0.self_attn.q_proj.weight", q, d),
+            ("layers.0.self_attn.k_proj.weight", kv, d),
+            ("layers.0.self_attn.v_proj.weight", kv, d),
+            ("layers.0.self_attn.o_proj.weight", d, q),
+            ("layers.0.mlp.gate_proj.weight", ff, d),
+            ("layers.0.mlp.up_proj.weight", ff, d),
+            ("layers.0.mlp.down_proj.weight", d, ff),
+            ("candidate_selector.hidden_projection.weight", rank, d),
+            ("candidate_selector.predecessor_codebook", VOCAB, rank),
+            ("candidate_selector.successor_codebook", VOCAB, rank),
+        ] {
+            st.add_bf16(name.to_owned(), vec![n, k], 0.05, 0.0);
+        }
+        st.write_to(&dir.join("model.safetensors"));
+    }
+
+    /// Greedy tokens of a carved model do not depend on how they are computed: one by one, in verify
+    /// chunks, with a DFlash2 drafter, from a pool that swaps, replayed from graphs, or launched one by one.
+    #[test]
+    fn gpu_qwen35_ragged_greedy_matches_verify_and_graphs() {
+        // Sixteen live experts per layer and all of them picked, so rounding cannot flip a routing choice.
+        // Two carved width classes give 32 live experts per class across 4 layers (> PoolLayout's 16-slot
+        // per-class VRAM floor), so `tiered(0.5)` genuinely puts half of each class in RAM.
+        let synth = SynthMoe { d: 256, inter: 1024, experts: 20, top_k: 16, mul1: true };
+        let carved = Carved::new("ragged_greedy", synth, |key| [0, 1024, 256, 1024, 256][(key % 20 + key / 20) % 5]);
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let opts = synth_opts(DenseExl3Mode::Auto, false, None);
+
+        let (mut twin, mut twin_st) = carved.load(&ctx, true, &opts);
+        let padded = synth_logits(&mut twin, &mut twin_st);
+        drop((twin, twin_st));
+        let (mut model, mut st) = carved.load(&ctx, false, &opts);
+        assert!(model.all_experts_in_vram && model.graphs_enabled);
+        let graphed = synth_logits(&mut model, &mut st);
+        assert!(!st.decode_graphs.is_empty(), "no graph was captured");
+        let eager = synth_logits_with(&mut model, &mut st, eager_step);
+        assert!(graphed.iter().zip(&eager).all(|(a, b)| a.to_bits() == b.to_bits()), "graphs differ from eager execution");
+        let scale = (padded.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / padded.len() as f64).sqrt();
+        let apart = rms_diff(&graphed, &padded) / scale;
+        println!("ragged vs padded logits: relative rms {apart:.2e}");
+        assert!(apart < 1e-2, "{apart}");
+
+        let argmax = |z: &[f32]| z.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as i32;
+        let prompt: Vec<i32> = (0..12).map(|i| (i * 7 + 3) % 60).collect();
+        let greedy = |model: &mut Qwen35MoeModel, st: &mut Qwen35MoeState, drafts: usize| {
+            st.reset(&model.compute_stream).unwrap();
+            let run = model
+                .generate_stream(st, &prompt, &[], 48, drafts, 0.0, 0.0, 1.0, 42, ForwardOpts::default(), &mut |_| true)
+                .unwrap();
+            (run.generated_tokens, run.spec_stats)
+        };
+        let (tokens, _) = greedy(&mut model, &mut st, 0);
+        assert!(tokens.len() > 8, "stopped after {} tokens", tokens.len());
+        let drafter = carved.dir.0.join("drafter");
+        write_synth_dflash2(&drafter, carved.synth.d);
+        for (name, opts) in [("resident", opts), ("half in VRAM", carved.tiered(0.5))] {
+            let opts = LoadOptions { drafter_dir: Some(drafter.clone()), ..opts };
+            let (mut model, mut st) = carved.load(&ctx, false, &opts);
+            assert_eq!(model.all_experts_in_vram, name == "resident");
+            (model.cpu_mul1, model.slot_combine) = (None, true);
+            assert_eq!(greedy(&mut model, &mut st, 0).0, tokens, "{name}");
+            let (drafted, stats) = greedy(&mut model, &mut st, 7);
+            println!("{name}: {} of {} drafts accepted in {} rounds", stats.total_accepted, stats.total_drafted, stats.rounds);
+            assert!(stats.total_drafted > 0, "{name}: nothing was drafted");
+            assert_eq!(drafted, tokens, "{name}: with drafts");
+        }
+
+        // The greedy tokens as drafts: every row of a verify chunk must predict the next one.
+        for rows in 2..=8usize {
+            st.reset(&model.compute_stream).unwrap();
+            let first = model.prefill_cached(&mut st, &prompt, &[]).unwrap().0;
+            assert_eq!(argmax(&first), tokens[0]);
+            for (at, draft) in tokens[..tokens.len() - 1].chunks_exact(rows).enumerate() {
+                let pos = st.pos;
+                model.forward_chunk(&mut st, draft, pos, false, rows, false, false, ForwardOpts::default()).unwrap();
+                model.compute_stream.synchronize().unwrap();
+                let next: Vec<i32> =
+                    st.h_logits.as_f32_mut()[..rows * SynthMoe::VOCAB].chunks_exact(SynthMoe::VOCAB).map(argmax).collect();
+                assert_eq!(next, tokens[at * rows + 1..][..rows], "{rows} rows, chunk {at}");
+                model.commit_verify(&mut st, draft).unwrap();
+            }
+        }
+    }
+
+    /// Prefix caches of differently carved packs in one directory: each finds its own prefixes only.
+    #[test]
+    fn gpu_qwen35_ragged_packs_do_not_share_prefixes() {
+        let synth = || SynthMoe { d: 256, inter: 1024, experts: 20, top_k: 8, mul1: true };
+        let a = Carved::new("ragged_prefix_a", synth(), carve(20));
+        // The same experts are pruned, but two widths trade places.
+        let b = Carved::new("ragged_prefix_b", synth(), |key| match carve(20)(key) {
+            256 => 768,
+            768 => 256,
+            own => own,
+        });
+        let store = TempDir::new("ragged_prefix_store");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&store.0, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let opts = LoadOptions { prefix_cache_dir: Some(store.0.clone()), ..synth_opts(DenseExl3Mode::Auto, false, None) };
+        let prompt: Vec<i32> = (0..24).map(|i| (i * 11 + 5) % 60).collect();
+        let mut seen: HashMap<(usize, bool), (u64, Vec<f32>)> = HashMap::new();
+        for round in 0..2 {
+            for (i, carved) in [&a, &b].into_iter().enumerate() {
+                for padded in [false, true] {
+                    let (mut model, mut st) = carved.load(&ctx, padded, &opts);
+                    let print = st.prefix_disk.as_ref().expect("prefix cache").fingerprint();
+                    let (logits, cached, from_disk) = model.prefill_cached(&mut st, &prompt, &[]).unwrap();
+                    let what = format!("pack {i} padded={padded} round {round}");
+                    assert_eq!((cached, from_disk), if round == 0 { (0, false) } else { (prompt.len(), true) }, "{what}");
+                    if round == 0 {
+                        assert!(seen.values().all(|(other, _)| *other != print), "{what} shares a fingerprint");
+                        seen.insert((i, padded), (print, logits));
+                    } else {
+                        assert!(seen[&(i, padded)] == (print, logits), "{what} restored something else");
+                    }
+                }
+            }
+        }
+
+        // Scales of another carving have other lengths, so the wrong checkpoint cannot load.
+        let (ckpt, pack) = (Carved::paths(&a.dir, false).0, Carved::paths(&b.dir, false).1);
+        let err = Qwen35MoeModel::load(&ctx, &ckpt, &pack, &opts).err().expect("mismatched carvings loaded").to_string();
+        println!("mismatched carvings: {err}");
+    }
+
+    /// The CPU runs carved 3 and 4 bpw experts of verify layers: outputs within rounding of the GPU's, and
+    /// the same bits in every layer it takes no part in.
+    #[test]
+    fn gpu_qwen35_ragged_cpu_hybrid_matches_gpu() {
+        let synth = SynthMoe { d: 1024, inter: 1024, experts: 40, top_k: 8, mul1: true };
+        let carved = Carved::new("ragged_hybrid", synth, carve(40));
+        let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+        let calls: Vec<(usize, usize, u64)> =
+            (0..160).map(|i| (i % SynthMoe::LAYERS, [5, 1, 8, 2, 5, 3, 8, 1, 16][i % 9], 1 + i as u64)).collect();
+        let run = |share: Option<&str>| {
+            let (mut model, mut st) = carved.load(&ctx, false, &carved.tiered(0.4));
+            assert!(!model.all_experts_in_vram && model.all_experts_in_vram_plus_ram);
+            (model.slot_combine, model.copies_first) = (true, true);
+            model.cpu_mul1 = share.and_then(|share| cpu_route(&model, &[("M3TIS_CPU_MUL1_SHARE", share)]));
+            assert_eq!(model.cpu_mul1.is_some(), share.is_some());
+            let out: Vec<_> =
+                calls.iter().map(|&(l, rows, seed)| moe_layer_bits(&mut model, &mut st, l, rows, seed).unwrap()).collect();
+            (out, model.moe.as_ref().unwrap().pool.stats)
+        };
+        let (gpu, _) = run(None);
+        for share in ["0.45", "1"] {
+            let (hybrid, stats) = run(Some(share));
+            let (mut close, mut layers) = (Closeness::default(), 0);
+            for (i, ((got, split), (want, _))) in hybrid.iter().zip(&gpu).enumerate() {
+                if split.cpu == 0 {
+                    assert!(got == want, "layer {i} did not use the CPU and must be exact");
+                } else {
+                    close.add_bits(got, want);
+                    layers += 1;
+                }
+            }
+            println!("share {share}: {} experts of {layers} layers on the CPU, {close}", stats.cpu_hits);
+            assert!(layers > 40 && close.rel_rms < 1e-3 && close.min_cos > 0.999_999);
         }
     }
 

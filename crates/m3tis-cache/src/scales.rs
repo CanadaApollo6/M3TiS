@@ -72,6 +72,23 @@ impl Exl3ScaleBank {
             self.strides, st, prefix, model_layer, local_expert, global_key, map, scratch,
         )
     }
+
+    /// Load an expert of a ragged pack, `inter_e` wide (`0` for a tombstone, which has no tensors). Its
+    /// `inter`-sized scales are stored compactly and padded with zeros to the bank's stride.
+    pub fn load_expert_ragged(
+        &mut self,
+        st: &SafetensorsIndex,
+        prefix: &str,
+        model_layer: usize,
+        local_expert: usize,
+        global_key: usize,
+        inter_e: usize,
+    ) -> std::io::Result<()> {
+        load_ragged_scales(
+            self.ram.each_mut().map(PinnedHostBuf::as_mut_slice),
+            self.strides, st, prefix, model_layer, local_expert, global_key, inter_e,
+        )
+    }
 }
 
 impl Exl3HostScales {
@@ -196,6 +213,41 @@ impl Exl3HostScales {
     }
 }
 
+fn scale_names(prefix: &str, model_layer: usize, local_expert: usize) -> [String; NUM_SCALES] {
+    ["gate_proj.suh", "up_proj.suh", "gate_proj.svh", "up_proj.svh", "down_proj.suh", "down_proj.svh"]
+        .map(|name| format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.{name}"))
+}
+
+fn load_ragged_scales(
+    ram: [&mut [u8]; NUM_SCALES],
+    strides: [usize; NUM_SCALES],
+    st: &SafetensorsIndex,
+    prefix: &str,
+    model_layer: usize,
+    local_expert: usize,
+    global_key: usize,
+    inter_e: usize,
+) -> std::io::Result<()> {
+    let names = scale_names(prefix, model_layer, local_expert);
+    for (s, (bank, stride)) in ram.into_iter().zip(strides).enumerate() {
+        let slot = &mut bank[global_key * stride..][..stride];
+        slot.fill(0);
+        if inter_e == 0 {
+            continue;
+        }
+        let len = if (2..=4).contains(&s) { inter_e * 2 } else { stride };
+        let stored = st.get(&names[s])?.nbytes;
+        if len > stride || stored != len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {stored} bytes, an expert {inter_e} wide needs {len} of at most {stride}", names[s]),
+            ));
+        }
+        st.read_into(&names[s], &mut slot[..len])?;
+    }
+    Ok(())
+}
+
 fn load_expert_scales(
     ram: [&mut [u8]; NUM_SCALES],
     strides: [usize; NUM_SCALES],
@@ -207,14 +259,7 @@ fn load_expert_scales(
     map: Option<&Exl3BlockMap>,
     scratch: &mut [u8],
 ) -> std::io::Result<()> {
-    let names = [
-        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.gate_proj.suh"),
-        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.up_proj.suh"),
-        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.gate_proj.svh"),
-        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.up_proj.svh"),
-        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.down_proj.suh"),
-        format!("{prefix}layers.{model_layer}.mlp.experts.{local_expert}.down_proj.svh"),
-    ];
+    let names = scale_names(prefix, model_layer, local_expert);
     for s in 0..NUM_SCALES {
         let stride = strides[s];
         let off = global_key * stride;
@@ -467,6 +512,58 @@ fn exl3_block_scales_from_safetensors() -> std::io::Result<()> {
             assert_eq!(live, [&raw[i][256..512], &raw[i][768..]].concat());
         } else {
             assert_eq!(live, raw[i]);
+        }
+    }
+    std::fs::remove_file(path)
+}
+
+#[test]
+fn ragged_scales_are_compact_on_disk_and_padded_in_ram() -> std::io::Result<()> {
+    use m3tis_format::safetensors_write::{SafetensorsShardWriter, TensorMeta};
+    let path =
+        std::env::temp_dir().join(format!("m3tis-ragged-scales-{}.safetensors", std::process::id()));
+    let (dims, inter) = (128, 1024);
+    let widths = [0, 256, 512, 1024];
+    let sizes = |w: usize| [dims, dims, w, w, w, dims];
+    let raw = |key: usize, s: usize| -> Vec<u8> {
+        (0..sizes(widths[key])[s]).flat_map(|i| ((key << 14 | s << 11 | i) as u16 | 1).to_le_bytes()).collect()
+    };
+    // The tombstone has no tensors.
+    let stored: Vec<_> = (1..widths.len()).flat_map(|key| (0..NUM_SCALES).map(move |s| (key, s))).collect();
+    let meta: Vec<_> = stored
+        .iter()
+        .map(|&(key, s)| TensorMeta {
+            name: scale_names("model.", 3, key)[s].clone(),
+            dtype: "F16".into(),
+            shape: vec![sizes(widths[key])[s]],
+            nbytes: sizes(widths[key])[s] as u64 * 2,
+        })
+        .collect();
+    let mut writer = SafetensorsShardWriter::create(&path, &meta, None)?;
+    for &(key, s) in &stored {
+        writer.write_tensor_bytes(&raw(key, s))?;
+    }
+    writer.finish()?;
+    let index = SafetensorsIndex::open_file(&path)?;
+
+    let strides = sizes(inter).map(|n| n * 2);
+    let mut banks = strides.map(|n| vec![0xff; n * widths.len()]);
+    let mut load = |key: usize, inter_e: usize| {
+        load_ragged_scales(banks.each_mut().map(Vec::as_mut_slice), strides, &index, "model.", 3, key, key, inter_e)
+    };
+    // A shard that disagrees with the pack, either way, and an expert wider than the bank.
+    for (key, inter_e) in [(1, 512), (2, 256), (3, 768), (3, 1280)] {
+        assert_eq!(load(key, inter_e).unwrap_err().kind(), std::io::ErrorKind::InvalidData, "{key} {inter_e}");
+    }
+    assert_eq!(load(0, 256).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    for (key, &w) in widths.iter().enumerate() {
+        load(key, w)?;
+    }
+    for (key, &w) in widths.iter().enumerate() {
+        for s in 0..NUM_SCALES {
+            let (scales, pad) = banks[s][key * strides[s]..][..strides[s]].split_at(if w == 0 { 0 } else { raw(key, s).len() });
+            assert!(w == 0 || scales == raw(key, s), "expert {key} scale {s}");
+            assert!(pad.iter().all(|&b| b == 0), "expert {key} scale {s}");
         }
     }
     std::fs::remove_file(path)

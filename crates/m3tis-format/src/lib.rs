@@ -74,6 +74,9 @@ pub enum PackVersion {
     V5Mxfp8,
 }
 
+/// Widths of carved EXL3 experts are multiples of this: two 128-point Hadamard blocks.
+pub const EXL3_INTER_STEP: usize = 256;
+
 /// Physical location of one 4K-aligned projection in a `.m3tis` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComponentSpan {
@@ -121,6 +124,38 @@ impl ExpertEntry {
         let c = &self.components;
         c[0].offset + c[0].aligned_len as u64 == c[1].offset
             && c[1].offset + c[1].aligned_len as u64 == c[2].offset
+    }
+
+    /// Intermediate width of this EXL3 expert, from the byte lengths of its trellises. `0` for a
+    /// tombstone. A carved expert is a multiple of [`EXL3_INTER_STEP`] wide, at most `max_inter`.
+    pub fn exl3_inter(&self, dims: usize, max_inter: usize) -> io::Result<usize> {
+        if self.is_pruned() {
+            return Ok(0);
+        }
+        let invalid = |why: String| {
+            let msg = format!("EXL3 expert L{} E{}: {why}", self.layer, self.expert);
+            io::Error::new(io::ErrorKind::InvalidData, msg)
+        };
+        // `len = dims * inter * k2 / 16` for gate, up and down alike.
+        let widths = self.components.map(|c| {
+            let bits = dims.checked_mul(c.k2 as usize)?;
+            let total = c.len.checked_mul(16)?;
+            (bits > 0 && total.is_multiple_of(bits)).then(|| total / bits)
+        });
+        let [Some(inter), Some(up), Some(down)] = widths else {
+            let lens = self.components.map(|c| (c.len, c.k2));
+            return Err(invalid(format!("(bytes, half bits) {lens:?} fit no width at dims={dims}")));
+        };
+        if inter != up || inter != down {
+            return Err(invalid(format!("gate, up and down are {inter}, {up} and {down} wide")));
+        }
+        let carved = inter > 0 && inter < max_inter && inter.is_multiple_of(EXL3_INTER_STEP);
+        if inter != max_inter && !carved {
+            return Err(invalid(format!(
+                "width {inter} is neither {max_inter} nor a smaller multiple of {EXL3_INTER_STEP}"
+            )));
+        }
+        Ok(inter)
     }
 }
 
@@ -192,6 +227,25 @@ impl PackCatalog {
             mix(&mut h, u8::from(!e.is_pruned()));
         }
         if h == 0 { 1 } else { h }
+    }
+
+    /// Validated [`ExpertEntry::exl3_inter`] of every expert, by key.
+    pub fn exl3_inters(&self, dims: usize, max_inter: usize) -> io::Result<Vec<u32>> {
+        self.require_exl3()?;
+        self.entries.iter().map(|e| Ok(e.exl3_inter(dims, max_inter)? as u32)).collect()
+    }
+
+    /// Deterministic 64-bit hash of the live mask and every expert's width, for prefix-cache isolation.
+    /// A pack whose live experts are all `max_inter` wide keeps its [`Self::pruned_mask_hash`].
+    pub fn expert_widths_hash(&self, dims: usize, max_inter: usize) -> io::Result<u64> {
+        let inters = self.exl3_inters(dims, max_inter)?;
+        if inters.iter().all(|&w| w == 0 || w as usize == max_inter) {
+            return Ok(self.pruned_mask_hash());
+        }
+        let shape = [self.layers, self.experts_per_layer, dims, max_inter].map(|n| n as u32);
+        let bytes = b"exl3-widths".iter().copied().chain(shape.iter().chain(&inters).flat_map(|w| w.to_le_bytes()));
+        let h = bytes.fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+        Ok(h.max(1))
     }
 
     #[inline]
@@ -885,6 +939,96 @@ mod tests {
         assert_eq!(half.entries[1].components.map(|c| c.k2), [5; 3]);
         assert_eq!(half.entries[1].total_disk_bytes(), 12288);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// A single-layer catalog of EXL3 experts `(inter, k2)`, `inter == 0` for a tombstone.
+    fn exl3_catalog(dims: usize, experts: &[(usize, [u8; 3])]) -> PackCatalog {
+        let mut offset = SECTOR_BYTES as u64;
+        let entries: Vec<_> = experts
+            .iter()
+            .enumerate()
+            .map(|(key, &(inter, k2))| ExpertEntry {
+                key,
+                layer: 0,
+                expert: key as u16,
+                zipf_rank: key as u32,
+                components: k2.map(|k2| {
+                    let len = dims * inter * k2 as usize / 16;
+                    let span = ComponentSpan {
+                        offset: if inter == 0 { 0 } else { offset },
+                        len,
+                        aligned_len: align_4k(len),
+                        k2: if inter == 0 { 0 } else { k2 },
+                    };
+                    offset += span.aligned_len as u64;
+                    span
+                }),
+            })
+            .collect();
+        PackCatalog {
+            version: PackVersion::V3HalfBit,
+            layers: 1,
+            experts_per_layer: entries.len(),
+            max_strides: std::array::from_fn(|p| entries.iter().map(|e| e.components[p].aligned_len).max().unwrap()),
+            file_bytes: offset,
+            entries,
+            pruned_provenance: None,
+        }
+    }
+
+    #[test]
+    fn exl3_widths_from_component_lengths() {
+        let dims = 3072;
+        let experts = [(256, [8; 3]), (0, [8; 3]), (512, [6, 6, 8]), (768, [5, 10, 7]), (1024, [6; 3])];
+        let cat = exl3_catalog(dims, &experts);
+        assert_eq!(cat.exl3_inters(dims, 1024).unwrap(), [256, 0, 512, 768, 1024]);
+        // The width is relative to the config: 1024 is too wide for an expert of 768.
+        assert_eq!(cat.exl3_inters(dims, 768).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        let rejects = |edit: fn(&mut [ComponentSpan; 3])| {
+            let mut bad = cat.clone();
+            edit(&mut bad.entries[2].components);
+            let err = bad.exl3_inters(dims, 1024).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("L0 E2"), "{err}");
+        };
+        rejects(|c| c[0].len -= 4); // no whole width
+        rejects(|c| c[1].len /= 2); // up is narrower than gate and down
+        rejects(|c| c[2].k2 = 4); // so is down, by its width in bits
+        rejects(|c| c.iter_mut().for_each(|c| c.len = c.len / 512 * 384)); // not a multiple of 256
+        rejects(|c| c.iter_mut().for_each(|c| c.len *= 3)); // wider than the config
+
+        // A full-width expert needs no multiple of 256.
+        assert_eq!(exl3_catalog(128, &[(128, [6; 3])]).exl3_inters(128, 128).unwrap(), [128]);
+        let mut mx = cat.clone();
+        mx.version = PackVersion::V4Mxfp4;
+        assert!(mx.exl3_inters(dims, 1024).is_err());
+    }
+
+    #[test]
+    fn expert_widths_hash_separates_carvings() {
+        let hash = |widths: &[usize]| {
+            let experts: Vec<_> = widths.iter().map(|&w| (w, [8; 3])).collect();
+            exl3_catalog(3072, &experts).expert_widths_hash(3072, 1024).unwrap()
+        };
+        // Packs without carved experts keep the fingerprint of their existing prefix caches.
+        assert_eq!(hash(&[1024, 1024, 1024]), 0);
+        let reaped = exl3_catalog(3072, &[(1024, [8; 3]), (0, [8; 3]), (1024, [8; 3])]);
+        assert_eq!(hash(&[1024, 0, 1024]), reaped.pruned_mask_hash());
+        assert_ne!(reaped.pruned_mask_hash(), 0);
+        // Same live mask, other widths.
+        let hashes = [
+            hash(&[1024, 0, 1024]),
+            hash(&[1024, 0, 512]),
+            hash(&[512, 0, 1024]),
+            hash(&[1024, 0, 768]),
+            hash(&[1024, 512, 1024]),
+            hash(&[1024, 512, 0]),
+        ];
+        for (i, a) in hashes.iter().enumerate() {
+            assert!(*a != 0 && !hashes[..i].contains(a), "{hashes:x?}");
+        }
+        assert_eq!(hash(&[1024, 0, 512]), hashes[1]);
     }
 
     fn v4_fixture() -> Vec<u8> {

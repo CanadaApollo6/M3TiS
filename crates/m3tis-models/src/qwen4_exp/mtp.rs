@@ -232,6 +232,7 @@ impl MtpHead {
             experts: dims.num_experts,
             dims: dims.d,
             inter: dims.shared_inter,
+            inters: None,
             swiglu_limit: 0.0,
             up_limit: 0.0,
             act_mode: 1,

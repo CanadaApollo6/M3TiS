@@ -1,13 +1,20 @@
 use super::*;
 use m3tis_cuda::exl3::{Codebook, Exl3ExpertsView, Exl3MoeKernels, Exl3MoeScratch, InputDType};
 use m3tis_cuda::{CudaContext, DeviceBuf};
-use m3tis_format::exl3_ref::{Exl3Codebook, decode_mul1_state, f32_to_bf16, reference_exl3_matvec_cb};
+use m3tis_format::exl3_ref::{
+    Exl3Codebook, decode_exl3_tile_16x16, decode_mul1_state, f16_to_f32, f32_to_bf16, f32_to_f16_round,
+    fwht128_scaled, reference_exl3_matvec_cb,
+};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     /// Decodes `8 * n` states.
     fn m3tis_cpu_mul1_decode(states: *const u32, out: *mut f32, n: usize);
+    /// `z[r] = x[r] * W[:, 16 * ni0..][..128]`, without Hadamard transforms or scales.
+    fn m3tis_cpu_mul1_matmul(
+        trellis: *const u32, k2: i32, kt: i32, nt: i32, ni0: i32, rows: i32, x: *const f32, z: *mut [f32; 128],
+    );
 }
 
 struct Rng(u64);
@@ -36,6 +43,7 @@ impl Rng {
 
 /// An expert whose activations have the size real ones do: SwiGLU inputs of a few units.
 struct Expert {
+    inter: usize,
     k2: [usize; 3],
     trellis: [Vec<u32>; 3],
     suh: [Vec<u16>; 3],
@@ -46,6 +54,7 @@ impl Expert {
     fn new(rng: &mut Rng, dims: usize, inter: usize, k2: [usize; 3]) -> Self {
         let shape = [(dims, inter), (dims, inter), (inter, dims)];
         Self {
+            inter,
             k2,
             trellis: std::array::from_fn(|m| (0..dims * inter / 64 * k2[m]).map(|_| rng.next()).collect()),
             suh: shape.map(|(k, _)| rng.scales(k, 1.)),
@@ -68,16 +77,29 @@ impl Expert {
             rows: 0,
             row_idx: [0; MAX_ROWS],
             out_slot: [0; MAX_ROWS],
+            inter: self.inter as u32,
         }
     }
 
-    fn matvec(&self, m: usize, x: &[f32], n: usize) -> Vec<f32> {
+    /// With `half`, the GEMM gets its rotated input in binary16, like the kernels' GEMMs.
+    fn matvec(&self, m: usize, x: &[f32], n: usize, half: bool) -> Vec<f32> {
         let bytes: Vec<u8> = self.trellis[m].iter().flat_map(|w| w.to_le_bytes()).collect();
-        reference_exl3_matvec_cb(x, &bytes, self.k2[m], &self.suh[m], &self.svh[m], x.len(), n, Exl3Codebook::Mul1)
+        let reference = |x: &[f32], suh: &[u16]| {
+            reference_exl3_matvec_cb(x, &bytes, self.k2[m], suh, &self.svh[m], x.len(), n, Exl3Codebook::Mul1)
+        };
+        if !half {
+            return reference(x, &self.suh[m]);
+        }
+        let mut v: Vec<f64> = x.iter().zip(&self.suh[m]).map(|(&x, &s)| x as f64 * f16_to_f32(s) as f64).collect();
+        fwht128_scaled(&mut v);
+        v.iter_mut().for_each(|v| *v = f32_to_f16_round(*v as f32) as f64);
+        // The transform is its own inverse, so the reference's undoes this one.
+        fwht128_scaled(&mut v);
+        reference(&v.iter().map(|&v| v as f32).collect::<Vec<_>>(), &vec![0x3c00; x.len()])
     }
 
-    fn reference(&self, x: &[f32], inter: usize, limit: f32) -> Vec<f32> {
-        let (g, u) = (self.matvec(0, x, inter), self.matvec(1, x, inter));
+    fn reference(&self, x: &[f32], limit: f32, half: bool) -> Vec<f32> {
+        let (g, u) = (self.matvec(0, x, self.inter, half), self.matvec(1, x, self.inter, half));
         let act: Vec<f32> = g
             .iter()
             .zip(&u)
@@ -89,7 +111,7 @@ impl Expert {
                 (g / (1. + (-g).exp()) * u) as f32
             })
             .collect();
-        self.matvec(2, &act, x.len())
+        self.matvec(2, &act, x.len(), half)
     }
 }
 
@@ -103,7 +125,10 @@ fn widen(x: &[u16]) -> Vec<f32> {
 
 struct Parity {
     max_abs: f64,
+    /// Of the worst vector.
     rel_rms: f64,
+    /// Squared error and squared norm of all vectors.
+    total: [f64; 2],
     min_cos: f64,
 }
 
@@ -115,7 +140,7 @@ impl std::fmt::Display for Parity {
 
 impl Parity {
     fn new() -> Self {
-        Self { max_abs: 0., rel_rms: 0., min_cos: 1. }
+        Self { max_abs: 0., rel_rms: 0., total: [0.; 2], min_cos: 1. }
     }
 
     fn add(&mut self, a: &[f32], b: &[f32]) {
@@ -127,6 +152,7 @@ impl Parity {
         }
         assert!(aa > 0. && bb > 0. && dd.is_finite());
         self.rel_rms = self.rel_rms.max((dd / bb).sqrt());
+        self.total = [self.total[0] + dd, self.total[1] + bb];
         self.min_cos = self.min_cos.min(ab / (aa * bb).sqrt());
     }
 }
@@ -139,6 +165,94 @@ fn every_state_decodes_like_the_reference() {
     let diffs = states.iter().zip(&got).filter(|(s, v)| v.to_bits() != decode_mul1_state(**s).to_bits()).count();
     println!("CPU MUL1 decoder: {diffs} diffs in {} states", states.len());
     assert_eq!(diffs, 0);
+}
+
+/// The vectorised tiles and the generic one, for every number of rows a decode pass can serve. A row that
+/// is zero but for a one reads a row of the matrix, so the comparison is bit for bit.
+#[test]
+fn every_tile_holds_the_reference_weights() {
+    let mut rng = Rng(0xa458_fea3);
+    let (kt, nt) = (3, 24);
+    for k2 in [2, 3, 4, 5, 6, 7, 8, 10, 16] {
+        let words = 4 * k2;
+        let trellis: Vec<u32> = (0..kt * nt * words).map(|_| rng.next()).collect();
+        let tiles: Vec<_> =
+            trellis.chunks(words).map(|t| decode_exl3_tile_16x16(t, k2, Exl3Codebook::Mul1)).collect();
+        for rows in 1..=MAX_ROWS {
+            for first in (0..kt * 16).step_by(rows) {
+                let mut x = vec![0f32; rows * kt * 16];
+                (0..rows).for_each(|r| x[r * kt * 16 + (first + r) % (kt * 16)] = 1.);
+                let ni0 = first % 3 * 8;
+                let mut z = vec![[f32::NAN; 128]; rows];
+                unsafe {
+                    m3tis_cpu_mul1_matmul(
+                        trellis.as_ptr(), k2 as i32, kt as i32, nt as i32, ni0 as i32, rows as i32, x.as_ptr(),
+                        z.as_mut_ptr(),
+                    )
+                };
+                for (r, z) in z.iter().enumerate() {
+                    let row = (first + r) % (kt * 16);
+                    for (c, &got) in z.iter().enumerate() {
+                        let want = tiles[row / 16 * nt + ni0 + c / 16][row % 16 * 16 + c % 16];
+                        assert_eq!(got.to_bits(), want.to_bits(), "k2={k2} rows={rows} weight {row},{c}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Experts of every carved width and `k2 = 8` in one batch, against exact arithmetic on the binary16 GEMM
+/// inputs the CPU and GPU kernels share. Those cost about 3e-4 against exact arithmetic throughout.
+#[test]
+fn ragged_batch_matches_the_reference() {
+    let (dims, nominal) = (3072, 1024);
+    let mut rng = Rng(0x452821e6);
+    let experts: Vec<Expert> = [
+        (256, [8; 3]), (1024, [8; 3]), (512, [8; 3]), (768, [8; 3]), (512, [6; 3]), (256, [4, 6, 8]),
+        (768, [8, 8, 6]), (1024, [6; 3]), (256, [8, 5, 10]),
+    ]
+    .map(|(inter, k2)| Expert::new(&mut rng, dims, inter, k2))
+    .into();
+    let mut engine = CpuMul1Engine::new(4);
+    for (rows, limit) in [(1, 0.), (3, 0.), (2, 1.5)] {
+        let x = input(&mut rng, rows * dims);
+        let mut jobs: Vec<CpuMul1Job> = experts.iter().map(Expert::job).collect();
+        for (e, job) in jobs.iter_mut().enumerate() {
+            (0..rows).for_each(|r| job.push_row(r, r * experts.len() + e));
+            let bytes: usize = experts[e].trellis.iter().map(|t| t.len() * 4).sum();
+            assert_eq!(job.weight_bytes(dims), bytes);
+        }
+        let mut out = vec![f32::NAN; rows * experts.len() * dims];
+        unsafe { engine.submit_async(&x, dims, nominal, limit, &jobs, &mut out) }.wait_async();
+        // Alone, each expert gives the same bits: neighbours of another width do not reach it.
+        for job in &jobs {
+            let mut alone = vec![f32::NAN; out.len()];
+            unsafe { engine.submit_async(&x, dims, job.inter as usize, limit, std::slice::from_ref(job), &mut alone) }.wait_async();
+            for &s in job.out_slots() {
+                let range = s as usize * dims..(s as usize + 1) * dims;
+                assert!(alone[range.clone()] == out[range], "expert {} depends on its batch", s);
+            }
+        }
+        let [mut parity, mut exact] = [Parity::new(), Parity::new()];
+        for (e, expert) in experts.iter().enumerate() {
+            let mut own = Parity::new();
+            for (r, x) in x.chunks(dims).enumerate() {
+                let got = &out[(r * experts.len() + e) * dims..][..dims];
+                let want = expert.reference(&widen(x), limit, true);
+                own.add(got, &want);
+                parity.add(got, &want);
+                exact.add(got, &expert.reference(&widen(x), limit, false));
+            }
+            println!("{dims}x{} k2={:?} rows={rows} limit={limit}: {own}", expert.inter, expert.k2);
+        }
+        let rms = |p: &Parity| (p.total[0] / p.total[1]).sqrt();
+        println!("  batch {:.2e}, against exact arithmetic {:.2e}", rms(&parity), rms(&exact));
+        // What is left is FP32 noise. Where it rounds a single GEMM input the other way, that vector is off
+        // by about 1e-4.
+        assert!(rms(&parity) < 1e-4 && parity.rel_rms < 2e-4, "{parity}");
+        assert!(rms(&exact) < 6e-4, "{exact}");
+    }
 }
 
 /// The CPU kernel against the GPU kernels of a verify wave, at Ornith's expert size, 1 to 8 rows.
@@ -188,7 +302,7 @@ fn matches_the_gpu_kernel() {
         });
         let view = Exl3ExpertsView {
             gt_ptrs, ut_ptrs, dt_ptrs, k2_g, k2_u, k2_d, suh_g, suh_u, svh_g, svh_u, suh_d, svh_d,
-            experts: slots, dims, inter, swiglu_limit: limit, up_limit: 0., act_mode: 1, codebook: Codebook::Mul1,
+            experts: slots, dims, inter, inters: None, swiglu_limit: limit, up_limit: 0., act_mode: 1, codebook: Codebook::Mul1,
         };
         let scratch = Exl3MoeScratch::alloc(&ctx, MAX_ROWS, slots, dims, inter, 4).unwrap();
         for rows in [1, 2, 3, 4, 5, 8] {
@@ -232,7 +346,7 @@ fn matches_the_gpu_kernel() {
             if rows == 1 {
                 let (mut on_cpu, mut on_gpu) = (Parity::new(), Parity::new());
                 for (e, expert) in experts.iter().enumerate() {
-                    let want = expert.reference(&widen(&x), inter, limit);
+                    let want = expert.reference(&widen(&x), limit, false);
                     on_cpu.add(&cpu[e * dims..][..dims], &want);
                     on_gpu.add(&gpu[e * dims..][..dims], &want);
                 }
@@ -247,10 +361,11 @@ fn matches_the_gpu_kernel() {
 /// count, on what else is in the batch, or on whether the workers were asleep.
 #[test]
 fn batches_do_not_depend_on_scheduling() {
-    let (dims, inter) = (384, 256);
+    let (dims, inter) = (384, 1024);
     let mut rng = Rng(0x1319_8a2e);
-    let experts: Vec<Expert> =
-        (0..MAX_JOBS).map(|i| Expert::new(&mut rng, dims, inter, [[6; 3], [4, 6, 6]][i % 2])).collect();
+    let experts: Vec<Expert> = (0..MAX_JOBS)
+        .map(|i| Expert::new(&mut rng, dims, [512, 256, 1024][i % 3], [[6; 3], [4, 6, 6]][i % 2]))
+        .collect();
     let x = input(&mut rng, MAX_ROWS * dims);
     let mut jobs: Vec<CpuMul1Job> = experts.iter().map(Expert::job).collect();
     let mut slot = 0;
