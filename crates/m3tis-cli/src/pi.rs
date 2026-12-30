@@ -610,12 +610,22 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_extended_context_is_opt_in() {
+        let id = "qwen4-35b-a3b";
+        assert_eq!(lookup_catalog(id).unwrap().default_max_ctx, 65_536);
+        for ctx in [65_536, 262_144, 262_145, 393_216, 393_217] {
+            assert_eq!(clamp_active_limits(id, ctx, 32_768), (ctx.min(393_216), 16_384));
+        }
+        assert_eq!(clamp_active_limits("flash-next", 393_216, 32_768), (262_144, 8192));
+    }
+
+    #[test]
     fn provider_json_respects_engine_context_ceiling() {
         let opts = PiSetupOpts {
             models_json_path: PathBuf::from("/tmp/models.json"),
             base_url: DEFAULT_BASE_URL.into(),
             extra_model_id: None,
-            context_window: 524_288,
+            context_window: 393_217,
             max_tokens: 16_384,
         };
         let json = build_m3tis_provider_json(&opts).to_json_pretty();
@@ -632,7 +642,11 @@ mod tests {
         };
         assert_eq!(field("\"contextWindow\""), 262_144);
         assert_eq!(field("\"maxTokens\""), 8_192);
-        assert!(json.contains("524288"), "uncapped models keep the configured window");
+        assert!(json.contains("393217"), "uncapped models keep the configured window");
+        let provider = build_m3tis_provider_json(&opts);
+        let qwen4 = provider.get("models").unwrap().as_arr().unwrap().iter()
+            .find(|m| m.get_str("id") == Some("qwen4-35b-a3b")).unwrap();
+        assert_eq!(qwen4.get_i64("contextWindow"), Some(393_216));
 
         let launch_opts = PiSetupOpts {
             models_json_path: PathBuf::from("/tmp/models.json"),
