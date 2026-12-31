@@ -885,47 +885,59 @@ pub fn allocate_ragged_widths_per_expert(
         .len()
         .checked_mul(experts)
         .ok_or("expert count overflow")?;
-    let mut budget =
-        ((count as f64 * target_mean_width).round_ties_even() as usize).saturating_sub(floor);
+    let target = (count as f64 * target_mean_width).round_ties_even() as usize;
+    let mut budget = target.checked_sub(floor).ok_or_else(|| {
+        format!("infeasible width target {target} below combined expert floor {floor}")
+    })?;
     let mut chosen = vec![vec![0usize; experts]; err_curves.len()];
     let mut heap = BinaryHeap::new();
-    let candidate = |l: usize, e: usize, i: usize| -> Result<_, String> {
+    let candidate = |l: usize, e: usize, i: usize, remaining: usize| -> Result<_, String> {
         let scale = layer_scales[l].max(1e-12);
         let ws = &expert_widths[l][e];
         let curve = &err_curves[l][e];
         let mut best = None;
+        // Only record lows can lie on the decreasing envelope. Restrict the
+        // slope search to feasible points so a shorter jump can still compete.
+        let mut lowest = curve[i];
         for j in i + 1..ws.len() {
+            if ws[j] - ws[i] > remaining {
+                break;
+            }
+            if curve[j] >= lowest {
+                continue;
+            }
+            lowest = curve[j];
             let rate = (curve[i] / scale - curve[j] / scale) / (ws[j] - ws[i]) as f64;
             if !rate.is_finite() {
                 return Err("non-finite normalized marginal gain".into());
             }
-            best = best.max(Some((Rate(rate), Reverse((l, e, j)))));
+            if rate > 0.0 {
+                best = best.max(Some((Rate(rate), Reverse((l, e, j)))));
+            }
         }
         Ok(best)
     };
     for l in 0..err_curves.len() {
         for e in 0..experts {
-            if let Some(step) = candidate(l, e, 0)? {
+            if let Some(step) = candidate(l, e, 0, budget)? {
                 heap.push(step);
             }
         }
     }
     while budget > 0 {
-        let Some((_, Reverse((l, e, mut j)))) = heap.pop() else {
+        let Some((_, Reverse((l, e, j)))) = heap.pop() else {
             break;
         };
         let i = chosen[l][e];
         let ws = &expert_widths[l][e];
-        if ws[j] - ws[i] > budget {
-            j = i + 1; // reference takes the immediate step if the lookahead cannot fit
-        }
         let cost = ws[j] - ws[i];
         if cost <= budget {
             budget -= cost;
             chosen[l][e] = j;
-            if let Some(step) = candidate(l, e, j)? {
-                heap.push(step);
-            }
+        }
+        // A stale jump that no longer fits must re-enter the heap at its new rate.
+        if let Some(step) = candidate(l, e, chosen[l][e], budget)? {
+            heap.push(step);
         }
     }
     for (l, row) in chosen.iter_mut().enumerate() {
@@ -1046,6 +1058,23 @@ mod ragged_tests {
     use super::*;
 
     #[test]
+    fn dominated_jump_and_infeasible_floor() {
+        let curves = [vec![vec![10., 20., 0.], vec![4., 2., 0.]]];
+        let grids = [vec![vec![256, 512, 768]; 2]];
+        let allocate = |target| allocate_ragged_widths_per_expert(&curves, &[1.], &grids, target);
+        assert_eq!(allocate(384.).unwrap(), [vec![256, 512]]);
+        assert!(allocate(255.).is_err());
+        assert_eq!(allocate(512.).unwrap(), [vec![768, 256]]);
+
+        // C takes the first 256. A's queued jump no longer fits and its
+        // replacement must compete with B at the lower, feasible rate.
+        let curves = [vec![vec![10., 9., 0.], vec![4., 2., 0.], vec![12., 0., 0.]]];
+        let grids = [vec![vec![256, 512, 768]; 3]];
+        let actual = allocate_ragged_widths_per_expert(&curves, &[1.], &grids, 1280. / 3.).unwrap();
+        assert_eq!(actual, [vec![256, 512, 512]]);
+    }
+
+    #[test]
     fn global_relnorm_lookahead_budget_and_ties() {
         let uniform = |curves: &[Vec<Vec<f64>>], scales: &[f64], widths: &[usize], target| {
             let grids = vec![vec![widths.to_vec(); curves[0].len()]; curves.len()];
@@ -1055,7 +1084,7 @@ mod ragged_tests {
         let alloc = |scales: &[f64], target| uniform(&curves, scales, &[32, 64, 96], target).unwrap();
         assert_eq!(alloc(&[1., 1.], 64.), [vec![96], vec![32]]);
         assert_eq!(alloc(&[20., 6.], 64.), [vec![64], vec![64]]);
-        assert_eq!(alloc(&[1., 1.], 48.), [vec![64], vec![32]]);
+        assert_eq!(alloc(&[1., 1.], 48.), [vec![32], vec![64]]);
         let tied = vec![vec![vec![3., 2., 1.]; 2]; 2];
         for _ in 0..4 {
             let result = uniform(&tied, &[1., 1.], &[32, 64, 96], 56.).unwrap();

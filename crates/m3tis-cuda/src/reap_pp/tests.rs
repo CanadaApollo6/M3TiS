@@ -135,8 +135,35 @@ fn diff_sq(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum()
 }
 
-fn refit(z: &[f64], y: &[f64], w: Vec<f64>, k: usize, opts: &RefitOptions) -> (Vec<f64>, Vec<f64>) {
-    refit_reference(z, y, w, k, opts, false)
+// Independent, exhaustive per-group search for the weighted FP4 reference.
+fn weighted_block(row: &[f64], diag: &[f64], mx8: bool) -> Vec<f64> {
+    if mx8 {
+        return round_mx(row, true);
+    }
+    let peak = row.iter().map(|&v| (v as f32).abs()).fold(0., f32::max);
+    let base = ((peak.to_bits() >> 23) as i32 - 2).clamp(1, 254);
+    let mut best = (f64::INFINITY, Vec::new());
+    for offset in [0, -1, 1] {
+        let scale = f32::from_bits(((base + offset).clamp(1, 254) as u32) << 23);
+        let q = row
+            .iter()
+            .map(|&value| {
+                let code = m3tis_format::mxfp4::quantize_e2m1_rne(value as f32 / scale);
+                let v = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][(code & 7) as usize] * f64::from(scale);
+                if code & 8 == 0 { v } else { -v }
+            })
+            .collect::<Vec<_>>();
+        let cost = q
+            .iter()
+            .zip(row)
+            .zip(diag)
+            .map(|((&v, &x), &d)| d * (v - x).powi(2))
+            .sum::<f64>();
+        if cost < best.0 {
+            best = (cost, q);
+        }
+    }
+    best.1
 }
 
 fn refit_reference(
@@ -164,14 +191,20 @@ fn refit_reference(
         }
     }
     let mean = gram.iter().step_by(k + 1).sum::<f64>() / k as f64;
-    let lower = chol(gram.clone(), k, (mean * opts.alpha).max(1e-8));
+    let lower = chol(gram.clone(), k, (mean * opts.alpha.unwrap()).max(1e-8));
     for (row, delta) in w.chunks_exact_mut(k).zip(rhs.chunks_exact_mut(k)) {
         solve(&lower, delta);
         for j in 0..k {
             row[j] += delta[j];
         }
     }
-    let rtn = w.clone();
+    let diag: Vec<_> = gram.iter().step_by(k + 1).copied().collect();
+    let mut rtn = w.clone();
+    for row in rtn.chunks_exact_mut(k) {
+        for (group, d) in row.chunks_exact_mut(32).zip(diag.chunks_exact(32)) {
+            group.copy_from_slice(&weighted_block(group, d, mx8));
+        }
+    }
     let l = chol(gram, k, (mean * opts.gptq_damp).max(1e-8));
     let mut inv = vec![0.; k * k];
     for (j, col) in inv.chunks_exact_mut(k).enumerate() {
@@ -179,8 +212,8 @@ fn refit_reference(
         solve(&l, col);
     }
     let ut = chol(inv, k, 0.);
-    for i in (0..k).step_by(128) {
-        let end = k.min(i + 128);
+    for i in (0..k).step_by(32) {
+        let end = k.min(i + 32);
         let mut gain = vec![0.; k * k];
         for j in end..k {
             for t in (i..end).rev() {
@@ -192,18 +225,55 @@ fn refit_reference(
             }
         }
         for row in w.chunks_exact_mut(k) {
-            let q = round_mx(&row[i..end], mx8);
+            let q = weighted_block(&row[i..end], &diag[i..end], mx8);
             for j in end..k {
                 for t in i..end {
                     row[j] += (q[t - i] - row[t]) * gain[t * k + j];
                 }
             }
+            row[i..end].copy_from_slice(&q);
         }
     }
     (w, rtn)
 }
+// The packed reference must beat the actual sorted RTN slice, including
+// regrouping, and pass the Frobenius guard before its ActOrder may be used.
+fn check_refit(
+    z: &[f64],
+    w: &[f64],
+    h: usize,
+    order: &[usize],
+    opts: &RefitOptions,
+    mx8: bool,
+    packed: &(Vec<usize>, Vec<u8>, Vec<u8>, bool),
+) {
+    let (keep, n, sc, applied) = packed;
+    let k = keep.len();
+    let y = project(z, w, h);
+    let mut sorted = order[..k].to_vec();
+    sorted.sort_unstable();
+    let slice = round_mx(&gather(w, h, &sorted), mx8);
+    let slice_loss = diff_sq(&project(&gather(z, h, &sorted), &slice, k), &y);
+    let indices = if opts.do_gptq { &order[..k] } else { &sorted };
+    let zs = gather(z, h, indices);
+    let (gptq, rtn) = refit_reference(&zs, &y, gather(w, h, indices), k, opts, mx8);
+    let reference = if opts.do_gptq { gptq } else { rtn };
+    let ref_loss = diff_sq(&project(&zs, &reference, k), &y);
+    let accept = ref_loss < slice_loss && sq(&reference) <= 1.35_f64.powi(2) * sq(&slice);
+    assert_eq!(*applied, accept, "slice={slice_loss}, reference={ref_loss}");
+    let actual = if mx8 { unpack8(n, sc) } else { unpack(n, sc) };
+    if accept {
+        assert_eq!(keep, indices);
+        assert!(diff_sq(&actual, &reference) < 1e-4 * sq(&reference));
+        assert!(diff_sq(&project(&zs, &actual, k), &y) < slice_loss);
+    } else {
+        assert_eq!(keep, &sorted);
+        assert_eq!(actual, slice);
+    }
+}
+
 #[test]
-fn curves_refit_and_block128_vs_fp64() -> Result<()> {
+fn curves_refit_and_block32_vs_fp64() -> Result<()> {
     let gpu = ReapPpSolver::new(&CudaContext::new(0)?)?;
     let (h, k, lat) = (320, 288, 32);
     let mut seed = 123u64;
@@ -260,7 +330,18 @@ fn curves_refit_and_block128_vs_fp64() -> Result<()> {
         let mut perm: Vec<_> = (0..h).collect();
         perm.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
         let widths = [64, 160, k, h];
-        let curve = gpu.score_expert_curves(input, &widths)?;
+        let curve = gpu.score_curves(
+            ExpertBatch::Mistral(input),
+            &widths,
+            &RefitOptions {
+                do_chol: false,
+                ..Default::default()
+            },
+        )?;
+        let fitted = gpu.score_expert_curves(input, &widths)?;
+        for (&loss, &deleted) in fitted.err_del.iter().zip(&curve.err_del) {
+            assert!(loss <= deleted && (deleted == 0. || loss > 0.));
+        }
         let near =
             |a: f64, b: f64| assert!((a - b).abs() <= (1e-4 * b).max(1e-9), "{m}: {a} vs {b}");
         near(curve.y_sq, sq(&y));
@@ -282,7 +363,7 @@ fn curves_refit_and_block128_vs_fp64() -> Result<()> {
                 ..Default::default()
             },
             RefitOptions {
-                min_cal_toks: m + 1,
+                min_cal_toks: (m + 1) as f64,
                 ..Default::default()
             },
             RefitOptions {
@@ -297,43 +378,16 @@ fn curves_refit_and_block128_vs_fp64() -> Result<()> {
             assert_eq!(idx, expected);
             assert_eq!((n, sc), pack(&gather(&w2, h, &expected)));
         }
-        let opts = RefitOptions {
-            gptq_damp: damp,
-            ..Default::default()
-        };
-        let (idx, n, sc, applied) = gpu.prune_and_refit_expert(input, k, &opts)?;
-        assert!(applied);
-        assert_eq!(idx, &perm[..k]);
-        let zs = gather(&z, h, &idx);
-        let (expected, rtn) = refit(&zs, &y, gather(&w2, h, &idx), k, &opts);
-        let (en, es) = pack(&expected);
-        let actual = unpack(&n, &sc);
-        let reference = unpack(&en, &es);
-        let relative = diff_sq(&actual, &reference) / sq(&reference);
-        assert!(relative < 1e-4, "m={m} relative squared W error {relative}");
-        let (rn, rs) = pack(&rtn);
-        let err = |w: &[f64]| diff_sq(&project(&zs, w, k), &y);
-        let baseline = err(&unpack(&rn, &rs));
-        eprintln!(
-            "m={m}, rank deficient={rank_deficient}, GPTQ {}, ActOrder RTN {baseline}, relative squared error {relative}",
-            err(&actual)
-        );
-        if !rank_deficient {
-            assert!(err(&actual) < baseline);
+        for do_gptq in [true, false] {
+            let opts = RefitOptions {
+                alpha: Some(0.5),
+                gptq_damp: damp,
+                do_gptq,
+                ..Default::default()
+            };
+            let packed = gpu.prune_and_refit_expert(input, k, &opts)?;
+            check_refit(&z, &w2, h, &perm, &opts, false, &packed);
         }
-        let (idx, n, sc, applied) = gpu.prune_and_refit_expert(
-            input,
-            k,
-            &RefitOptions {
-                do_gptq: false,
-                ..opts
-            },
-        )?;
-        assert!(applied && idx.is_sorted());
-        let zs = gather(&z, h, &idx);
-        let (_, rtn) = refit(&zs, &y, gather(&w2, h, &idx), k, &opts);
-        let (rn, rs) = pack(&rtn);
-        assert!(diff_sq(&unpack(&n, &sc), &unpack(&rn, &rs)) / sq(&rtn) < 1e-4);
     }
     // Duplicate, nonzero columns with a ridge below the FP32 ULP force a
     // positive potrf info. Recompute in FP64 without perturbing equal W2 rows.
@@ -350,13 +404,24 @@ fn curves_refit_and_block128_vs_fp64() -> Result<()> {
         clamp_scale: 16.,
     };
     let ridge = RefitOptions {
-        alpha: 0.,
+        alpha: Some(0.),
         gptq_damp: 0.,
         ..Default::default()
     };
-    let (idx, n, sc, applied) = gpu.prune_and_refit_expert(singular, k, &ridge)?;
-    assert!(applied && idx.is_sorted());
-    assert!(unpack(&n, &sc).iter().all(|v| v.is_finite() && *v > 0.));
+    let retried = gpu.pack_expert(
+        ExpertBatch::Mistral(singular),
+        k,
+        false,
+        &ridge,
+        Rows::default(),
+        false,
+    )?;
+    assert!(retried.fp64_retries > 0 && retried.keep.is_sorted());
+    assert!(
+        unpack(&retried.data, &retried.scales)
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+    );
     let cold = ExpertInput {
         x_bf16: &[],
         g_f32: &[],
@@ -366,7 +431,7 @@ fn curves_refit_and_block128_vs_fp64() -> Result<()> {
     assert!(!applied);
     assert_eq!(idx, (0..k).collect::<Vec<_>>());
     assert_eq!(gpu.score_expert_curves(cold, &[k, h])?.err_del, [0., 0.]);
-    // Degenerate Gram goes through the FP64 retry, with deterministic static ties.
+    // The all-zero Gram ties the slice, so the packed candidate must be rejected.
     let zero = vec![0; h * lat / 2];
     let input = ExpertInput {
         lat,
@@ -380,7 +445,7 @@ fn curves_refit_and_block128_vs_fp64() -> Result<()> {
         clamp_scale: 16.,
     };
     let (idx, n, sc, applied) = gpu.prune_and_refit_expert(input, k, &RefitOptions::default())?;
-    assert!(applied);
+    assert!(!applied);
     assert_eq!(idx, (0..k).collect::<Vec<_>>());
     assert_eq!((n, sc), pack(&gather(&w2, h, &idx)));
     Ok(())
@@ -528,11 +593,12 @@ fn ernie_fixture<T>(test: impl FnOnce(ErnieExpertInput<'_>) -> T) -> T {
 }
 
 #[test]
-fn ernie55_situ_curves_refit_and_block128_vs_fp64() -> Result<()> {
+fn ernie55_situ_curves_refit_and_block32_vs_fp64() -> Result<()> {
     let gpu = ReapPpSolver::new(&CudaContext::new(0)?)?;
     ernie_fixture(|input| {
         let (lat, h, k) = (input.lat, input.inter, 160);
         let opts = RefitOptions {
+            alpha: Some(0.5),
             gptq_damp: 0.25,
             ..Default::default()
         };
@@ -541,7 +607,14 @@ fn ernie55_situ_curves_refit_and_block128_vs_fp64() -> Result<()> {
         assert!(!perm[..k].is_sorted());
         let y = project(&z, &w, h);
         let widths = [32, 96, k, h];
-        let curves = gpu.score_ernie_expert_curves(input, &widths)?;
+        let curves = gpu.score_curves(
+            ExpertBatch::Ernie(input),
+            &widths,
+            &RefitOptions {
+                do_chol: false,
+                ..Default::default()
+            },
+        )?;
         let near = |a: f64, b: f64| assert!((a - b).abs() <= (b * 1e-4).max(1e-9), "{a} vs {b}");
         near(curves.y_sq, sq(&y));
         near(
@@ -555,33 +628,8 @@ fn ernie55_situ_curves_refit_and_block128_vs_fp64() -> Result<()> {
         }
         for do_gptq in [true, false] {
             let opts = RefitOptions { do_gptq, ..opts };
-            let (idx, n, s, applied) = gpu.prune_and_refit_ernie_expert(input, k, &opts)?;
-            assert!(applied);
-            let mut expected = perm[..k].to_vec();
-            if !do_gptq {
-                expected.sort_unstable();
-            }
-            assert_eq!(idx, expected);
-            let zs = gather(&z, h, &idx);
-            let (gptq, rtn) = refit(&zs, &y, gather(&w, h, &idx), k, &opts);
-            let (rn, rs) = pack(&rtn);
-            let (en, es) = if do_gptq {
-                pack(&gptq)
-            } else {
-                (rn.clone(), rs.clone())
-            };
-            let reference = unpack(&en, &es);
-            let actual = unpack(&n, &s);
-            let relative = diff_sq(&actual, &reference) / sq(&reference);
-            assert!(
-                relative < 1e-4,
-                "GPTQ={do_gptq}, relative squared error {relative}"
-            );
-            if do_gptq {
-                // Compare in the same ActOrder to isolate the trailing block update.
-                let error = |v: &[f64]| diff_sq(&project(&zs, v, k), &y);
-                assert!(error(&actual) < error(&unpack(&rn, &rs)));
-            }
+            let packed = gpu.prune_and_refit_ernie_expert(input, k, &opts)?;
+            check_refit(&z, &w, h, &perm, &opts, false, &packed);
         }
         let (idx, n, s, applied) = gpu.prune_and_refit_ernie_expert(input, h, &opts)?;
         assert!(!applied);
@@ -808,7 +856,14 @@ fn deepseek_swiglu_mxfp8_to_mxfp4_and_mxfp8_vs_fp64() -> Result<()> {
         let (z, w, order) = deepseek_reference(input);
         let y = project(&z, &w, h);
         let widths = [32, 96, k, h];
-        let curves = gpu.score_deepseek_expert_curves(input, &widths)?;
+        let curves = gpu.score_curves(
+            ExpertBatch::Deepseek(input),
+            &widths,
+            &RefitOptions {
+                do_chol: false,
+                ..Default::default()
+            },
+        )?;
         // The fixture starts with exactly representable FP4 values. Exercise
         // the native FP4 path against the same projections and routes.
         let (gate4, gs4) = pack(&unpack8(input.w_gate_data, input.w_gate_sc));
@@ -824,7 +879,14 @@ fn deepseek_swiglu_mxfp8_to_mxfp4_and_mxfp8_vs_fp64() -> Result<()> {
             w_down_sc: &ds4,
             ..input
         };
-        let fp4_curves = gpu.score_deepseek_expert_curves(native, &widths)?;
+        let fp4_curves = gpu.score_curves(
+            ExpertBatch::Deepseek(native),
+            &widths,
+            &RefitOptions {
+                do_chol: false,
+                ..Default::default()
+            },
+        )?;
         assert_eq!(fp4_curves.y_sq, curves.y_sq);
         assert_eq!(fp4_curves.reap_score, curves.reap_score);
         assert_eq!(fp4_curves.err_del, curves.err_del);
@@ -844,25 +906,17 @@ fn deepseek_swiglu_mxfp8_to_mxfp4_and_mxfp8_vs_fp64() -> Result<()> {
                 ),
             );
         }
-        let opts = RefitOptions::default();
+        let opts = RefitOptions {
+            alpha: Some(0.5),
+            ..Default::default()
+        };
         for mx8 in [true, false] {
-            let (keep, n, s, applied) =
-                gpu.prune_and_refit_deepseek_expert(input, k, mx8, &opts)?;
-            assert!(applied);
-            assert_eq!(keep, order[..k]);
+            let packed = gpu.prune_and_refit_deepseek_expert(input, k, mx8, &opts)?;
+            check_refit(&z, &w, h, &order, &opts, mx8, &packed);
             if !mx8 {
                 let native_out = gpu.prune_and_refit_deepseek_expert(native, k, false, &opts)?;
-                assert_eq!(native_out, (keep.clone(), n.clone(), s.clone(), applied));
+                assert_eq!(native_out, packed);
             }
-            let zs = gather(&z, h, &keep);
-            let (gptq, rtn) = refit_reference(&zs, &y, gather(&w, h, &keep), k, &opts, mx8);
-            let reference = round_mx(&gptq, mx8);
-            let actual = if mx8 { unpack8(&n, &s) } else { unpack(&n, &s) };
-            assert!(diff_sq(&actual, &reference) < 1e-4 * sq(&reference));
-            assert!(
-                diff_sq(&project(&zs, &actual, k), &y)
-                    < diff_sq(&project(&zs, &round_mx(&rtn, mx8), k), &y)
-            );
             let (_, n, s, applied) = gpu.prune_and_refit_deepseek_expert(input, h, mx8, &opts)?;
             assert!(!applied);
             if mx8 {
@@ -898,4 +952,63 @@ fn deepseek_swiglu_mxfp8_to_mxfp4_and_mxfp8_vs_fp64() -> Result<()> {
         assert_eq!((n, s), pack(&gather(&w, h, &keep)));
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn streamed_gram_dual_primal_and_isolated_holdout() -> Result<()> {
+    let solver = ReapPpSolver::new(&CudaContext::new(0)?)?;
+    let (lat, h, k) = (32, 96, 64);
+    let nib = vec![0x22; lat * h / 2];
+    let scales = vec![124; lat * h / 32];
+    let g = vec![1.; stream::TILE + 17];
+    let x = vec![bf(0.25); lat * g.len()];
+    let batch = |m| {
+        ExpertBatch::Mistral(ExpertInput {
+            lat,
+            hidden: h,
+            w1_nib: &nib,
+            w1_sc: &scales,
+            w2_nib: &nib,
+            w2_sc: &scales,
+            g_f32: &g[..m],
+            x_bf16: &x[..m * lat],
+            clamp_scale: 16.,
+        })
+    };
+    let opts = RefitOptions {
+        alpha: Some(0.08),
+        ..Default::default()
+    };
+    for m in [32, g.len()] {
+        let curve = solver.score_curves(batch(m), &[k, h], &opts)?;
+        assert_eq!(curve.err_del[1], 0.);
+        assert!(curve.y_sq > 0. && curve.err_del[0] > 0.);
+        let ratio = curve.err_del[0] / curve.y_sq;
+        // With identical features the regularized objective has a scalar solution.
+        let expected = ((h - k) as f64 / h as f64).powi(2) * 0.08 / (k as f64 + 0.08);
+        assert!((ratio - expected).abs() < 1e-6);
+    }
+    let mut candidate = None;
+    for gate in [1., 32.] {
+        let other = Rows {
+            x: &x[..lat],
+            g: &[gate],
+        };
+        let pack = solver.pack_expert(batch(32), k, false, &opts, other, true)?;
+        assert_eq!(pack.holdout.eval_rows, 1);
+        assert!(pack.holdout.y_sq > 0. && pack.holdout.slice_err_sq > 0.);
+        let this = (pack.keep, pack.data, pack.scales, pack.decision);
+        if let Some(prev) = candidate {
+            assert_eq!(prev, this);
+        }
+        candidate = Some(this);
+    }
+    // Production validation with >= min_cal_toks effective samples tunes ridge cleanly.
+    let validation = batch(32).rows();
+    let tuned = solver.pack_expert(batch(32), k, false, &RefitOptions::default(), validation, false)?;
+    let fixed = solver.pack_expert(batch(32), k, false, &opts, validation, false)?;
+    assert_eq!(tuned.keep.len(), k);
+    assert_eq!(fixed.keep.len(), k);
+    Ok(())
 }

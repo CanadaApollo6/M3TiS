@@ -15,11 +15,18 @@ extern "C" __global__ void reap_mxfp4_dequant_f32(
         out[i] = e2m1(nib[i / 2] >> (4 * (i & 1))) * __uint_as_float(unsigned(sc[i / 32]) << 23);
 }
 
+static __device__ unsigned reap_e2m1_rne(float v, float scale) {
+    float a = fabsf(v) / scale;
+    unsigned code = (a > .25f) + (a >= .75f) + (a > 1.25f) + (a >= 1.75f)
+                  + (a > 2.5f) + (a >= 3.5f) + (a > 5.f);
+    return v < 0 && code ? code | 8 : code;
+}
+
 // One warp per 32 columns. Store Q-W in compact row-major order for the
 // trailing GPTQ update, but write packed values at the final matrix stride.
 extern "C" __global__ void reap_mxfp4_quant_f32(
     const float *w, unsigned char *nib, unsigned char *sc, float *err,
-    int *bad, int n, int stride, int start, int width) {
+    int *bad, int n, int stride, int start, int width, const float *diag, int search) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return; // n is a multiple of 32
     int pos = (i / width) * stride + start + i % width;
@@ -30,11 +37,28 @@ extern "C" __global__ void reap_mxfp4_quant_f32(
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, s));
     // All subnormals saturate to the minimum encoded exponent.
     int exp = max(1, min(254, int(__float_as_uint(amax) >> 23) - 2));
-    float scale = __uint_as_float(unsigned(exp) << 23);
-    float a = fabsf(v) / scale;
-    unsigned code = (a > .25f) + (a >= .75f) + (a > 1.25f) + (a >= 1.75f)
-                  + (a > 2.5f) + (a >= 3.5f) + (a > 5.f);
-    if (v < 0 && code) code |= 8;
+    const int base = exp;
+    // Prefer the OCP exponent on ties. Every lane must choose the same
+    // exponent, so reduce the cost across the entire warp before comparing.
+    double best = INFINITY;
+    unsigned code = 0;
+    float scale = 0.f;
+    for (int t = 0; t < (search ? 3 : 1); ++t) {
+        int e = max(1, min(254, base + (t == 1 ? -1 : t == 2 ? 1 : 0)));
+        float s = __uint_as_float(unsigned(e) << 23);
+        unsigned q = reap_e2m1_rne(v, s);
+        if (search) {
+            double delta = double(e2m1(q)) * s - v;
+            double cost = delta * delta * (diag ? diag[pos % stride] : 1.f);
+            for (int d = 16; d; d >>= 1)
+                cost += __shfl_xor_sync(0xffffffff, cost, d);
+            if (cost >= best) continue;
+            best = cost;
+        }
+        scale = s;
+        code = q;
+        exp = e;
+    }
     bool nonzero = __any_sync(0xffffffff, code != 0);
     unsigned hi = __shfl_xor_sync(0xffffffff, code, 1);
     if (!(i & 1)) nib[pos / 2] = code | (hi << 4);
@@ -190,4 +214,35 @@ extern "C" __global__ void reap_mirror_lower(void *a, int k, int wide) {
         if (wide) static_cast<double *>(a)[i] = static_cast<double *>(a)[j];
         else static_cast<float *>(a)[i] = static_cast<float *>(a)[j];
     }
+}
+
+
+// Column-major submatrix G[rows,cols] with arbitrary selected indices.
+extern "C" __global__ void reap_subgram(
+    const float *g, const int *rows, const int *cols, float *out, int h, int r, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = g[cols[i / r] * h + rows[i % r]];
+}
+
+// Scatter the retained W2 columns over -W_full. Unselected columns stay negative.
+extern "C" __global__ void reap_difference(
+    const float *full, const float *kept, const int *inverse, float *out, int h, int k, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int j = inverse[i % h];
+    out[i] = (j < 0 ? 0.f : kept[(i / h) * k + j]) - full[i];
+}
+
+extern "C" __global__ void reap_row_dot(
+    const float *a, const float *b, double *out, int rows, int cols) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    double sum = 0.;
+    for (int j = lane; j < cols; j += 32) {
+        int i = row * cols + j;
+        sum += double(a[i]) * b[i];
+    }
+    for (int s = 16; s; s >>= 1) sum += __shfl_down_sync(0xffffffff, sum, s);
+    if (!lane) out[row] = sum;
 }

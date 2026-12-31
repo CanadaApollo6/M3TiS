@@ -167,6 +167,39 @@ fn decode_scale(bytes: &[u8], tensor: &str) -> Result<Vec<f64>> {
     Ok(values)
 }
 
+// A structural prune cannot remap the block masks. Normalize out the per-projection
+// bit rate so a mixed-bit pack with uniform geometry is still accepted.
+pub(super) fn reject_carved_source(path: &Path, cat: &PackCatalog) -> Result<()> {
+    if cat.require_exl3().is_err() {
+        return Ok(());
+    }
+    let sidecar = Exl3BlockMap::path(path);
+    let mut components = cat
+        .entries
+        .iter()
+        .filter(|e| !e.is_pruned())
+        .flat_map(|e| e.components);
+    let first = components.next().ok_or("empty EXL3 pack")?;
+    let mixed =
+        components.any(|c| c.len as u128 * first.k2 as u128 != first.len as u128 * c.k2 as u128);
+    let config = path.with_file_name("config.json");
+    let mut reduced = false;
+    if config.try_exists()? {
+        let root: serde_json::Value = serde_json::from_slice(&fs::read(config)?)?;
+        let cfg = root.get("text_config").unwrap_or(&root);
+        if let (Some(d), Some(h)) = (
+            cfg["hidden_size"].as_u64(),
+            cfg["moe_intermediate_size"].as_u64(),
+        ) {
+            reduced = (first.len as u128) * 16 < d as u128 * h as u128 * first.k2 as u128;
+        }
+    }
+    if mixed || reduced || sidecar.try_exists()? {
+        return Err("cannot structurally prune a block-carved EXL3 pack (reduced widths or .blocks sidecar). Use the original full-width pack".into());
+    }
+    Ok(())
+}
+
 struct Source {
     activation: Activation,
     st: SafetensorsIndex,
@@ -1640,6 +1673,7 @@ impl<'a> TraceReader<'a> {
             .map(|path| {
                 neurons::load_gate_scales(
                     path,
+                    a.traces.as_deref().ok_or("control tokens require traces")?,
                     a.control_weight,
                     a.control_window,
                     a.control_ids.as_ref(),
@@ -1673,6 +1707,9 @@ impl<'a> TraceReader<'a> {
         }
         let mut routes = vec![vec![]; count];
         for (i, &tag) in data.tags.iter().enumerate() {
+            if tag < 0 {
+                continue;
+            }
             let e = tag as usize;
             if e >= count || pruned(e) {
                 return Err(format!("invalid trace expert {tag} at layer {l}").into());
@@ -2579,6 +2616,31 @@ mod tests {
     use super::*;
     use m3tis_format::exl3_ref::{reference_exl3_expert_mlp_cb, reference_exl3_matvec_cb};
     use m3tis_format::safetensors_write::{SafetensorsShardWriter, TensorMeta};
+
+    #[test]
+    fn negative_trace_tags_and_carved_sources_cpu() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let mut frame = Vec::new();
+        m3tis_format::reap::write_trace_frame(&mut frame, 0, 1, 2, &[0], &[-1, 1], &[0., 1.])?;
+        fs::write(dir.join("layer_00.bin"), frame)?;
+        let mut reader = TraceReader { dir: Some(dir), gate_scales: None, shape: None };
+        let trace = reader.read(0, 1, 2, |_| false)?.unwrap();
+        assert_eq!(trace.routes, [vec![], vec![1]]);
+        let path = dir.join("pack.m3tis");
+        PackCatalog::write_v2(&path, 1, 2, &[(0, [(&[0; 4096], 2); 3]), (1, [(&[0; 4096], 2); 3])])?;
+        let mut cat = PackCatalog::open(&path)?;
+        reject_carved_source(&path, &cat)?;
+        cat.entries[1].components[0].len /= 2;
+        assert!(reject_carved_source(&path, &cat).is_err());
+        fs::write(Exl3BlockMap::path(&path), b"map")?;
+        let err = super::super::cmd_prune(&[
+            path.display().to_string(), "unused.reap".into(), dir.join("out").display().to_string(),
+            "--ratio".into(), "0.25".into(),
+        ]).unwrap_err();
+        assert!(err.to_string().contains("block-carved"));
+        Ok(())
+    }
 
     fn synthetic(dir: &Path, half: bool) -> Result<([Vec<u8>; 3], [Vec<u16>; 6])> {
         synthetic_pack(

@@ -1,12 +1,13 @@
 //! `m3tis reap` — calibration-based structural MoE expert pruning (Cerebras REAP).
 //!
 //! Subcommands:
-//! - `m3tis reap calibrate <model|dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>`
+//! - `m3tis reap calibrate <model|dir> [pack.m3tis] (--corpus <file> ... | --episodes <path.jsonl>) --out <reap.bin>`
 //! - `m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.25> [opts]`
 //! - `m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0..1.0>`
 //! - `m3tis reap re-rank <pack.m3tis> <profile.reap> [--dry-run]`
 //! - `m3tis reap info <reap.bin> [--ratio <0.25> ...]`
 
+mod episodes;
 mod exl3_blocks;
 mod export_hf;
 mod neurons;
@@ -27,12 +28,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const CALIBRATE_USAGE: &str = "\
-usage: m3tis reap calibrate <model|checkpoint_dir> [pack.m3tis] --corpus <file> [--corpus <file> ...] --out <reap.bin>
-       [--traces-dir <dir>] [--engram-dir <PATH>] [--max-tokens 32768] [--chunk 2048] [--ram-gib 12.0] [--vram-gib <f>]
+usage: m3tis reap calibrate <model|checkpoint_dir> [pack.m3tis] (--corpus <file> ... | --episodes <path.jsonl>) --out <reap.bin>
+       [--traces-dir <dir>] [--engram-dir <PATH>] [--max-tokens 32768] [--chunk <1..32768>] [--ram-gib 12.0] [--vram-gib <f>]
        [--prewarm] [--prewarm-ram] [--dense-exl3 | --no-dense-exl3]
        [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--force]
        REAP++ traces support Qwen4Exp, GLM-5.3, Inkling-2, Nemotron-H, Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4.
-       --traces-dir also saves tokens.u32 (one little-endian token ID per trace row).";
+       --chunk defaults to 2048 for --corpus and 32768 for --episodes.
+       --traces-dir saves row-aligned tokens, episode IDs, splits, weights and a v2 manifest.";
 
 const PRUNE_USAGE: &str = "\
 usage: m3tis reap prune <in.m3tis> <reap.bin> <out.m3tis> --ratio <0.0..1.0>
@@ -452,6 +454,7 @@ struct CalibrateArgs {
     engram_dir: Option<PathBuf>,
     model_args: Vec<String>,
     corpus_paths: Vec<PathBuf>,
+    episodes: Option<PathBuf>,
     out_path: PathBuf,
     max_tokens: usize,
     chunk_tokens: usize,
@@ -467,9 +470,10 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
     let mut engram_dir = None;
     let mut model_args = Vec::new();
     let mut corpus_paths = Vec::new();
+    let mut episodes = None;
     let mut out_path: Option<PathBuf> = None;
     let mut max_tokens: usize = 32_768;
-    let mut chunk_tokens: usize = 2_048;
+    let mut chunk = None;
     let mut ram_gib: f64 = 12.0;
     let mut vram_gib: Option<f64> = None;
     let mut prewarm_vram = false;
@@ -486,6 +490,12 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
                     return Err("empty path for --traces-dir".into());
                 }
                 traces_dir = Some(PathBuf::from(p));
+            }
+            "--episodes" => {
+                let path = next_val(args, &mut i, a, CALIBRATE_USAGE)?;
+                if path.trim().is_empty() || episodes.replace(PathBuf::from(path)).is_some() {
+                    return Err("expected one nonempty --episodes path".into());
+                }
             }
             "--corpus" => {
                 let p = next_val(args, &mut i, "--corpus", CALIBRATE_USAGE)?;
@@ -509,9 +519,10 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
             }
             "--chunk" => {
                 let v = next_val(args, &mut i, "--chunk", CALIBRATE_USAGE)?;
-                chunk_tokens = v
-                    .parse()
-                    .map_err(|_| format!("invalid --chunk '{v}'\n{CALIBRATE_USAGE}"))?;
+                chunk = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --chunk '{v}'\n{CALIBRATE_USAGE}"))?,
+                );
             }
             "--engram-dir" => {
                 engram_dir = Some(PathBuf::from(next_val(
@@ -553,7 +564,10 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
             }
             pos => {
                 if model_args.len() >= 2 {
-                    return Err(format!("unexpected positional argument '{pos}'\n{CALIBRATE_USAGE}").into());
+                    return Err(format!(
+                        "unexpected positional argument '{pos}'\n{CALIBRATE_USAGE}"
+                    )
+                    .into());
                 }
                 model_args.push(pos.to_string());
             }
@@ -564,16 +578,17 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
     if model_args.is_empty() {
         return Err(format!("missing <model|checkpoint_dir>\n{CALIBRATE_USAGE}").into());
     }
-    if corpus_paths.is_empty() {
-        return Err(format!("missing required --corpus <file>\n{CALIBRATE_USAGE}").into());
+    if corpus_paths.is_empty() != episodes.is_some() {
+        return Err(format!("choose either --corpus or --episodes\n{CALIBRATE_USAGE}").into());
     }
     let out_path =
         out_path.ok_or_else(|| format!("missing required --out <reap.bin>\n{CALIBRATE_USAGE}"))?;
     if max_tokens == 0 {
         return Err("--max-tokens must be > 0".into());
     }
-    if chunk_tokens == 0 || chunk_tokens > 8192 {
-        return Err("--chunk must be in 1..=8192".into());
+    let chunk_tokens = chunk.unwrap_or(if episodes.is_some() { 32768 } else { 2048 });
+    if chunk_tokens == 0 || chunk_tokens > 32768 {
+        return Err("--chunk must be in 1..=32768".into());
     }
     if !ram_gib.is_finite() || ram_gib < 0.0 {
         return Err("--ram-gib must be finite and >= 0".into());
@@ -584,6 +599,7 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
         engram_dir,
         model_args,
         corpus_paths,
+        episodes,
         out_path,
         max_tokens,
         chunk_tokens,
@@ -606,7 +622,7 @@ fn prepare_trace_dir(
 ) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(dir)?;
     let is_trace = |path: &Path| path.file_name().is_some_and(|name| {
-        if name == TRACE_TOKENS {
+        if name == TRACE_TOKENS || episodes::SIDECARS.iter().any(|s| name == *s) {
             return true;
         }
         let bytes = name.as_encoded_bytes();
@@ -676,7 +692,13 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
     let resolved = registry::resolve_model_target_no_build(&parsed.model_args)?;
     let ckpt_dir = resolved.ckpt_dir;
     let pack_path = resolved.pack_path;
-    validate_calibrate_output_aliases(&parsed.out_path, &pack_path, &parsed.corpus_paths)?;
+    let inputs = parsed
+        .corpus_paths
+        .iter()
+        .chain(&parsed.episodes)
+        .cloned()
+        .collect::<Vec<_>>();
+    validate_calibrate_output_aliases(&parsed.out_path, &pack_path, &inputs)?;
     if parsed.out_path.exists() && !parsed.force {
         return Err(format!(
             "output {} already exists (pass --force to overwrite)",
@@ -686,58 +708,52 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
 
     let arch = m3tis_models::engine::detect_model_arch(&ckpt_dir)?;
-    if let Some(dir) = &parsed.traces_dir {
-        if !matches!(
+    if parsed.traces_dir.is_some()
+        && !matches!(
             arch,
-            ModelArch::Mistral5 | ModelArch::Ernie55 | ModelArch::DeepseekV4
-                | ModelArch::Qwen4Exp | ModelArch::Glm5Next | ModelArch::Inkling2 | ModelArch::NemotronH
-        ) {
-            return Err(format!(
+            ModelArch::Mistral5
+                | ModelArch::Ernie55
+                | ModelArch::DeepseekV4
+                | ModelArch::Qwen4Exp
+                | ModelArch::Glm5Next
+                | ModelArch::Inkling2
+                | ModelArch::NemotronH
+        )
+    {
+        return Err(format!(
                 "--traces-dir supports only Qwen4Exp, GLM-5.3, Inkling-2, Nemotron-H, Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4 (found {})",
                 arch.as_str()
             )
             .into());
-        }
-        prepare_trace_dir(dir, &pack_path, &parsed.corpus_paths, &parsed.out_path, parsed.force)?;
     }
-
     let tokenizer = BpeTokenizer::from_path(&ckpt_dir)?;
-    let mut all_tokens: Vec<i32> = Vec::new();
-    for path in &parsed.corpus_paths {
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read corpus {}: {e}", path.display()))?;
-        let toks = tokenizer.encode(&text);
-        all_tokens.extend_from_slice(&toks);
-        if all_tokens.len() >= parsed.max_tokens {
-            all_tokens.truncate(parsed.max_tokens);
-            break;
-        }
-    }
-    if all_tokens.is_empty() {
-        return Err("calibration corpus produced 0 tokens".into());
-    }
-
-    let max_ctx = if arch == m3tis_models::engine::ModelArch::DeepseekV4 {
-        let cfg = m3tis_models::deepseek_v4::DeepseekV4Config::parse(&fs::read(
-            ckpt_dir.join("config.json"),
-        )?)?;
-        parsed.chunk_tokens.min(cfg.max_positions)
-    } else {
-        parsed.chunk_tokens.max(256) + 32
+    let cap = match arch {
+        ModelArch::DeepseekV4 => parsed.chunk_tokens.min(
+            m3tis_models::deepseek_v4::DeepseekV4Config::parse(&fs::read(
+                ckpt_dir.join("config.json"),
+            )?)?
+            .max_positions,
+        ),
+        ModelArch::Mistral5 => parsed.chunk_tokens.min(
+            m3tis_models::mistral5::config::Mistral5Config::from_ckpt_dir(&ckpt_dir)?
+                .max_position_embeddings,
+        ),
+        _ => parsed.chunk_tokens,
     };
-    let chunks: Vec<&[i32]> = all_tokens
-        .chunks(parsed.chunk_tokens.min(max_ctx))
-        .collect();
-    let prefill_batch = parsed.chunk_tokens.max(256);
-
-    println!(
-        "[m3tis reap calibrate] model={} | pack={} | tokens={} ({} chunks x <= {} tok)",
-        ckpt_dir.display(),
-        pack_path.display(),
-        all_tokens.len(),
-        chunks.len(),
-        parsed.chunk_tokens
-    );
+    if cap == 0 {
+        return Err("zero calibration context".into());
+    }
+    let mut episodes = episodes::load(&parsed, &tokenizer, cap)?;
+    let longest = episodes.iter().map(|e| e.tokens.len()).max().unwrap();
+    let prefill_batch = longest.max(256);
+    let max_ctx = if arch == ModelArch::DeepseekV4 {
+        cap
+    } else {
+        (prefill_batch + 32).min(32768)
+    };
+    if let Some(dir) = &parsed.traces_dir {
+        prepare_trace_dir(dir, &pack_path, &inputs, &parsed.out_path, parsed.force)?;
+    }
 
     let load_opts = LoadOptions {
         engram_dir: parsed.engram_dir,
@@ -761,6 +777,24 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
 
     let ctx = CudaContext::new(0)?;
     let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
+    let actual_cap = engine.max_ctx().min(cap);
+    if actual_cap == 0 {
+        return Err("engine returned zero calibration context".into());
+    }
+    for episode in &mut episodes {
+        episode.limit(actual_cap);
+    }
+    let chunks: Vec<_> = episodes.iter().map(|e| e.tokens.as_slice()).collect();
+    let total_tokens = chunks.iter().map(|c| c.len()).sum::<usize>();
+    println!(
+        "[m3tis reap calibrate] model={} | pack={} | tokens={} ({} chunks x <= {} tok)",
+        ckpt_dir.display(),
+        pack_path.display(),
+        total_tokens,
+        chunks.len(),
+        actual_cap
+    );
+
     let ls = engine.load_summary().clone();
     println!(
         "[m3tis reap calibrate] loaded {} in {:.2}s | VRAM slots={} ({}+{}) | RAM slots={} ({}+{})",
@@ -780,35 +814,36 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let t_cal = Instant::now();
     let mut done_tokens = 0usize;
-    let calibration: Result<(), Box<dyn Error>> = chunks.iter().enumerate().try_for_each(|(ci, chunk)| {
-        let req = GenerateRequest {
-            prompt_tokens: chunk,
-            max_tokens: 0,
-            max_drafts: 0,
-            conf_threshold: 0.0,
-            temperature: 0.0,
-            top_p: 1.0,
-            min_p: 0.0,
-            seed: 1,
-            fwd_opts: ForwardOpts::default(),
-            vision_spans: &[],
-        };
-        let res = engine.generate_stream(&req, &mut |_| false)?;
-        done_tokens += chunk.len();
-        let dt = t_cal.elapsed().as_secs_f64().max(1e-6);
-        println!(
-            "  chunk {}/{}: {} tok ({:.2}s, {:.0} tok/s | cumulative {}/{} tok, {:.0} tok/s)",
-            ci + 1,
-            chunks.len(),
-            chunk.len(),
-            res.prefill_secs,
-            chunk.len() as f64 / res.prefill_secs.max(1e-6),
-            done_tokens,
-            all_tokens.len(),
-            done_tokens as f64 / dt,
-        );
-        Ok(())
-    });
+    let calibration: Result<(), Box<dyn Error>> =
+        chunks.iter().enumerate().try_for_each(|(ci, chunk)| {
+            let req = GenerateRequest {
+                prompt_tokens: chunk,
+                max_tokens: 0,
+                max_drafts: 0,
+                conf_threshold: 0.0,
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 1,
+                fwd_opts: ForwardOpts::default(),
+                vision_spans: &[],
+            };
+            let res = engine.generate_stream(&req, &mut |_| false)?;
+            done_tokens += chunk.len();
+            let dt = t_cal.elapsed().as_secs_f64().max(1e-6);
+            println!(
+                "  chunk {}/{}: {} tok ({:.2}s, {:.0} tok/s | cumulative {}/{} tok, {:.0} tok/s)",
+                ci + 1,
+                chunks.len(),
+                chunk.len(),
+                res.prefill_secs,
+                chunk.len() as f64 / res.prefill_secs.max(1e-6),
+                done_tokens,
+                total_tokens,
+                done_tokens as f64 / dt,
+            );
+            Ok(())
+        });
     engine.set_reap_trace_dir(None)?;
     calibration?;
 
@@ -817,13 +852,15 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
         .ok_or("engine returned no REAP profile after calibration")?;
     if let Some(dir) = &parsed.traces_dir {
         // REAP disables prefix reuse and prefill consumes each chunk in prompt order.
-        if profile.total_tokens != all_tokens.len() as u64 {
+        if profile.total_tokens != total_tokens as u64 {
             return Err(format!(
                 "REAP calibrated {} of {} tokens, refusing to write {TRACE_TOKENS}",
-                profile.total_tokens, all_tokens.len()
-            ).into());
+                profile.total_tokens, total_tokens
+            )
+            .into());
         }
-        write_trace_tokens(dir, &all_tokens)?;
+        let layers = neurons::trunk_layers(arch, &ckpt_dir, profile.layers)?;
+        episodes::save(dir, &episodes, arch, &ckpt_dir, &pack_path, layers)?;
     }
     let tmp = OwnedTempPath::create_sibling(&parsed.out_path)?;
     profile
@@ -1035,6 +1072,7 @@ fn cmd_prune(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
 
     let src_cat = PackCatalog::open(&in_path)?;
+    exl3_blocks::reject_carved_source(&in_path, &src_cat)?;
     if src_cat.has_pruned() {
         return Err(
             "input pack is already pruned; prune from the original unpruned pack so --ratio and --min-live are exact"

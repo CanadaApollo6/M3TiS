@@ -1,10 +1,11 @@
 //! Two passes, one layer of traces and one expert of weights in memory at a time.
+mod traces;
 use super::{OwnedTempPath, TRACE_TOKENS, next_val, parse_layer_spec, paths_refer_to_same_file};
 use m3tis_cuda::{
     CudaContext,
     reap_pp::{
-        DeepseekExpertInput, ErnieExpertInput, ExpertCurveResult, ExpertHoldoutResult, ExpertInput,
-        ReapPpSolver, RefitOptions,
+        Decision, DeepseekExpertInput, ErnieExpertInput, ExpertBatch, ExpertInput, PackedExpert,
+        ReapPpSolver, RefitOptions, Rows, effective_samples,
     },
 };
 use m3tis_format::{
@@ -26,6 +27,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
+use traces::{Metadata, Sample};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -195,8 +197,8 @@ impl HoldoutSummary {
             .iter()
             .filter_map(LayerHoldout::median_expert_rel)
             .collect();
-        let avg_med = (!med_rels.is_empty())
-            .then(|| med_rels.iter().sum::<f64>() / med_rels.len() as f64);
+        let avg_med =
+            (!med_rels.is_empty()).then(|| med_rels.iter().sum::<f64>() / med_rels.len() as f64);
         write!(
             out,
             "{label}: layers={} avg_rel_chol={} heart_band={} pooled={}",
@@ -229,11 +231,13 @@ usage: m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0
        m3tis reap prune-neurons <in.m3tis> <traces_dir> --ratio <0.0..1.0> --eval-holdout-only
        [--arch mistral5|ernie55|deepseek_v4] [--out-format auto|mxfp4|mxfp8]
        [--widths 256,512,...,<H>] [--min-width <first width>]
-       [--max-refit-width 2048] [--alpha 0.5] [--gptq-damp 0.5] [--min-cal-toks 32]
+       [--max-refit-width 0] [--alpha auto|<f>] [--gptq-damp 0.03] [--min-cal-toks 32]
+       [--min-unobserved-width <W>] [--no-post-norm-weight] [--token-weights | --no-token-weights]
        [--control-weight <f>] [--control-window <N>] [--control-ids <csv>] [--tokens-file <path>]
        [--no-gptq] [--delete-only] [--no-rel-norm] [--skip-layers <a,b..c>] [--force]
-       --eval-holdout reports odd-route error after even-route fitting at production widths.
-       --eval-holdout-only also allocates widths on even routes and writes no pack.
+       Holdout requires --episodes traces with val records (or legacy v1 traces without
+       splits.u8, which use alternating routes). It allocates and fits on train episodes, then
+       scores validation episodes without training weights. --eval-holdout-only writes no pack.
        --control-weight defaults to 1.0. Higher values give control tokens more weight in
        scoring and refitting and require <traces_dir>/tokens.u32 or --tokens-file.
        --control-window ramps the weight up over the N tokens before each control token.
@@ -242,7 +246,7 @@ usage: m3tis reap prune-neurons <in.m3tis> <traces_dir> <out.m3tis> --ratio <0.0
        tokens in tokenizer.json with a comma-separated list of unsigned 32-bit IDs.
        Target mean width across traced layers is H*(1-ratio), where H is the uncompacted
        expert width (so already-compacted neurons count toward ratio). --widths must end
-       at H. Set --max-refit-width 0 to refit all reduced widths. Untraced and skipped
+       at H. Set --max-refit-width 0 to refit all reduced widths. Untraced auxiliary and skipped
        layers keep their widths. Auto keeps the input format. DeepSeek-V4/V4.1/INTELLECT-4
        can requantize all layers from MXFP8 to MXFP4 (lossy). DeepSeek requires a sibling
        config.json. Mistral 5 and ERNIE-5.5 use MXFP4.";
@@ -269,6 +273,9 @@ struct Args {
     control_ids: Option<BTreeSet<u32>>,
     tokens_file: Option<PathBuf>,
     no_rel_norm: bool,
+    no_post_norm_weight: bool,
+    token_weights: Option<bool>,
+    min_unobserved: Option<usize>,
     skip: Option<String>,
     force: bool,
     holdout: Holdout,
@@ -314,7 +321,12 @@ impl Args {
                 "--min-width" => a.min = Some(value()?.parse()?),
                 "--max-refit-width" => a.opts.max_refit_width = value()?.parse()?,
                 "--min-cal-toks" => a.opts.min_cal_toks = value()?.parse()?,
-                "--alpha" => a.opts.alpha = value()?.parse()?,
+                "--alpha" => {
+                    a.opts.alpha = match value()? {
+                        "auto" => None,
+                        v => Some(v.parse()?),
+                    }
+                }
                 "--gptq-damp" => a.opts.gptq_damp = value()?.parse()?,
                 "--control-weight" => a.control_weight = parse_control_weight(value()?)?,
                 "--control-window" => a.control_window = value()?.parse()?,
@@ -323,6 +335,17 @@ impl Args {
                 "--no-gptq" => a.opts.do_gptq = false,
                 "--delete-only" => a.opts.do_chol = false,
                 "--no-rel-norm" => a.no_rel_norm = true,
+                "--no-post-norm-weight" => a.no_post_norm_weight = true,
+                "--min-unobserved-width" => a.min_unobserved = Some(value()?.parse()?),
+                "--token-weights" | "--no-token-weights" => {
+                    let enabled = flag == "--token-weights";
+                    if a.token_weights
+                        .replace(enabled)
+                        .is_some_and(|v| v != enabled)
+                    {
+                        return Err("conflicting token weight flags".into());
+                    }
+                }
                 "--skip-layers" => a.skip = Some(value()?.to_owned()),
                 "--eval-holdout" | "--eval-holdout-only" => {
                     let mode = if flag == "--eval-holdout" {
@@ -352,11 +375,17 @@ impl Args {
         if !(0.0..1.0).contains(&a.ratio) {
             return Err("--ratio must be in [0,1)".into());
         }
-        if [a.opts.alpha, a.opts.gptq_damp]
-            .iter()
-            .any(|v| !v.is_finite() || *v < 0.)
+        if [
+            a.opts.alpha.unwrap_or_default(),
+            a.opts.gptq_damp,
+            a.opts.min_cal_toks,
+        ]
+        .iter()
+        .any(|v| !v.is_finite() || *v < 0.)
         {
-            return Err("--alpha and --gptq-damp must be finite and nonnegative".into());
+            return Err(
+                "--alpha, --gptq-damp and --min-cal-toks must be finite and nonnegative".into(),
+            );
         }
         if a.control_weight == 1.0 && a.control_window > 0 {
             return Err("--control-window > 0 requires --control-weight > 1.0".into());
@@ -397,6 +426,7 @@ impl Args {
         }
         load_gate_scales(
             path,
+            &self.paths[1],
             self.control_weight,
             self.control_window,
             self.control_ids.as_ref(),
@@ -471,6 +501,7 @@ pub(super) fn parse_tokens_file(path: &str) -> Result<PathBuf> {
 
 pub(super) fn load_gate_scales(
     path: &Path,
+    traces: &Path,
     control_weight: f64,
     control_window: usize,
     control_ids: Option<&BTreeSet<u32>>,
@@ -508,7 +539,22 @@ pub(super) fn load_gate_scales(
     let mut scales = vec![1.0; bytes.len() / 4];
     // The nearest following control gives the maximum ramp weight, even in overlapping windows.
     let mut remaining = 0usize;
-    for (gate, chunk) in scales.iter_mut().zip(bytes.chunks_exact(4)).rev() {
+    let episodes = traces::words(&traces.join("episodes.u32"))?;
+    if episodes.as_ref().is_some_and(|v| v.len() != scales.len()) {
+        return Err("episode and control-token counts differ".into());
+    }
+    for (i, (gate, chunk)) in scales
+        .iter_mut()
+        .zip(bytes.chunks_exact(4))
+        .enumerate()
+        .rev()
+    {
+        if episodes
+            .as_ref()
+            .is_some_and(|ids| ids.get(i + 1) != Some(&ids[i]))
+        {
+            remaining = 0;
+        }
         let token = u32::from_le_bytes(chunk.try_into().unwrap());
         if ids.contains(&token) {
             matched += 1;
@@ -638,6 +684,9 @@ struct Layer<'a> {
     trace: ReapTrace,
     routes: Vec<Vec<usize>>,
     g_scale: Option<&'a [f32]>,
+    metadata: Option<&'a Metadata>,
+    inv_norm: Option<&'a [f32]>,
+    train_post_norm: bool,
 }
 
 impl<'a> Layer<'a> {
@@ -670,28 +719,24 @@ impl<'a> Layer<'a> {
             trace,
             routes,
             g_scale,
+            metadata: None,
+            inv_norm: None,
+            train_post_norm: true,
         })
     }
 
     fn count_hits(&self, counts: &mut [u64]) {
         for (count, routes) in counts.iter_mut().zip(&self.routes) {
-            *count = routes.len() as u64;
+            *count = routes
+                .iter()
+                .enumerate()
+                .filter(|&(i, &r)| {
+                    !self
+                        .metadata
+                        .is_some_and(|m| m.validation(i, r / self.trace.topk))
+                })
+                .count() as u64;
         }
-    }
-
-    fn samples(&self, e: usize, even_only: bool) -> (Vec<u16>, Vec<f32>) {
-        let t = &self.trace;
-        let routes = self.routes[e].iter().step_by(if even_only { 2 } else { 1 });
-        let mut x = Vec::with_capacity(routes.len() * t.lat);
-        let mut g = Vec::with_capacity(routes.len());
-        for &i in routes {
-            let row = i / t.topk;
-            let start = row * t.lat;
-            x.extend_from_slice(&t.latent_in[start..start + t.lat]);
-            let gate = t.weights[i];
-            g.push(self.g_scale.map_or(gate, |scales| gate * scales[row]));
-        }
-        (x, g)
     }
 }
 
@@ -887,22 +932,23 @@ enum Input<'a> {
     Deepseek(DeepseekExpertInput<'a>),
 }
 
-impl Input<'_> {
-    fn score(self, solver: &ReapPpSolver, widths: &[usize]) -> Result<ExpertCurveResult> {
+impl<'a> Input<'a> {
+    fn batch(self) -> ExpertBatch<'a> {
         match self {
-            Self::Mistral(x) => solver.score_expert_curves(x, widths),
-            Self::Ernie(x) => solver.score_ernie_expert_curves(x, widths),
-            Self::Deepseek(x) => solver.score_deepseek_expert_curves(x, widths),
+            Self::Mistral(x) => ExpertBatch::Mistral(x),
+            Self::Ernie(x) => ExpertBatch::Ernie(x),
+            Self::Deepseek(x) => ExpertBatch::Deepseek(x),
         }
     }
 
+    #[cfg(test)]
     fn evaluate(
         self,
         solver: &ReapPpSolver,
         k: usize,
         out_mx8: bool,
         opts: &RefitOptions,
-    ) -> Result<ExpertHoldoutResult> {
+    ) -> Result<m3tis_cuda::reap_pp::ExpertHoldoutResult> {
         match self {
             Self::Mistral(x) => solver.eval_holdout_expert(x, k, opts),
             Self::Ernie(x) => solver.eval_holdout_ernie_expert(x, k, opts),
@@ -910,34 +956,33 @@ impl Input<'_> {
         }
     }
 
-    fn prune(
+    fn assemble(
         self,
         solver: &ReapPpSolver,
-        k: usize,
+        packed: PackedExpert,
         out_mx8: bool,
-        opts: &RefitOptions,
-    ) -> Result<([Vec<u8>; 3], bool)> {
-        let (first, second, mut down, sc, refit) = match self {
+    ) -> Result<[Vec<u8>; 3]> {
+        let PackedExpert {
+            keep,
+            data: mut down,
+            scales,
+            ..
+        } = packed;
+        let k = keep.len();
+        let (first, second) = match self {
             Self::Mistral(x) => {
-                let (keep, n, s, refit) = solver.prune_and_refit_expert(x, k, opts)?;
                 let (lo, hi) = keep.split_at(k / 2);
                 let gather = |ids: &[usize]| gather_rows(x.w1_nib, x.w1_sc, x.lat / 2, x.lat, ids);
-                (gather(lo), gather(hi), n, s, refit)
+                (gather(lo), gather(hi))
             }
             Self::Ernie(x) => {
-                let (keep, n, s, refit) = solver.prune_and_refit_ernie_expert(x, k, opts)?;
                 let gather = |data, sc| gather_rows(data, sc, x.lat / 2, x.lat, &keep);
                 (
                     gather(x.w_gate_nib, x.w_gate_sc),
                     gather(x.w_up_nib, x.w_up_sc),
-                    n,
-                    s,
-                    refit,
                 )
             }
             Self::Deepseek(x) => {
-                let (keep, n, s, refit) =
-                    solver.prune_and_refit_deepseek_expert(x, k, out_mx8, opts)?;
                 let gather = |data, sc| -> Result<Vec<u8>> {
                     if x.in_mxfp8 && !out_mx8 {
                         solver.requant_mxfp8_rows_to_mxfp4(data, sc, &keep, x.h)
@@ -954,14 +999,51 @@ impl Input<'_> {
                 (
                     gather(x.w_gate_data, x.w_gate_sc)?,
                     gather(x.w_up_data, x.w_up_sc)?,
-                    n,
-                    s,
-                    refit,
                 )
             }
         };
-        down.extend(sc);
-        Ok(([first, second, down], refit))
+        down.extend(scales);
+        Ok([first, second, down])
+    }
+}
+
+#[derive(Default)]
+struct Decisions {
+    accepted: usize,
+    better: usize,
+    norm: usize,
+    low: usize,
+    cap: usize,
+    disabled: usize,
+    retries: usize,
+}
+
+impl Decisions {
+    fn add(&mut self, expert: &PackedExpert) {
+        self.retries += expert.fp64_retries;
+        match expert.decision {
+            Decision::Accepted => self.accepted += 1,
+            Decision::SliceBetter => self.better += 1,
+            Decision::NormGuard => self.norm += 1,
+            Decision::LowNeff => self.low += 1,
+            Decision::WidthCap => self.cap += 1,
+            Decision::Disabled => self.disabled += 1,
+            Decision::Unchanged => (),
+        }
+    }
+
+    fn report(&self, label: &str) {
+        println!(
+            "REAP++ {label}: accepted_refits={} fallbacks={} fallback_slice_better={} fallback_norm_guard={} fallback_low_neff={} fallback_width_cap={} disabled={} fp64_retries={}",
+            self.accepted,
+            self.better + self.norm + self.low + self.cap + self.disabled,
+            self.better,
+            self.norm,
+            self.low,
+            self.cap,
+            self.disabled,
+            self.retries
+        );
     }
 }
 
@@ -1011,14 +1093,25 @@ impl PackWriter {
         Ok(())
     }
     // Pass 2 determines the actual aligned output sizes, including conversions.
-    fn rank_by_hits(&mut self, counts: &[u64]) -> Result<()> {
+    fn rank_by_hits(&mut self, counts: &[u64], trunk: usize) -> Result<()> {
         if counts.len() != self.disk_bytes.len() {
             return Err("trace hit counts do not cover the output pack".into());
         }
+        // Reassign only the original trunk rank slots. The auxiliary experts
+        // retain their exact ranks, including any interleaved hot MTP slots.
+        let counts = &counts[..trunk];
         if counts.iter().any(|&n| n > 0) {
-            let ranks = super::hit_ranks(counts.iter().copied().zip(self.disk_bytes.iter().copied()))?;
+            let mut slots: Vec<_> = self
+                .toc
+                .chunks_exact(64)
+                .take(trunk)
+                .map(|r| u32::from_le_bytes(r[48..52].try_into().unwrap()))
+                .collect();
+            slots.sort_unstable();
+            let ranks =
+                super::hit_ranks(counts.iter().copied().zip(self.disk_bytes.iter().copied()))?;
             for (rec, rank) in self.toc.chunks_exact_mut(64).zip(ranks) {
-                rec[48..52].copy_from_slice(&rank.to_le_bytes());
+                rec[48..52].copy_from_slice(&slots[rank as usize].to_le_bytes());
             }
         }
         Ok(())
@@ -1045,6 +1138,24 @@ impl PackWriter {
         self.out.get_ref().sync_all()?;
         Ok(())
     }
+}
+
+pub(super) fn trunk_layers(arch: ModelArch, ckpt: &Path, layers: usize) -> Result<usize> {
+    let trunk = match arch {
+        ModelArch::Mistral5 if ckpt.join("params.json").try_exists()? => {
+            Mistral5Config::from_ckpt_dir(ckpt)?.num_moe_layers
+        }
+        ModelArch::DeepseekV4 => {
+            DeepseekV4Config::parse(&fs::read(ckpt.join("config.json"))?)?.layers
+        }
+        // 43 transformer layers, one dense prefix, then optional DSpark layers.
+        ModelArch::Ernie55 => 42,
+        _ => layers,
+    };
+    if trunk > layers {
+        return Err("pack is missing trunk layers".into());
+    }
+    Ok(trunk)
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
@@ -1075,13 +1186,6 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let in_mx8 = cat.version == PackVersion::V5Mxfp8;
     let out_mx8 = version == PackVersion::V5Mxfp8;
     let converting = version != cat.version;
-    let inactive = if dst.is_none() {
-        "excluded from holdout"
-    } else if converting {
-        "converting to MXFP4 at current width"
-    } else {
-        "copying verbatim"
-    };
     let experts = cat.experts_per_layer;
     let skip = a
         .skip
@@ -1089,29 +1193,30 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         .map(|s| parse_layer_spec(s, cat.layers))
         .transpose()?
         .unwrap_or_default();
-    if dst.is_some_and(|dst| paths_refer_to_same_file(&dir.join(TRACE_TOKENS), dst)) {
-        return Err("output aliases the control-token file".into());
-    }
-    let mut active = vec![];
-    for l in 0..cat.layers {
-        let path = dir.join(format!("layer_{l:02}.bin"));
-        if dst.is_some_and(|dst| paths_refer_to_same_file(&path, dst)) {
-            return Err("output aliases a trace".into());
-        }
-        if skip.contains(&l) {
-            println!("layer {l}: skipped, {inactive}");
-        } else if !path.try_exists()? || path.metadata()?.len() == 0 {
-            println!("layer {l}: missing or empty {}, {inactive}", path.display());
-        } else {
-            active.push(l);
+    for name in super::episodes::SIDECARS.into_iter().chain([TRACE_TOKENS]) {
+        if dst.is_some_and(|dst| paths_refer_to_same_file(&dir.join(name), dst)) {
+            return Err("output aliases trace metadata".into());
         }
     }
-    let first = *active.first().ok_or("no unskipped layers with traces")?;
-    let g_scale = a.gate_scales(ckpt, arch)?;
-    let trace = read_trace(dir, first, g_scale.as_deref())?;
+    let trunk = trunk_layers(arch, ckpt, cat.layers)?;
+    let active = traces::active_layers(dir, dst.map(PathBuf::as_path), cat.layers, trunk, &skip)?;
+    let trace = read_trace(dir, active[0], None)?;
     let (lat, topk) = (trace.lat, trace.topk);
+    let total_rows = trace.tags.len() / topk;
     drop(trace);
-    let read_layer = |l| Layer::read(dir, l, experts, (lat, topk), g_scale.as_deref());
+    let metadata = Metadata::load(&a, ckpt, arch, total_rows)?;
+    let read_layer = |l| -> Result<Layer<'_>> {
+        let mut layer = Layer::read(dir, l, experts, (lat, topk), metadata.scales.as_deref())?;
+        if layer.trace.tags.len() / topk != total_rows {
+            return Err(format!(
+                "inconsistent trace token count at layer {l}, expected {total_rows}"
+            )
+            .into());
+        }
+        layer.metadata = Some(&metadata);
+        layer.train_post_norm = !a.no_post_norm_weight;
+        Ok(layer)
+    };
     if lat % 32 != 0 || topk > experts {
         return Err("invalid REAP++ trace dimensions".into());
     }
@@ -1139,6 +1244,12 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     };
     let live = validate(&cat)?;
     let (widths, min) = a.widths(h, align)?;
+    let protected = a.min_unobserved.unwrap_or(if h >= 4096 { 1024 } else { 0 });
+    if protected > h || protected % align != 0 {
+        return Err(
+            format!("--min-unobserved-width must be a multiple of {align} up to {h}").into(),
+        );
+    }
     let active_count = (active.len() * experts) as f64;
     let input_mean: f64 = active
         .iter()
@@ -1155,24 +1266,30 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     }
     let solver = ReapPpSolver::new(&CudaContext::new(0)?)?;
     let file = File::open(src)?;
+    let mut decisions = Decisions::default();
+    let mut evaluated = Decisions::default();
     let mut curves = Vec::new();
     let mut expert_grids = Vec::new();
     let mut scales = Vec::new();
     let mut hit_counts = vec![0; cat.total_experts()];
-    let mut expected_rows: Option<usize> = None;
+    let mut norms = vec![None; cat.layers];
+    let holdout = a.holdout != Holdout::Off;
     for &l in &active {
-        let layer = read_layer(l)?;
-        layer.count_hits(&mut hit_counts[l * experts..(l + 1) * experts]);
-        let rows = layer.trace.tags.len() / topk;
-        if let Some(want) = expected_rows {
-            if rows != want {
-                return Err(format!(
-                    "inconsistent trace token count at layer {l}: found {rows} rows, expected {want} (interrupted calibration?)"
-                )
-                .into());
-            }
-        } else {
-            expected_rows = Some(rows);
+        let mut layer = read_layer(l)?;
+        let range = l * experts..(l + 1) * experts;
+        layer.count_hits(&mut hit_counts[range.clone()]);
+        if let Family::Mistral { clamp, .. } = family
+            && ((!a.no_post_norm_weight && target < input_mean) || holdout)
+        {
+            norms[l] = Some(layer.inverse_norms(
+                &solver,
+                &file,
+                &cat.entries[range.clone()],
+                &live[range],
+                clamp,
+                l,
+            )?);
+            layer.inv_norm = norms[l].as_deref();
         }
         let mut errors = Vec::with_capacity(experts);
         let mut grids = Vec::with_capacity(experts);
@@ -1180,26 +1297,43 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         let mut raw_scale = 0.;
         for e in 0..experts {
             let e_h = live[l * experts + e] as usize;
-            let e_widths = expert_candidate_widths(&widths, min, e_h);
-            if layer.routes[e].is_empty() {
+            if target >= input_mean {
+                errors.push(vec![0.]);
+                grids.push(vec![e_h]);
+                continue;
+            }
+            let train = layer.samples(e, Sample::Train);
+            let neff = effective_samples(&train.1);
+            let floor = if neff == 0. || neff < a.opts.min_cal_toks {
+                min.max(protected)
+            } else {
+                min
+            };
+            let e_widths = expert_candidate_widths(&widths, floor, e_h);
+            if train.1.is_empty() {
                 errors.push(vec![0.; e_widths.len()]);
                 grids.push(e_widths);
                 continue;
             }
             let curve = family.with_input(
                 components(&file, &cat.entries[l * experts + e])?,
-                layer.samples(e, a.holdout == Holdout::Only),
+                train,
                 lat,
                 e_h,
                 in_mx8,
-                |input| input.score(&solver, &e_widths),
+                |input| solver.score_curves(input.batch(), &e_widths, &a.opts),
             )?;
+            decisions.retries += curve.fp64_retries;
             raw_scale += curve.y_sq;
             expert_ysq.push(curve.y_sq);
             errors.push(curve.err_del);
             grids.push(e_widths);
         }
-        let (robust_scale, capped) = robust_layer_y_sq(&expert_ysq);
+        let (robust_scale, capped) = if layer.inv_norm.is_some() && !a.no_post_norm_weight {
+            (raw_scale, 0)
+        } else {
+            robust_layer_y_sq(&expert_ysq)
+        };
         if capped > 0 {
             println!(
                 "layer {l}: scored {experts} experts, y_sq={raw_scale:.6e} (winsorized={robust_scale:.6e}, capped={capped})"
@@ -1234,13 +1368,15 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         .transpose()?;
     let mut summary = HoldoutSummary::default();
     let mut planned = Vec::new();
-    let mut refits = 0usize;
     for l in 0..cat.layers {
         let row = active.binary_search(&l).ok().map(|i| &chosen[i]);
         if row.is_none() && pack.is_none() {
             continue;
         }
-        let layer = row.map(|_| read_layer(l)).transpose()?;
+        let mut layer = row.map(|_| read_layer(l)).transpose()?;
+        if let Some(t) = &mut layer {
+            t.inv_norm = norms[l].as_deref();
+        }
         let mut stats = layer
             .as_ref()
             .filter(|_| a.holdout != Holdout::Off)
@@ -1252,33 +1388,49 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             if k == 0 || k > e_h || k % align != 0 {
                 return Err(format!("invalid allocated width {k} for layer {l} expert {e}").into());
             }
-            let evaluate =
-                stats.is_some() && layer.as_ref().is_some_and(|t| t.routes[e].len() >= 2);
-            if !evaluate && pack.is_none() {
+            let other = layer
+                .as_ref()
+                .filter(|_| holdout || k < e_h)
+                .map(|t| t.samples(e, Sample::Eval))
+                .unwrap_or_default();
+            if pack.is_none() && other.1.is_empty() {
                 continue;
             }
             let blobs = components(&file, entry)?;
             if let Some((_, _, out)) = &mut pack {
                 planned.push(k as i32);
-                if !evaluate && k == e_h && !converting {
+                if other.1.is_empty() && k == e_h && !converting {
                     out.push(entry.zipf_rank, blobs)?;
                     continue;
                 }
             }
             let samples = layer
                 .as_ref()
-                .filter(|_| evaluate || k < e_h)
-                .map(|t| t.samples(e, false))
+                .filter(|_| k < e_h)
+                .map(|t| t.samples(e, Sample::Train))
                 .unwrap_or_default();
             family.with_input(blobs, samples, lat, e_h, in_mx8, |input| {
-                if evaluate && let Some(s) = &mut stats {
-                    let result = input.evaluate(&solver, k, out_mx8, &a.opts)?;
-                    s.add(result.err_sq, result.y_sq, None, result.eval_rows);
+                let result = solver.pack_expert(
+                    input.batch(),
+                    k,
+                    out_mx8,
+                    &a.opts,
+                    Rows {
+                        x: &other.0,
+                        g: &other.1,
+                    },
+                    holdout,
+                )?;
+                decisions.add(&result);
+                if let Some(s) = &mut stats {
+                    let v = &result.holdout;
+                    if v.eval_rows != 0 {
+                        evaluated.add(&result);
+                    }
+                    s.add(v.err_sq, v.y_sq, Some(v.slice_err_sq), v.eval_rows);
                 }
                 if let Some((_, _, out)) = &mut pack {
-                    let (packed, refit) = input.prune(&solver, k, out_mx8, &a.opts)?;
-                    refits += usize::from(refit);
-                    out.push(entry.zipf_rank, packed)?;
+                    out.push(entry.zipf_rank, input.assemble(&solver, result, out_mx8)?)?;
                 }
                 Ok(())
             })?;
@@ -1287,28 +1439,34 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             println!("layer {l}: written");
         }
     }
-    if a.holdout != Holdout::Off {
-        let widths = if a.holdout == Holdout::Only {
-            "Half-A widths"
+    if holdout {
+        if !summary.layers.iter().any(|v| v.tokens_eval > 0) {
+            return Err("holdout contains no routed validation rows".into());
+        }
+        let label = if metadata.alternate {
+            "legacy alternating routes"
         } else {
-            "full-trace widths"
+            "train -> val episodes"
         };
-        println!(
-            "{}",
-            summary.report(&format!("REAP++ holdout Half-A -> Half-B ({widths})"))
-        );
+        println!("{}", summary.report(&format!("REAP++ holdout ({label})")));
+        evaluated.report("holdout");
     }
+    decisions.report("total");
+    println!(
+        "REAP++: peak_solver_scratch_bytes={}",
+        solver.peak_scratch_bytes()
+    );
     let Some((dst, tmp, mut out)) = pack else {
         return Ok(());
     };
-    out.rank_by_hits(&hit_counts)?;
+    out.rank_by_hits(&hit_counts, trunk * experts)?;
     out.finish(cat.layers, cat.experts_per_layer)?;
     let written = PackCatalog::open(tmp.path())?;
     if written.version != version || validate(&written)? != planned {
         return Err("REAP++ output widths disagree with allocation".into());
     }
     tmp.persist(dst, a.force)?;
-    println!("REAP++: saved {} ({refits} refits)", dst.display());
+    println!("REAP++: saved {}", dst.display());
     Ok(())
 }
 
@@ -1593,21 +1751,29 @@ mod tests {
         let scales = parse_neurons("")?.gate_scales(dir, ModelArch::Ernie55)?;
         assert!(scales.is_none());
         let layer = Layer::read(dir, 4, 2, (2, 2), scales.as_deref())?;
-        assert_eq!(layer.samples(0, false).1, [0.375, 0.625, 0.75]);
+        assert_eq!(layer.samples(0, Sample::Train).1, [0.375, 0.625, 0.75]);
         let mut a = parse_neurons("--control-weight 2.5 --control-ids 11")?;
         a.tokens_file = Some(custom);
         let scales = a.gate_scales(dir, ModelArch::Ernie55)?;
         let layer = Layer::read(dir, 4, 2, (2, 2), scales.as_deref())?;
         let scale = 2.5_f64.sqrt() as f32;
-        let (x, g) = layer.samples(0, false);
+        let (x, g) = layer.samples(0, Sample::Train);
         assert_eq!(x, [1, 2, 3, 4, 5, 6]);
         assert_eq!(g, [0.375, 0.625 * scale, 0.75 * scale]);
+        let metadata = Metadata {
+            alternate: true,
+            ..Default::default()
+        };
+        let layer = Layer {
+            metadata: Some(&metadata),
+            ..layer
+        };
         assert_eq!(
-            layer.samples(0, true),
+            layer.samples(0, Sample::Train),
             (vec![1, 2, 5, 6], vec![0.375, 0.75 * scale])
         );
-        assert_eq!(layer.samples(1, true), (vec![1, 2], vec![0.25]));
-        assert_eq!(layer.samples(1, false).1, [0.25, 0.25 * scale]);
+        assert_eq!(layer.samples(1, Sample::Train), (vec![1, 2], vec![0.25]));
+        assert_eq!(layer.samples(1, Sample::Eval).1, [0.25]);
         trace(dir, 5, 2, 2)?;
         assert!(Layer::read(dir, 5, 2, (2, 2), scales.as_deref()).is_err());
         Ok(())
@@ -1748,7 +1914,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut trace = File::create(dir.path().join("layer_00.bin"))?;
         for tags in [[1, 2, 0, -1], [1, 1, 2, 0]] {
-            m3tis_format::reap::write_trace_frame(&mut trace, 0, 32, 1, &[0; 128], &tags, &[0.5; 4])?;
+            m3tis_format::reap::write_trace_frame(
+                &mut trace, 0, 32, 1, &[0; 128], &tags, &[0.5; 4],
+            )?;
         }
         let layer = Layer::read(dir.path(), 0, 3, (32, 1), None)?;
         let mut hits = [0; 6];
@@ -1764,9 +1932,9 @@ mod tests {
             {
                 out.push(key as u32, std::array::from_fn(|_| vec![1; bytes]))?;
             }
-            assert!(out.rank_by_hits(&hits[..3]).is_err());
-            out.rank_by_hits(&hits)?;
-            out.rank_by_hits(&[0; 6])?; // No traffic must leave existing ranks intact.
+            assert!(out.rank_by_hits(&hits[..3], 3).is_err());
+            out.rank_by_hits(&hits, 6)?;
+            out.rank_by_hits(&[0; 6], 6)?; // No traffic must leave existing ranks intact.
             out.finish(2, 3)?;
             let cat = PackCatalog::open(&path)?;
             assert_eq!(
@@ -1945,15 +2113,15 @@ mod tests {
             clamp_scale: 16.,
         };
         let mut opts = RefitOptions {
-            min_cal_toks: 3,
+            min_cal_toks: 3.,
             ..Default::default()
         };
         let full = solver.eval_holdout_expert(input, 64, &opts)?;
         assert!(full.y_sq > 0. && full.err_sq == 0. && full.eval_rows == 1);
-        for min in [2, 3] {
+        for min in [2., 3.] {
             opts.min_cal_toks = min;
             let pruned = solver.eval_holdout_expert(input, 32, &opts)?;
-            assert_eq!(pruned.refit, min == 2);
+            assert!(!pruned.refit, "equal packed losses must retain the slice");
             assert_eq!((pruned.err_sq, pruned.y_sq), (full.y_sq, full.y_sq));
         }
         // Make just one projection inexact in MXFP4 at a time, at unchanged width.
@@ -2005,6 +2173,8 @@ mod tests {
             "--ratio".into(),
             "0.5".into(),
             "--eval-holdout-only".into(),
+            "--skip-layers".into(),
+            "2..6".into(),
             "--widths".into(),
             "64,128".into(),
             "--out-format".into(),
@@ -2018,7 +2188,7 @@ mod tests {
             invoke_prune(
                 dir,
                 &format!(
-                    "--ratio 0.5 --widths 64,128 --skip-layers 1 --force --out-format {format} --eval-holdout"
+                    "--ratio 0.5 --widths 64,128 --skip-layers 1..6 --force --out-format {format} --eval-holdout"
                 ),
             )?;
             let path = dir.join("out.m3tis");
@@ -2057,7 +2227,7 @@ mod tests {
         }
         pack.finish(45, 512)?;
         trace(dir, 0, 2048, 10)?;
-        invoke_prune(dir, "--ratio 0.984375 --widths 32,2048")?;
+        invoke_prune(dir, "--ratio 0.984375 --widths 32,2048 --skip-layers 1..42")?;
         let path = dir.join("out.m3tis");
         let cat = PackCatalog::open(&path)?;
         assert_eq!(validate_ernie55_mxfp4_geometry(&cat)?, vec![32; 45 * 512]);
@@ -2085,6 +2255,8 @@ mod tests {
             "--ratio -1",
             "--ratio 1",
             "--ratio 0.5 --alpha inf",
+            "--ratio 0.5 --min-cal-toks NaN",
+            "--ratio 0.5 --token-weights --no-token-weights",
             "--ratio 0.5 --gptq-damp -0.1",
         ] {
             assert!(parse(flag).is_err());
@@ -2107,7 +2279,7 @@ mod tests {
             "--ratio 0.5 --no-gptq --delete-only --no-rel-norm --max-refit-width 0 --min-cal-toks 7",
         )?;
         assert!(a.no_rel_norm && !a.opts.do_gptq && !a.opts.do_chol);
-        assert_eq!((a.opts.min_cal_toks, a.opts.max_refit_width), (7, 0));
+        assert_eq!((a.opts.min_cal_toks, a.opts.max_refit_width), (7., 0));
         assert_eq!(
             a.widths(4096, 32)?,
             (vec![256, 512, 1024, 1536, 2048, 3072, 4096], 256)
@@ -2178,14 +2350,29 @@ mod tests {
                 format!("{dir}/tokenizer.json"),
                 r#"{"model":{"type":"BPE","vocab":{"a":1,"b":2,"c":3,"d":4},"merges":[]}}"#,
             )?;
-            fs::write(&corpus, "abcd".repeat(64))?;
+            if flash {
+                let mut episodes = File::create(&corpus)?;
+                for (id, split, repetitions) in
+                    [("a", "train", 24), ("b", "val", 24), ("c", "train", 16)]
+                {
+                    writeln!(
+                        episodes,
+                        "{}",
+                        serde_json::json!({
+                            "id": id, "split": split, "token_ids": ([1,2,3,4].repeat(repetitions)),
+                        })
+                    )?;
+                }
+            } else {
+                fs::write(&corpus, "abcd".repeat(64))?;
+            }
             let invoke =
                 |args: &[&str]| reap(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
             invoke(&[
                 "calibrate",
                 dir,
                 pack,
-                "--corpus",
+                if flash { "--episodes" } else { "--corpus" },
                 &corpus,
                 "--out",
                 &profile,
@@ -2208,6 +2395,25 @@ mod tests {
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
             assert_eq!(sidecar_ids, [1u32, 2, 3, 4].repeat(64));
+            if flash {
+                assert_eq!(
+                    fs::read(format!("{traces}/splits.u8"))?,
+                    [vec![0; 96], vec![1; 96], vec![0; 64]].concat()
+                );
+                invoke(&[
+                    "prune-neurons",
+                    pack,
+                    &traces,
+                    "--eval-holdout-only",
+                    "--ratio",
+                    "0.5",
+                    "--widths",
+                    "64,128,192,256",
+                    "--min-cal-toks",
+                    "1",
+                ])?;
+                assert!(!Path::new(&out).exists());
+            }
             invoke(&[
                 "prune-neurons",
                 pack,
@@ -2224,7 +2430,15 @@ mod tests {
             let pruned = PackCatalog::open(Path::new(&out))?;
             let e = orig.experts_per_layer;
             let widths = validate_mxfp4_geometry(&pruned, t.lat, 256, 2, e, t.topk)?;
-            assert_eq!(widths[..e].iter().sum::<i32>() * 2, e as i32 * 128);
+            let visited: BTreeSet<usize> = t.tags.iter().map(|&id| id as usize).collect();
+            let max_useful = visited.len() * 256 + (e - visited.len()) * 64;
+            let expected_total = max_useful.min(e * 128) as i32;
+            assert_eq!(widths[..e].iter().sum::<i32>() * 2, expected_total);
+            for key in 0..e {
+                if !visited.contains(&key) {
+                    assert_eq!(widths[key] * 2, 64);
+                }
+            }
             let before = File::open(&src)?;
             let after = File::open(&out)?;
             for key in e..2 * e {

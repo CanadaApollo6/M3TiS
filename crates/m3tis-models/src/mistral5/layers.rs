@@ -494,6 +494,13 @@ impl Mistral5Engine {
                 self.stream.synchronize()?;
                 return Ok(());
             }
+            if self.reap_profile.is_some() || self.reap_traces.is_some() {
+                eprintln!(
+                    "WARNING: REAP layer-major prefill could not reserve VRAM for {} tokens. \
+                     Falling back to {chunk}-row tiles may reread the expert pack from NVMe for every tile.",
+                    tokens.len()
+                );
+            }
         }
 
         let mut cursor = 0usize;

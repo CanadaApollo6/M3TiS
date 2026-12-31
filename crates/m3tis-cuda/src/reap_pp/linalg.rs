@@ -139,7 +139,12 @@ impl Linalg {
             stream,
         )?;
         let solver = Handle::new(
-            &["libcusolver.so", "libcusolver.so.12", "libcusolver.so.11"],
+            &[
+                "libcusolver.so",
+                "libcusolver.so.13",
+                "libcusolver.so.12",
+                "libcusolver.so.11",
+            ],
             "cusolverDn",
             "",
             stream,
@@ -201,10 +206,45 @@ impl Linalg {
         }
     }
 
+    // Column-major C = A B, both operands contiguous.
+    pub fn product(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: Ptr,
+        b: Ptr,
+        c: Ptr,
+        accumulate: bool,
+    ) -> Result<()> {
+        let beta = if accumulate { 1f32 } else { 0. };
+        unsafe {
+            check(
+                (self.single.gemm)(
+                    self.blas.raw,
+                    NORMAL,
+                    NORMAL,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    &1.,
+                    a,
+                    m as i32,
+                    b,
+                    k as i32,
+                    &beta,
+                    c,
+                    m as i32,
+                ),
+                "cuBLAS product",
+            )
+        }
+    }
+
     // Column-major upper U. Overwrite U12 with U11^-1 U12. No later
     // iteration reads these rows. W^T_tail += gain^T (Q - W_block)^T.
     pub fn update(&self, u: Ptr, w: Ptr, err: Ptr, lat: usize, k: usize, i: usize) -> Result<()> {
-        let j = i + 128;
+        let j = i + 32;
         let u11 = u + ((i * k + i) * 4) as u64;
         let gain = u + ((j * k + i) * 4) as u64;
         unsafe {
@@ -215,7 +255,7 @@ impl Linalg {
                     UPPER,
                     NORMAL,
                     0,
-                    128,
+                    32,
                     (k - j) as i32,
                     &1.,
                     u11,
@@ -231,7 +271,7 @@ impl Linalg {
             true,
             k - j,
             lat,
-            128,
+            32,
             gain,
             k,
             err,
@@ -249,7 +289,7 @@ pub(super) enum Factor {
 }
 
 impl ReapPpSolver {
-    fn check_info(&self, info: &crate::DeviceBuf, op: &str) -> Result<()> {
+    fn check_info(&self, info: &super::Buffer, op: &str) -> Result<()> {
         let code = self.download::<i32>(info, 1)?[0];
         if code != 0 {
             return Err(format!("cuSOLVER {op} info={code}").into());
@@ -277,10 +317,8 @@ impl ReapPpSolver {
         if len < 0 {
             return Err("invalid cuSOLVER workspace size".into());
         }
-        let work = self
-            .ctx
-            .alloc_device(len.max(1) as usize * size_of::<T>())?;
-        let info = self.ctx.alloc_device(4)?;
+        let work = self.scratch(len.max(1) as usize * size_of::<T>())?;
+        let info = self.scratch(4)?;
         unsafe {
             check(
                 run(handle, triangle, n, a, n, work.ptr(), len, info.ptr()),
@@ -297,7 +335,7 @@ impl ReapPpSolver {
         k: usize,
         lat: usize,
     ) -> Result<()> {
-        let info = self.ctx.alloc_device(4)?;
+        let info = self.scratch(4)?;
         let n = k as i32;
         unsafe {
             check(
