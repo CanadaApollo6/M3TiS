@@ -1120,8 +1120,9 @@ impl Mistral5Engine {
             let is_dense =
                 matches!(self.weights.blocks[block_idx].ffn, BlockFfnWeights::Dense { .. });
 
-            // Prepare CUDA graph slot for decode (`rows <= MTP_MAX_VERIFY`, no layer tracing/REAP)
-            let use_graph = decode && !trace_layers && self.reap_profile.is_none();
+            // Prepare CUDA graph slot for decode (`rows <= MTP_MAX_VERIFY`, no layer tracing/REAP/probe)
+            let use_graph =
+                decode && !trace_layers && self.reap_profile.is_none() && self.wo_probe.is_none();
             let dsa_cap = if matches!(spec.mixer, MixerKind::Dsa { .. }) {
                 if use_graph {
                     if let Some(bg) = self.decode_graphs.block(rows, block_idx) {
@@ -1147,7 +1148,15 @@ impl Mistral5Engine {
             }
 
             if is_moe {
-                self.run_moe_block(block_idx, rows, decode, use_graph, dsa_cap, capture_gdp_snaps)?;
+                self.run_moe_block(
+                    block_idx,
+                    rows,
+                    decode,
+                    use_graph,
+                    dsa_cap,
+                    capture_gdp_snaps,
+                    start_pos,
+                )?;
             } else if is_dense {
                 self.run_dense_block(
                     block_idx,
@@ -1155,6 +1164,7 @@ impl Mistral5Engine {
                     use_graph,
                     dsa_cap,
                     capture_gdp_snaps,
+                    start_pos,
                 )?;
             } else {
                 self.run_mixer_only_block(
@@ -1163,6 +1173,7 @@ impl Mistral5Engine {
                     use_graph,
                     dsa_cap,
                     capture_gdp_snaps,
+                    start_pos,
                 )?;
             }
 
@@ -1334,9 +1345,9 @@ impl Mistral5Engine {
                         0
                     };
                     if is_dense {
-                        self.run_dense_block(block_idx, n, false, dsa_cap, false)?;
+                        self.run_dense_block(block_idx, n, false, dsa_cap, false, tile_start)?;
                     } else {
-                        self.run_mixer_only_block(block_idx, n, false, dsa_cap, false)?;
+                        self.run_mixer_only_block(block_idx, n, false, dsa_cap, false, tile_start)?;
                     }
                     unsafe {
                         self.stream.dtoh_async(
@@ -1466,6 +1477,9 @@ impl Mistral5Engine {
                         ns,
                         cfg.wide_max_forget,
                     )?;
+                    if let Some(ref mut probe) = self.wo_probe {
+                        probe.record_tile(stream, scratch, block_idx, tile_start, n)?;
+                    }
                 }
                 let routes_t = n * topk;
                 unsafe {
@@ -1721,6 +1735,7 @@ impl Mistral5Engine {
         use_graph: bool,
         dsa_cap: usize,
         capture_gdp_snaps: bool,
+        pos_start: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let ops = &self.ops;
@@ -1729,6 +1744,7 @@ impl Mistral5Engine {
         let scratch = &self.scratch;
         let block = &self.weights.blocks[block_idx];
         let state = &self.state;
+        let wo_probe = &mut self.wo_probe;
         let graph = use_graph
             .then(|| self.decode_graphs.block(rows, block_idx))
             .flatten()
@@ -1770,6 +1786,9 @@ impl Mistral5Engine {
                 cfg.num_residuals,
                 cfg.wide_max_forget,
             )?;
+            if let Some(probe) = wo_probe.as_mut() {
+                probe.record_tile(stream, scratch, block_idx, pos_start, rows)?;
+            }
             Ok(())
         })
     }
@@ -1781,6 +1800,7 @@ impl Mistral5Engine {
         use_graph: bool,
         dsa_cap: usize,
         capture_gdp_snaps: bool,
+        pos_start: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let ops = &self.ops;
@@ -1789,6 +1809,7 @@ impl Mistral5Engine {
         let scratch = &self.scratch;
         let block = &self.weights.blocks[block_idx];
         let state = &self.state;
+        let wo_probe = &mut self.wo_probe;
         let graph = use_graph
             .then(|| self.decode_graphs.block(rows, block_idx))
             .flatten()
@@ -1830,6 +1851,9 @@ impl Mistral5Engine {
                 cfg.num_residuals,
                 cfg.wide_max_forget,
             )?;
+            if let Some(probe) = wo_probe.as_mut() {
+                probe.record_tile(stream, scratch, block_idx, pos_start, rows)?;
+            }
             let BlockFfnWeights::Dense { norm, conn, ffn } = &block.ffn else {
                 unreachable!()
             };
@@ -1897,6 +1921,7 @@ impl Mistral5Engine {
         use_graph: bool,
         dsa_cap: usize,
         capture_gdp_snaps: bool,
+        pos_start: usize,
     ) -> Result<()> {
         let topk = self.cfg.num_experts_per_tok;
         let routes = rows * topk;
@@ -1975,7 +2000,8 @@ impl Mistral5Engine {
                     false,
                 )
             };
-            let mix = || -> Result<()> {
+            let wo_probe = &mut self.wo_probe;
+            let mut mix = || -> Result<()> {
                 Self::run_mixer_inner(
                     ops,
                     linear,
@@ -2000,6 +2026,9 @@ impl Mistral5Engine {
                     cfg.num_residuals,
                     cfg.wide_max_forget,
                 )?;
+                if let Some(probe) = wo_probe.as_mut() {
+                    probe.record_tile(stream, scratch, block_idx, pos_start, rows)?;
+                }
                 ops.wide_read_norm(
                     stream,
                     scratch.streams.ptr(),

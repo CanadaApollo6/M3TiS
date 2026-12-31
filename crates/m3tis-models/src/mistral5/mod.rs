@@ -18,6 +18,7 @@ mod prefix_cache;
 pub mod state;
 mod weight_cache;
 pub mod weights;
+pub mod wo_probe;
 
 use self::config::{EOS_TOKEN_ID, Mistral5Config, THINK_CLOSE_ID, THINK_OPEN_ID};
 use self::layers::{RouteIo, Scratch};
@@ -108,6 +109,7 @@ pub struct Mistral5Engine {
     reap_traces: Option<TraceFiles>,
     pub(super) reap_profile: Option<ReapProfile>,
     pub(super) reap_bufs: Option<(DeviceBuf, DeviceBuf)>,
+    pub(super) wo_probe: Option<wo_probe::WoProbeCollector>,
 }
 
 struct TraceFiles {
@@ -382,6 +384,7 @@ impl Mistral5Engine {
             reap_traces: None,
             reap_profile: None,
             reap_bufs: None,
+            wo_probe: None,
         })
     }
 
@@ -477,6 +480,48 @@ impl Mistral5Engine {
         self.state.reset(&self.stream)?;
         self.forward_prefill(tokens, &[])?;
         self.read_last_logits()
+    }
+
+    /// Begin capturing per-bucket `attention.wo` activation statistics to `out_dir`.
+    pub fn begin_wo_probe(
+        &mut self,
+        out_dir: &Path,
+        sample_all_mixers: bool,
+        keep_stride: u64,
+        ramble_stride: u64,
+    ) -> Result<()> {
+        self.wo_probe = Some(wo_probe::WoProbeCollector::new(
+            &self.cfg,
+            &self.weights.blocks,
+            out_dir,
+            sample_all_mixers,
+            keep_stride,
+            ramble_stride,
+        )?);
+        Ok(())
+    }
+
+    /// Prefill one labeled sequence while `wo_probe` is active (skips final logit readback).
+    pub fn prefill_wo_probe(&mut self, tokens: &[i32], buckets: &[u8]) -> Result<()> {
+        if tokens.is_empty() || tokens.len() != buckets.len() {
+            return Err("wo_probe tokens/buckets must be non-empty and equal length".into());
+        }
+        self.wo_probe
+            .as_mut()
+            .ok_or("begin_wo_probe must be called first")?
+            .set_seq_buckets(buckets);
+        self.state.reset(&self.stream)?;
+        self.forward_prefill(tokens, &[])?;
+        Ok(())
+    }
+
+    /// Flush and write `stats_means.bin` + per-layer `samples_L*.bin`, disabling the probe.
+    pub fn finish_wo_probe(&mut self) -> Result<(PathBuf, Vec<(u32, u32)>)> {
+        let probe = self
+            .wo_probe
+            .take()
+            .ok_or("finish_wo_probe called without an active probe")?;
+        probe.finish_and_save()
     }
 
     fn read_last_logits(&self) -> Result<Vec<f32>> {
