@@ -2178,7 +2178,7 @@ impl Qwen4ExpModel {
             let post = post.expect("attention site post");
             point(&mut out, i, "attn_in", mixed.ptr(), r * dims.d)?;
             point(&mut out, i, "attn_post", post.ptr(), r * 4)?;
-            let mixer = d.mixer(&mixed, &l.mixer, &mut st.mixers[i], r, st.position)?;
+            let mixer = d.mixer(&mixed, &l.mixer, &mut st.mixers[i], r, st.position, None)?;
             point(&mut out, i, "mixer", mixer.ptr(), r * dims.d)?;
             let (y, next) = d.mix_after(&x, &l.mlp_site, r, Some((post.ptr(), mixer.ptr())), None)?;
             let next = next.expect("MLP site post");

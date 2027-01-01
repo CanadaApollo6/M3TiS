@@ -67,6 +67,7 @@ pub struct Qwen4ExpOps {
     hc_inject_rows: CudaFunction,
     hc_up_tc: [CudaFunction; 2],
     sparse_prefill_tc: CudaFunction,
+    expand_prefill_kv: CudaFunction,
     sparse_prefill_tc_tiered: [CudaFunction; 3],
     mix: CudaFunction,
     apply: CudaFunction,
@@ -105,6 +106,21 @@ pub struct Qwen4ExpOps {
     /// Multi-row (grid y = rows) entry points of the six kernels above, in the order down, down apply, down apply_sr, up_mix, up_mix apply, up_mix apply_sr.
     hc8_rows: [CudaFunction; 6],
     tap_copy_bf16: CudaFunction,
+}
+
+/// One layer's expanded Q4 history. Start fresh when reusing storage for another layer.
+pub struct Q4PrefillKv<'a> {
+    storage: &'a crate::DeviceBuf,
+    cold_end: usize,
+}
+
+impl<'a> Q4PrefillKv<'a> {
+    // K and V each have two heads of 256 FP16 values per token.
+    pub const TOKEN_BYTES: usize = 2 * 2 * 256 * 2;
+
+    pub fn new(storage: &'a crate::DeviceBuf) -> Self {
+        Self { storage, cold_end: 0 }
+    }
 }
 
 impl Qwen4ExpOps {
@@ -187,6 +203,7 @@ impl Qwen4ExpOps {
             hc_inject_rows: f(format!("q4_hc_inject_rows{d_suf}"))?,
             hc_up_tc: [f(format!("q4_hc_up_tc{r_suf}"))?, f(format!("q4_hc_up_tc_h{r_suf}"))?],
             sparse_prefill_tc: f(format!("q4_sparse_prefill_tc{h_suf}"))?,
+            expand_prefill_kv: m.function("q4_expand_prefill_kv")?,
             sparse_prefill_tc_tiered: [
                 f(format!("q4_sparse_prefill_tc_tiered_q4{h_suf}"))?,
                 f(format!("q4_sparse_prefill_tc_tiered_int8{h_suf}"))?,
@@ -901,6 +918,33 @@ impl Qwen4ExpOps {
         let mut args = [(&raw mut q).cast(), (&raw mut gate).cast(), (&raw mut k).cast(), (&raw mut v).cast(),
                         (&raw mut out).cast(), (&raw mut blocks).cast(), (&raw mut p).cast(), (&raw mut c).cast()];
         unsafe { self.sparse_prefill_tc.launch((rows as u32, 2, 1), (128, 1, 1), 0, stream, &mut args) }
+    }
+
+    /// Reuse the expanded prefix on the same stream across consecutive tiles.
+    /// Refresh from the *previous* frontier: newly evicted keys must now use Q4
+    /// rounding, not the hot FP16 values used by the preceding tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_prefill_tc_expanded(
+        &self, stream: &Stream, q: CuDevicePtr, gate: CuDevicePtr,
+        mut view: TieredKvF16View, out: CuDevicePtr, blocks: CuDevicePtr,
+        rows: usize, pos: usize, history: &mut Q4PrefillKv<'_>,
+    ) -> Result<()> {
+        let capacity = history.storage.len() / Q4PrefillKv::TOKEN_BYTES;
+        assert_eq!(view.cold_fmt, crate::tiered_kv::ColdKvFormat::WhtQ4);
+        assert!(history.cold_end <= view.cold_end as usize && view.cold_end as usize <= pos);
+        assert!(rows > 0 && pos + rows <= capacity);
+        let mut k = history.storage.ptr();
+        let mut v = history.storage.at(capacity * (Q4PrefillKv::TOKEN_BYTES / 2));
+        let mut first = history.cold_end as i32;
+        let mut end = (pos + rows) as i32;
+        let mut args = [
+            (&raw mut view).cast(), (&raw mut k).cast(), (&raw mut v).cast(),
+            (&raw mut first).cast(), (&raw mut end).cast(),
+        ];
+        let grid = (pos + rows - history.cold_end).div_ceil(4) as u32;
+        unsafe { self.expand_prefill_kv.launch((grid, 2, 1), (32, 4, 1), 0, stream, &mut args)? };
+        history.cold_end = view.cold_end as usize;
+        self.sparse_prefill_tc(stream, q, gate, k, v, out, blocks, rows, pos, capacity)
     }
 
     #[allow(clippy::too_many_arguments)]

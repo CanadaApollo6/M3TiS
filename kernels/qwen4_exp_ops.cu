@@ -2274,6 +2274,20 @@ extern "C" __global__ void __launch_bounds__(256) q4_hc_up_tc_h_r256(
     q4_hc_up_tc_h_impl<256>(low, up, norm, mixed, dim, rows);
 }
 
+// Materialize the same FP16 vectors as tiered attention, once per layer rather
+// than per selected query. The caller retains only the immutable cold prefix.
+extern "C" __global__ void q4_expand_prefill_kv(
+    m3tis_tkv::F16View view, half* k, half* v, int first, int end) {
+    const int token = first + blockIdx.x * 4 + threadIdx.y;
+    if (token >= end) return;
+    const int head = blockIdx.y, lane = threadIdx.x;
+    const size_t slot = (size_t(token) * 2 + head) * 32 + lane;
+    reinterpret_cast<uint4*>(k)[slot] =
+        m3tis_tkv::load_tiered_kv_token_f16<256, 1, false>(view, token, head, lane);
+    reinterpret_cast<uint4*>(v)[slot] =
+        m3tis_tkv::load_tiered_kv_token_f16<256, 1, true>(view, token, head, lane);
+}
+
 // Tensor-core prefill attention for sparse-index layers (rows >= 16). One CTA per (row, KV head)
 // runs the head's twelve query heads as one 16-row MMA tile over the row's visible tokens
 // (q4_cache_token order: the selected blocks, then the partial final block), 32 keys per step
