@@ -256,6 +256,7 @@ fn flash_decode() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_FLASH").map_or(true, |v| v != "0"))
 }
 pub const MAX_CONTEXT: usize = 256 * 1024;
+pub const QWEN4_MOE_MAX_CONTEXT: usize = 384 * 1024;
 const VOCAB: usize = 248320;
 // The packed weights occupy 36.33 GiB; the remaining space covers the pinned read-ahead ring.
 pub const MAX_AUTO_RAM_GIB: f64 = 38.;
@@ -462,6 +463,7 @@ pub(crate) fn preflight_cpu(
     opts: &LoadOptions,
 ) -> Result<()> {
     let cfg = Qwen4ExpConfig::load(dir)?;
+    cfg.validate_context(opts.max_ctx)?;
     let mut dims = cfg.dims;
     let (active_top_k, norm_k) =
         crate::engine::resolve_moe_routing(dims.k_train, dims.num_experts, opts)?;
@@ -500,12 +502,27 @@ pub fn default_ram_gib() -> f64 {
 
 pub struct Qwen4ExpConfig {
     pub(super) dims: Qwen4Dims,
+    max_positions: Option<f64>,
     pub num_layers: usize,
     pub eos: i32,
     /// Streaming digest of the exact `config.json` bytes parsed to construct this config.
     pub config_digest: u64,
 }
 impl Qwen4ExpConfig {
+    fn validate_context(&self, requested: usize) -> Result<()> {
+        // Preserve the original range even for older bundles without position metadata.
+        let limit = match (self.dims.arch, self.max_positions) {
+            (ModelArch::Qwen4Moe, Some(n)) if n.fract() == 0.0 && n > MAX_CONTEXT as f64 => {
+                QWEN4_MOE_MAX_CONTEXT.min(n as usize)
+            }
+            _ => MAX_CONTEXT,
+        };
+        if !(1..=limit).contains(&requested) {
+            return Err(format!("{} context must be in 1..={limit} (got {requested})", self.dims.arch.as_str()).into());
+        }
+        Ok(())
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
         Self::from_bytes(&std::fs::read(dir.join("config.json"))?)
     }
@@ -580,6 +597,7 @@ impl Qwen4ExpConfig {
         }
         Ok(Self {
             dims,
+            max_positions: t.get_f64("max_position_embeddings"),
             num_layers: types.len(),
             eos: i32::try_from(t.get_i64("eos_token_id").ok_or("missing eos_token_id")?)?,
             config_digest,
@@ -1419,6 +1437,7 @@ impl Qwen4ExpModel {
         // and cache fingerprinting so no rollback window can feed different bytes to validation.
         let cfg_raw = std::fs::read(dir.join("config.json"))?;
         let mut cfg = Qwen4ExpConfig::from_bytes(&cfg_raw)?;
+        cfg.validate_context(opts.max_ctx)?;
         let (active_top_k, norm_k) =
             crate::engine::resolve_moe_routing(cfg.dims.k_train, cfg.dims.num_experts, opts)?;
         cfg.dims.top_k = active_top_k;
@@ -1881,7 +1900,7 @@ impl Qwen4ExpModel {
                             m.finish(&dev, opts.max_ctx, tiered_kv, mtp_layer)?;
                             dense.mtp_bytes += m.extra_weight_bytes();
                         }
-                        let state = Self::allocate_state(&dev, &dense.layers, cfg.eos, opts.max_ctx, tiered_kv)?;
+                        let state = Self::allocate_state(&dev, &dense.layers, &cfg, opts.max_ctx, tiered_kv)?;
                         let (pool, pack_meta, mut scales) = open_pool_and_scales()?;
                         let t_sc = Instant::now();
                         weight_cache::read_scales(&mut reader, &mut scales)?;
@@ -2018,7 +2037,7 @@ impl Qwen4ExpModel {
                     m.finish(&dev, opts.max_ctx, tiered_kv, mtp_layer)?;
                     mtp_bytes += m.extra_weight_bytes();
                 }
-                let state = Self::allocate_state(&dev, &layers, cfg.eos, opts.max_ctx, tiered_kv)?;
+                let state = Self::allocate_state(&dev, &layers, &cfg, opts.max_ctx, tiered_kv)?;
                 if timing {
                     eprintln!("[load-timing] cold_dense+quant+state: {:.2}s", t_cold_dense.elapsed().as_secs_f64());
                 }
@@ -2175,7 +2194,7 @@ impl Qwen4ExpModel {
     }
     #[cfg(test)]
     fn new_state(&self, max_ctx: usize) -> Result<Qwen4ExpState> {
-        Self::allocate_state(&self.dev, &self.layers, self.cfg.eos, max_ctx, self.tiered_kv)
+        Self::allocate_state(&self.dev, &self.layers, &self.cfg, max_ctx, self.tiered_kv)
     }
     fn attn_state_with_paging(
         d: &Device,
@@ -2221,10 +2240,8 @@ impl Qwen4ExpModel {
             ddr5_layer,
         })
     }
-    fn allocate_state(d: &Device, layers: &[Layer], eos: i32, max_ctx: usize, tiered_kv: TieredKvConfig) -> Result<Qwen4ExpState> {
-        if !(1..=MAX_CONTEXT).contains(&max_ctx) {
-            return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
-        }
+    fn allocate_state(d: &Device, layers: &[Layer], cfg: &Qwen4ExpConfig, max_ctx: usize, tiered_kv: TieredKvConfig) -> Result<Qwen4ExpState> {
+        cfg.validate_context(max_ctx)?;
         let dims = d.dims;
         let mut mixers = Vec::new();
         let mut attn = 0u16;
@@ -2264,7 +2281,7 @@ impl Qwen4ExpModel {
             last_tail_warmup: Vec::new(),
             mixers,
             ple_conv: d.zeros(dims.hd * 9 * 2)?,
-            history: [eos; 2],
+            history: [cfg.eos; 2],
             position: 0,
             rope_delta: 0,
             max_ctx,
@@ -4249,9 +4266,6 @@ impl Qwen4ExpEngine {
         {
             return Err("Flash-Next only supports DFlash / DFlash2 standalone drafters".into());
         }
-        if !(1..=MAX_CONTEXT).contains(&opts.max_ctx) {
-            return Err(format!("Flash-Next context must be in 1..={MAX_CONTEXT}").into());
-        }
         let (model, state, vision, drafter) = Qwen4ExpModel::load(ctx, dir, pack, opts, None)?;
         if let Some(ref label) = model.lora_label {
             eprintln!(
@@ -5118,6 +5132,32 @@ pub(self) fn argmax_host(logits: &[f32]) -> i32 {
         }
     }
     best_idx as i32
+}
+
+#[test]
+fn context_limits_follow_architecture_and_checkpoint() {
+    let mut cfg = Qwen4ExpConfig {
+        dims: Qwen4Dims::MOE_35B, max_positions: Some(1_048_576.0),
+        num_layers: 40, eos: 0, config_digest: 0,
+    };
+    for n in [1, 65_536, 262_144, 262_145, 393_215, 393_216] {
+        cfg.validate_context(n).unwrap();
+    }
+    for n in [0, 393_217, usize::MAX] {
+        assert!(cfg.validate_context(n).is_err());
+    }
+    cfg.max_positions = Some(300_000.0);
+    cfg.validate_context(300_000).unwrap();
+    assert!(cfg.validate_context(300_001).is_err());
+    for positions in [None, Some(262_144.0), Some(393_216.5)] {
+        cfg.max_positions = positions;
+        cfg.validate_context(262_144).unwrap();
+        assert!(cfg.validate_context(262_145).is_err());
+    }
+    cfg.dims = Qwen4Dims::EXP_125B;
+    cfg.max_positions = Some(1_048_576.0);
+    cfg.validate_context(262_144).unwrap();
+    assert!(cfg.validate_context(262_145).is_err());
 }
 
 #[cfg(test)]

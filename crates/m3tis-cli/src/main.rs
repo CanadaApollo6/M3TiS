@@ -295,6 +295,14 @@ fn parse_weight_cache_opts(args: &[String]) -> Result<(Option<PathBuf>, f64), Bo
     Ok((dir, max_gib))
 }
 
+fn parse_max_ctx(args: &[String], arch: Option<ModelArch>, default: usize) -> Result<usize, Box<dyn std::error::Error>> {
+    if arch == Some(ModelArch::Qwen4Moe) {
+        parse_flag_checked(args, "--max-ctx", default)
+    } else {
+        Ok(parse_flag(args, "--max-ctx", default))
+    }
+}
+
 fn parse_tiered_kv(args: &[String]) -> Result<TieredKvConfig, Box<dyn std::error::Error>> {
     let tier_str: String = parse_flag(args, "--kv-tier", "q4".to_string());
     let cold_fmt = ColdKvFormat::parse(&tier_str).ok_or_else(|| {
@@ -1692,7 +1700,7 @@ fn cmd_forward_check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     if probe.is_some() && !matches!(arch, ModelArch::Qwen3 | ModelArch::Glm5Next) {
         return Err(format!("--wsp-probe is unsupported for {}", arch.as_str()).into());
     }
-    let max_ctx: usize = parse_flag(args, "--max-ctx", 2048);
+    let max_ctx = parse_max_ctx(args, Some(arch), 2048)?;
     let batch_size: usize = parse_flag_checked(args, "--batch", 1)?;
     if batch_size == 0 || batch_size > MAX_SHARED_PREFIX_BATCH {
         return Err(format!("--batch must be in 1..={MAX_SHARED_PREFIX_BATCH} (got {batch_size})").into());
@@ -2781,11 +2789,7 @@ fn cmd_serve(args: &[String], auto_pull_default: bool) -> Result<(), Box<dyn std
         },
     );
     let vram_gib_opt: f64 = parse_flag(args, "--vram-gib", -1.0);
-    let max_ctx: usize = parse_flag(
-        args,
-        "--max-ctx",
-        cat.map_or(2048, |c| c.default_max_ctx),
-    );
+    let max_ctx = parse_max_ctx(args, detected_arch, cat.map_or(2048, |c| c.default_max_ctx))?;
     let prefill_batch: usize = parse_flag(
         args,
         "--prefill-batch",
@@ -3444,6 +3448,8 @@ fn cmd_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 drafter.dir(Some(arch), &resolved.ckpt_dir, || resolved.auto_drafter)
             };
             let load_opts = LoadOptions {
+                max_ctx: parse_max_ctx(serve_args, Some(arch), resolved.catalog.map_or(2048, |c| c.default_max_ctx))
+                    .map_err(|e| format!("model preflight failed: {e}"))?,
                 dsa_selector,
                 dsa_min_keys,
                 engram_dir: optional_path(serve_args, "--engram-dir")
@@ -3549,6 +3555,17 @@ mod tests {
             assert!(cmd_serve(&rows, auto_pull).unwrap_err().to_string().contains("forward-check only"));
         }
         assert!(cmd_acp(&s(&["--", "--wsp-probe-moe-rows", "0"])).unwrap_err().to_string().contains("forward-check only"));
+    }
+
+    #[test]
+    fn qwen4_explicit_capacity_must_parse() {
+        let parse = |s: &str| parse_max_ctx(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
+                                           Some(ModelArch::Qwen4Moe), 65_536);
+        assert_eq!(parse("").unwrap(), 65_536);
+        assert_eq!(parse("--max-ctx 393216").unwrap(), 393_216);
+        for bad in ["--max-ctx", "--max-ctx 384K", "--max-ctx -1", "--max-ctx 18446744073709551616"] {
+            assert!(parse(bad).is_err());
+        }
     }
 
     #[test]

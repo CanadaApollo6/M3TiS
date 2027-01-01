@@ -2336,6 +2336,11 @@ mod tests {
         assert_eq!(unique.len(), configs.len());
         assert_ne!(hash(q4, 2100, 64), hash(q4, 8192, 64));
         assert_ne!(hash(q4, 8192, 64), hash(q4, 8192, 256));
+        // Capacity alone does not change a sparse snapshot's layout. Restore
+        // separately checks the saved length against the destination capacity.
+        let moe = |ctx| fingerprint_from_identities("qwen4_moe", 2048,
+            11, 22, 33, 44, ctx, q4, 256, false, 40, "v", None);
+        assert_eq!(moe(262_144), moe(393_216));
     }
 
     #[test]

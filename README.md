@@ -63,6 +63,18 @@ All benchmarks were measured on one **NVIDIA RTX 3090 (24 GiB)**, **Intel i5-136
 | MFlashKV NVMe offload (`--kv-offload-mib 256..512`) | Lossless FP16 exact-LRU (`64K` / `128K` / `256K`, `O_DIRECT` fallback under `8 MiB` `RLIMIT_MEMLOCK`) | **578.9 MiB** @ 64K (`2.67×`); **1,049.4 MiB** @ 128K (`63.0 tok/s`, `99.99%` VRAM); **1,184.6 MiB** @ 256K (`1.91 GiB` spare) | Verbatim needles (`3/3` @ 128K, `MFLASHKV-7391-ORION` @ 256K), 16/16 bit-exact across 621K misses |
 | Vision & warm startup (`M3TISWGT` v1) | `qwen4_moe_vision` (`1,500` vis tok) | **3,542.9 tok/s** VLM pf, **254.9 tok/s** dec; **4.48 s** warm load (**1.95×**) | Accurate chart OCR, `+0.0 MiB` idle VRAM |
 
+Qwen4-35B-A3B defaults to 65,536 tokens. To opt into a 384K window (prompt
+plus output), run `m3tis serve qwen4-35b-a3b --kv-tier q4 --max-ctx 393216`.
+The [base model](https://huggingface.co/Qwen/Qwen4-35B-A3B#model-overview)
+supports 1,048,576 positions natively; this is an engine limit, not RoPE
+scaling. Above 256K the checkpoint must declare sufficient
+`text_config.max_position_embeddings`. Flash-Next remains capped at 256K.
+
+Going from 256K to 384K adds 1,200 MiB for the ten trunk layers' Q4 cold
+KV and sparse index planes alone. Allow extra VRAM for scratch and the
+drafter, and host RAM for prefix snapshots. Capacity does not guarantee
+recall or that a given adapter, KV tier or batch fits.
+
 #### Ornith-1.5-35B-A3B & Ornith-1.5-122B (`qwen3_5_moe`)
 | Workload | Configuration | Throughput | Verification |
 | --- | --- | --- | --- |

@@ -226,7 +226,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         default_thinking: true,
         supports_vision: true,
         max_output_tokens: 16_384,
-        max_ctx_ceiling: Some(m3tis_models::qwen4_exp::MAX_CONTEXT),
+        max_ctx_ceiling: Some(m3tis_models::qwen4_exp::QWEN4_MOE_MAX_CONTEXT),
         pack_build_bytes: 0,
     },
     CatalogEntry {
