@@ -611,6 +611,109 @@ fn radix_select_matches_sorts_one_to_eight_rows() {
     }
 }
 
+#[test]
+fn streaming_is_limited_to_supported_graphs() {
+    for rows in 1..=8 {
+        for blocks in [8193, 16384, 32768, 65536, 98304] {
+            assert!(stream_index(blocks, rows, 1, true));
+        }
+        assert!(!stream_index(8192, rows, 1, true));
+        assert!(!stream_index(98305, rows, 1, true));
+        assert!(!stream_index(98304, rows, 1, false));
+        assert!(!stream_index(98304, rows, 0, true));
+    }
+    assert!(!stream_index(98304, 0, 1, true));
+    assert!(!stream_index(98304, 9, 1, true));
+}
+
+#[test]
+#[ignore = "requires physical graph replay on CUDA"]
+fn streaming_all_scores_and_ids_match_sort_and_cpu() -> Result<()> {
+    let ctx = CudaContext::new(0)?;
+    let s = ctx.stream()?;
+    let op = Qwen4ExpOps::load(&ctx)?;
+    let ctrl = ctx.alloc_device(4)?;
+    const MAX: usize = 98304;
+    let mut k = vec![0u16; MAX * 128];
+    for (i, block) in k.chunks_exact_mut(128).enumerate() {
+        block[0] = 0x3800 + (i % 17) as u16;
+        block[1] = 0x3800 + (i / 128) as u16;
+        block[2] = 0x3800 + u16::from(i % 257 == 0);
+        for j in 4..128 {
+            block[j] = half_data((i % 997) * 128 + j);
+        }
+    }
+    let keys = upload(&ctx, &s, &k);
+    let mut q = [0u16; 8 * 512];
+    for r in 0..8 {
+        // Row zero ties all 98304 keys. Row one favors IDs well above 65535.
+        if r == 4 {
+            for j in 4..128 {
+                q[r * 512 + j] = half_data(j + 5);
+            }
+        } else {
+            q[r * 512 + [3, 1, 0, 2, 3, 0, 1, 2][r]] = 0x3c00;
+        }
+    }
+    let queries = upload(&ctx, &s, &q);
+    for rows in 1..=8 {
+        for capacity in [MAX, 32769, 8193] {
+            let scores = ctx.alloc_device(rows * capacity * 4)?;
+            let ids = ctx.alloc_device(rows * 512 * 4)?;
+            let capture = |radix| -> Result<_> {
+                s.begin_capture()?;
+                op.index_select_with(
+                    &s,
+                    queries.ptr(),
+                    keys.ptr(),
+                    scores.ptr(),
+                    ids.ptr(),
+                    capacity * 4 - rows,
+                    rows,
+                    ctrl.ptr(),
+                    radix,
+                )?;
+                s.end_capture_instantiate()
+            };
+            let reference = capture(false)?;
+            let stream = capture(true)?;
+            let run = |graph: &crate::CudaGraphExec, poison| -> Result<_> {
+                s.memset_d32_async(scores.ptr(), 0x7fc0_0000, rows * capacity)?;
+                s.memset_d32_async(ids.ptr(), poison, rows * 512)?;
+                graph.launch(&s)?;
+                Ok((read::<u32>(&s, &scores), read::<i32>(&s, &ids)))
+            };
+            // Move backwards as well as forwards: a partial verify commit can
+            // replay the same graph with a lower position and stale score tail.
+            for end in [capacity * 4, 2047, 2048, 2052, 8195, 8196, 16387, 16388,
+                        32771, 32772, 32775, 65536, 131072, 262144, 262148, 32769] {
+                if end > capacity * 4 {
+                    continue;
+                }
+                s.memset_d32_async(ctrl.ptr(), (end - rows) as u32, 1)?;
+                let (bits, got) = run(&stream, 0xaaaaaaaa)?;
+                let (old, want) = run(&reference, 0x55555555)?;
+                assert!(old == bits && got == want, "rows={rows} cap={capacity} end={end}");
+                for r in 0..rows {
+                    let n = (end - rows + r + 1) / 4;
+                    let row = &bits[r * capacity..(r + 1) * capacity];
+                    assert!(row[..n].iter().all(|&x| f32::from_bits(x).is_finite()));
+                    assert!(row[n..].iter().all(|&x| x == 0x7fc0_0000));
+                    let mut rank: Vec<i32> = (0..n as i32).collect();
+                    if n > 512 {
+                        rank.select_nth_unstable_by_key(512, |&i| (std::cmp::Reverse(row[i as usize]), i));
+                        rank.truncate(512);
+                        rank.sort_unstable();
+                    }
+                    rank.resize(512, -1);
+                    assert_eq!(&got[r * 512..(r + 1) * 512], rank, "rows={rows} r={r} end={end}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Eight-row select, sorts against radix, at the 6K, 12K, 24K and 32K contexts.
 #[test]
 #[ignore = "GPU microbenchmark of the index select"]

@@ -28,6 +28,12 @@ pub fn multi_row_radix() -> bool {
     *ON.get_or_init(|| std::env::var("M3TIS_QWEN4_INDEX_RADIX_ROWS").map_or(true, |v| v != "0"))
 }
 
+// Bound the specialization by tested score strides, not a model context limit.
+// A single graph per width covers every live position up to the captured stride.
+fn stream_index(blocks: usize, rows: usize, control: CuDevicePtr, radix: bool) -> bool {
+    radix && control != 0 && (1..=8).contains(&rows) && (8193..=98_304).contains(&blocks)
+}
+
 pub struct Qwen4ExpOps {
     _module: CudaModule,
     d: usize,
@@ -84,6 +90,8 @@ pub struct Qwen4ExpOps {
     index_pool_batched: CudaFunction,
     index_pool_rows_tab: CudaFunction,
     index_scores: CudaFunction,
+    index_scores_live: CudaFunction,
+    index_stream: CudaFunction,
     index_select: CudaFunction,
     compact_index: [CudaFunction; 3],
     one_row_index: [CudaFunction; 4],
@@ -208,6 +216,8 @@ impl Qwen4ExpOps {
             index_pool_batched: m.function("q4_index_pool_batched")?,
             index_pool_rows_tab: m.function("q4_index_pool_rows_tab")?,
             index_scores: m.function("q4_index_scores")?,
+            index_scores_live: m.function("q4_index_scores_live")?,
+            index_stream: m.function("q4_index_stream")?,
             index_select: m.function("q4_index_select")?,
             compact_index: [m.function("q4_index_1024")?, m.function("q4_index_2048")?,
                             m.function("q4_index_4096")?],
@@ -566,6 +576,7 @@ impl Qwen4ExpOps {
             return Ok(());
         }
         let blocks = (position + rows) / 4;
+        let streaming = stream_index(blocks, rows, control, radix);
         let mut stride = blocks as i32;
         let mut pos = position as i32;
         let mut args = [
@@ -577,9 +588,15 @@ impl Qwen4ExpOps {
             (&raw mut control).cast(),
         ];
         if blocks > 0 {
+            let grid = blocks.div_ceil(8) as u32;
+            let (score, grid) = if streaming {
+                (&self.index_scores_live, grid.min(512))
+            } else {
+                (&self.index_scores, grid)
+            };
             unsafe {
-                self.index_scores.launch(
-                    (blocks.div_ceil(8) as u32, rows as u32, 1),
+                score.launch(
+                    (grid, rows as u32, 1),
                     (32, 8, 1),
                     0,
                     stream,
@@ -595,6 +612,7 @@ impl Qwen4ExpOps {
             (&raw mut control).cast(),
         ];
         let (kernel, threads) = match blocks {
+            _ if streaming => (&self.index_stream, 1024),
             513..=1024 if radix => (&self.one_row_index[0], 512),
             1025..=2048 if radix => (&self.one_row_index[1], 512),
             2049..=4096 if radix => (&self.one_row_index[2], 1024),
