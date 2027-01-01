@@ -1,7 +1,7 @@
 //! Tiered EXL3 expert execution for Inkling-2.
 
 use crate::engine::LoadOptions;
-use crate::glm53::{ForwardOpts, read_mem_available_gib};
+use crate::glm53::{ForwardOpts, HOST_RESERVE_GIB, read_mem_available_gib};
 use crate::inkling2::Inkling2Config;
 use crate::pack_identity::{INDEX, check_meta_for_layout, check_sample, check_shards};
 use m3tis_cache::scales::{Exl3HostScales, Exl3ScaleBank, NUM_SCALES, PF_SCALE_SLOTS};
@@ -102,9 +102,12 @@ impl Inkling2Exl3Moe {
             opts.ram_gib
         } else {
             read_mem_available_gib().map_or(0.0, |available| {
-                (available - 16.2).max(0.0)
+                (available - HOST_RESERVE_GIB).max(0.0)
             })
         };
+        // The bounded pool refuses less than its staging slots and one slot of each class.
+        let expert_bytes: usize = pack.max_strides.iter().sum();
+        let ram_gib = ram_gib.max(((PF_STAGE_SLOTS + 2) * expert_bytes + 4096) as f64 / GIB);
         let pool = TieredExpertPool::open_bounded(
             ctx,
             pack_path,

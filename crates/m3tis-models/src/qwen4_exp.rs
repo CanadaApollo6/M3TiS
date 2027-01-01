@@ -493,9 +493,11 @@ pub(crate) fn preflight_cpu(
     Ok(())
 }
 
+/// Host RAM left to the embed, scale bank, host-side streamer and desktop.
+pub const HOST_RESERVE_GIB: f64 = 10.;
+
 pub fn default_ram_gib() -> f64 {
-    // The embed, scale bank, host-side streamer and desktop share MemAvailable.
-    crate::glm53::read_mem_available_gib().map_or(2., |free| (free - 10.).clamp(2., MAX_AUTO_RAM_GIB))
+    crate::glm53::read_mem_available_gib().map_or(2., |free| (free - HOST_RESERVE_GIB).clamp(2., MAX_AUTO_RAM_GIB))
 }
 
 pub struct Qwen4ExpConfig {
