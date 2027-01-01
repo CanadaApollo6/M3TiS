@@ -33,6 +33,7 @@ pub struct Mistral5Ops {
     mxfp4_pf_w1_act: CudaFunction,
     mxfp4_pf_w2: CudaFunction,
     mxfp4_pf_w2_reap: CudaFunction,
+    reap_sum_sq: CudaFunction,
     moe_scatter_reduce: CudaFunction,
     gdp_conv1d_silu: CudaFunction,
     gdp_recurrence: CudaFunction,
@@ -82,6 +83,7 @@ impl Mistral5Ops {
             mxfp4_pf_w1_act: module.function("m3tis_m5_mxfp4_pf_w1_act")?,
             mxfp4_pf_w2: module.function("m3tis_m5_mxfp4_pf_w2")?,
             mxfp4_pf_w2_reap: module.function("m3tis_m5_mxfp4_pf_w2_reap")?,
+            reap_sum_sq: module.function("m3tis_m5_reap_sum_sq")?,
             moe_scatter_reduce: module.function("m3tis_m5_moe_scatter_reduce")?,
             gdp_conv1d_silu: module.function("m3tis_m5_gdp_conv1d_silu")?,
             gdp_recurrence: module.function("m3tis_m5_gdp_recurrence")?,
@@ -830,8 +832,8 @@ impl Mistral5Ops {
                 && cold_stride % 4 == 0,
             "mxfp4_pf_w1_act requires 16-byte x and 4-byte weight alignment"
         );
-        let mut t_i = t_count as i32;
-        let mut r_i = routes as i32;
+        let mut t_i = i32::try_from(t_count).expect("Mistral 5 token count exceeds i32");
+        let mut r_i = i32::try_from(routes).expect("Mistral 5 route count exceeds i32");
         let mut hn_i = max_half_n as i32;
         let mut k_i = k as i32;
         let mut cap_i = capacity as i32;
@@ -896,7 +898,7 @@ impl Mistral5Ops {
             mid % 16 == 0 && w2 % 4 == 0 && hot_stride % 4 == 0 && cold_stride % 4 == 0,
             "mxfp4_pf_w2 requires 16-byte mid and 4-byte weight alignment"
         );
-        let mut r_i = routes as i32;
+        let mut r_i = i32::try_from(routes).expect("Mistral 5 route count exceeds i32");
         let mut n_i = n as i32;
         let mut k_i = max_k as i32;
         let mut cap_i = capacity as i32;
@@ -941,7 +943,8 @@ impl Mistral5Ops {
     }
 
     /// REAP calibration variant of [`Self::mxfp4_pf_w2`]: accumulates unweighted FP32
-    /// `||f_e(t)||_2^2` into `reap_sq` (`[routes]` f32, pre-zeroed) and order-preserving
+    /// `||f_e(t)||_2^2` into `reap_sq` (`[routes]` f32) via `partials` (`[routes, n/16]` f32)
+    /// in deterministic column order, and order-preserving
     /// `max_d f_e(t)_d` into `reap_max_ord` (`[routes]` u32, pre-zeroed) before gate weighting.
     #[allow(clippy::too_many_arguments)]
     pub fn mxfp4_pf_w2_reap(
@@ -957,6 +960,7 @@ impl Mistral5Ops {
         mut out_sorted: CuDevicePtr,
         mut reap_sq: CuDevicePtr,
         mut reap_max_ord: CuDevicePtr,
+        mut partials: CuDevicePtr,
         routes: usize,
         max_groups: usize,
         n: usize,
@@ -973,6 +977,7 @@ impl Mistral5Ops {
         assert!(
             mid % 16 == 0
                 && w2 % 4 == 0
+                && partials != 0 && partials % 4 == 0
                 && reap_sq != 0
                 && reap_max_ord != 0
                 && reap_sq % 4 == 0
@@ -981,7 +986,7 @@ impl Mistral5Ops {
                 && cold_stride % 4 == 0,
             "mxfp4_pf_w2_reap requires aligned mid/w2/reap/stride pointers"
         );
-        let mut r_i = routes as i32;
+        let mut r_i = i32::try_from(routes).expect("Mistral 5 route count exceeds i32");
         let mut n_i = n as i32;
         let mut k_i = max_k as i32;
         let mut cap_i = capacity as i32;
@@ -995,7 +1000,7 @@ impl Mistral5Ops {
             &mut active as *mut _ as *mut c_void,
             &mut weights as *mut _ as *mut c_void,
             &mut out_sorted as *mut _ as *mut c_void,
-            &mut reap_sq as *mut _ as *mut c_void,
+            &mut partials as *mut _ as *mut c_void,
             &mut reap_max_ord as *mut _ as *mut c_void,
             &mut r_i as *mut _ as *mut c_void,
             &mut n_i as *mut _ as *mut c_void,
@@ -1012,6 +1017,20 @@ impl Mistral5Ops {
                 0,
                 s,
                 &mut args,
+            )?;
+            let mut tiles = n_i / 16;
+            let mut sum_args = [
+                &mut partials as *mut _ as *mut c_void,
+                &mut reap_sq as *mut _ as *mut c_void,
+                &mut r_i as *mut _ as *mut c_void,
+                &mut tiles as *mut _ as *mut c_void,
+            ];
+            self.reap_sum_sq.launch(
+                (routes.div_ceil(128) as u32, 1, 1),
+                (128, 1, 1),
+                0,
+                s,
+                &mut sum_args,
             )
         }
     }
@@ -1030,7 +1049,7 @@ impl Mistral5Ops {
         if t_count == 0 {
             return Ok(());
         }
-        let mut t_i = t_count as i32;
+        let mut t_i = i32::try_from(t_count).expect("Mistral 5 token count exceeds i32");
         let mut n_i = n as i32;
         let mut tk_i = topk as i32;
         let mut args: [*mut c_void; 6] = [
@@ -2980,6 +2999,7 @@ mod tests {
         let d_out_ref = ctx.alloc_device(routes * latent * 2).unwrap();
         let d_out_reap = ctx.alloc_device(routes * latent * 2).unwrap();
         let d_sq = ctx.alloc_device(routes * 4).unwrap();
+        let d_partials = ctx.alloc_device(routes * (latent / 16) * 4).unwrap();
         let d_ord = ctx.alloc_device(routes * 4).unwrap();
 
         copy_slice_htod(&d_mid, &mid, &s).unwrap();
@@ -2999,7 +3019,7 @@ mod tests {
         .unwrap();
         ops.mxfp4_pf_w2_reap(
             &s, d_mid.ptr(), d_w2.ptr(), d_slots.ptr(), d_hns.ptr(), d_off.ptr(), d_act.ptr(),
-            d_wts.ptr(), d_out_reap.ptr(), d_sq.ptr(), d_ord.ptr(), routes, 2, latent, max_k, cap,
+            d_wts.ptr(), d_out_reap.ptr(), d_sq.ptr(), d_ord.ptr(), d_partials.ptr(), routes, 2, latent, max_k, cap,
             hot_slots, w2_hot, w2_cold,
         )
         .unwrap();

@@ -542,6 +542,30 @@ pub struct SharedPrefixBatchResult {
     pub wave_count: usize,
 }
 
+pub(crate) fn calibrate_reap_serial(
+    engine: &mut (impl InferenceEngine + ?Sized),
+    episodes: &[&[i32]],
+    on_batch: &mut dyn FnMut(usize, usize, f64),
+) -> Result<(), Box<dyn Error>> {
+    for &prompt_tokens in episodes {
+        let req = GenerateRequest {
+            prompt_tokens,
+            max_tokens: 0,
+            max_drafts: 0,
+            conf_threshold: 0.0,
+            temperature: 0.0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 1,
+            fwd_opts: ForwardOpts::default(),
+            vision_spans: &[],
+        };
+        let res = engine.generate_stream(&req, &mut |_| false)?;
+        on_batch(1, prompt_tokens.len(), res.prefill_secs);
+    }
+    Ok(())
+}
+
 /// Common runtime boundary implemented by every M3TiS model backend.
 ///
 /// Each implementation owns both its model weights and its mutable sequence/KV state so
@@ -595,6 +619,16 @@ pub trait InferenceEngine {
             self.arch().as_str()
         )
         .into())
+    }
+    /// Prefill independent episodes in order after enabling REAP. None selects automatic
+    /// batching, zero forces serial prefill. Report (episodes, tokens, seconds) per batch.
+    fn calibrate_reap_episodes(
+        &mut self,
+        episodes: &[&[i32]],
+        _macro_batch_tokens: Option<usize>,
+        on_batch: &mut dyn FnMut(usize, usize, f64),
+    ) -> Result<(), Box<dyn Error>> {
+        calibrate_reap_serial(self, episodes, on_batch)
     }
     /// Capture per-layer latent inputs and routing decisions during prefill.
     fn set_reap_trace_dir(&mut self, dir: Option<&Path>) -> Result<(), Box<dyn Error>> {

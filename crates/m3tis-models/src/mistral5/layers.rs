@@ -218,8 +218,63 @@ impl RouteIo {
     }
 }
 
-/// Ephemeral GPU staging buffers allocated only for the duration of a layer-major prefill
-/// (`tokens.len() > chunk_rows && prefill_batch > chunk_rows`) and dropped before decode starts.
+const VRAM_RESERVE: usize = 256 << 20;
+
+impl Mistral5Config {
+    fn layer_major_bytes_per_token(&self, reap: bool) -> usize {
+        let lat = self.expert_latent_dim;
+        // Latent in/out, sorted outputs + route maps, worst-case single-expert mid.
+        // REAP also needs two stats and one partial sum per 16 output columns per route.
+        let stats = if reap { 8 + 4 * (lat / 16) } else { 0 };
+        4 * lat + self.num_experts_per_tok * (2 * lat + 12 + stats) + 2 * self.expert_hidden_dim
+    }
+
+    /// Leave room for calibration before the automatic expert cache claims free VRAM.
+    pub fn reap_headroom_gib(&self, tokens: usize) -> f64 {
+        let bytes = tokens.saturating_mul(self.layer_major_bytes_per_token(true));
+        (bytes.saturating_add(2 * VRAM_RESERVE) as f64 / super::GIB).min(7.0)
+    }
+
+    fn reap_host_cap(&self, available_gib: f64) -> usize {
+        // Wide streams, trace latent copy, tags/weights, plan and per-expert route vectors.
+        let per_token = 2 * (self.num_residuals * self.dim + self.expert_latent_dim)
+            + 40 * self.num_experts_per_tok;
+        let budget = ((available_gib / 4.0).min(6.0) * super::GIB) as usize;
+        budget / per_token
+    }
+}
+
+// Preserve tile boundaries whenever an ordinary prompt needs several passes.
+fn prefill_window(tokens: usize, limit: usize, tile: usize) -> usize {
+    if tokens <= limit { tokens } else { limit / tile * tile }
+}
+
+fn reap_batch_len(episodes: &[&[i32]], cap: usize, chunk_rows: usize) -> usize {
+    if cap <= chunk_rows {
+        return 1;
+    }
+    let mut left = cap;
+    for (i, ep) in episodes.iter().enumerate() {
+        if ep.len() > left {
+            return i.max(1);
+        }
+        left -= ep.len();
+    }
+    episodes.len()
+}
+
+#[test]
+fn reap_macro_batch_packing() {
+    let eps = [&[1; 10][..], &[2; 3], &[3; 5], &[4; 1]];
+    assert_eq!(reap_batch_len(&eps, 0, 4), 1);
+    assert_eq!(reap_batch_len(&eps, 8, 4), 1);
+    assert_eq!(reap_batch_len(&eps[1..], 8, 4), 2);
+    assert_eq!(reap_batch_len(&eps, 18, 4), 3);
+    assert_eq!(reap_batch_len(&eps, usize::MAX, 4), 4);
+    assert_eq!(reap_batch_len(&eps[1..], 9, 9), 1);
+}
+
+/// Temporary device storage for one layer-major traversal.
 struct LayerMajorBufs {
     batch_cap: usize,
     latent_in: DeviceBuf,
@@ -232,37 +287,22 @@ struct LayerMajorBufs {
 }
 
 impl LayerMajorBufs {
-    /// Reserve at least 256 MiB of free VRAM beyond the temporary batch + worst-case single-expert
-    /// overflow `mid` buffer, shrinking `batch_cap` if needed (returns `None` when `<= chunk_rows`).
-    fn alloc_for_vram(
-        ctx: &Arc<CudaContext>,
-        tokens_len: usize,
-        prefill_batch: usize,
-        chunk_rows: usize,
-        lat: usize,
-        topk: usize,
-        exp_h: usize,
-    ) -> Result<Option<Self>> {
-        if tokens_len <= chunk_rows || prefill_batch <= chunk_rows {
-            return Ok(None);
-        }
-        let (free_vram, _) = ctx.mem_info()?;
-        let reserve = 256usize << 20;
-        let per_tok = 2 * lat * 2 + topk * (lat * 2 + 12) + exp_h * 2;
-        let max_by_vram = free_vram.saturating_sub(reserve) / per_tok.max(1);
-        let cap_limit = prefill_batch.min(max_by_vram);
-        // If the entire prompt fits in one batch, run it unsplit; otherwise round non-final
-        // batches down to whole `chunk_rows` tiles to preserve exact trunk tile boundaries.
-        let batch_cap = if tokens_len <= cap_limit {
-            tokens_len
-        } else {
-            (cap_limit / chunk_rows) * chunk_rows
-        };
-        if batch_cap <= chunk_rows {
-            return Ok(None);
-        }
+    fn vram_cap(engine: &Mistral5Engine) -> Result<usize> {
+        let (free, _) = engine.ctx.mem_info()?;
+        let cfg = &engine.cfg;
+        let per_tok = cfg.layer_major_bytes_per_token(engine.reap_profile.is_some());
+        let max_routes = (i32::MAX as usize)
+            .checked_div(cfg.num_experts_per_tok)
+            .ok_or("Mistral 5 requires at least one route per token")?;
+        Ok((free.saturating_sub(VRAM_RESERVE) / per_tok).min(max_routes))
+    }
+
+    fn alloc_for_vram(engine: &Mistral5Engine, batch_cap: usize) -> Result<Self> {
+        let ctx = &engine.ctx;
+        let lat = engine.cfg.expert_latent_dim;
+        let topk = engine.cfg.num_experts_per_tok;
         let routes = batch_cap * topk;
-        Ok(Some(Self {
+        Ok(Self {
             batch_cap,
             latent_in: ctx.alloc_device(batch_cap * lat * 2)?,
             latent_out: ctx.alloc_device(batch_cap * lat * 2)?,
@@ -271,7 +311,7 @@ impl LayerMajorBufs {
             expert_weights: ctx.alloc_device(routes * 4)?,
             expert_inverse: ctx.alloc_device(routes * 4)?,
             overflow_mid: None,
-        }))
+        })
     }
 }
 
@@ -364,15 +404,10 @@ impl Mistral5Engine {
         let has_mtp = self.weights.mtp.is_some() && self.state.mtp.is_some();
         let trace_layers = std::env::var("M3TIS_MISTRAL5_TRACE_LAYERS").as_deref() == Ok("1");
         if !trace_layers && tokens.len() > chunk && self.prefill_batch > chunk {
-            if let Some(mut lm_bufs) = LayerMajorBufs::alloc_for_vram(
-                &self.ctx,
-                tokens.len(),
-                self.prefill_batch,
-                chunk,
-                self.cfg.expert_latent_dim,
-                self.cfg.num_experts_per_tok,
-                self.cfg.expert_hidden_dim,
-            )? {
+            let cap = self.prefill_batch.min(LayerMajorBufs::vram_cap(self)?);
+            let window = prefill_window(tokens.len(), cap, chunk);
+            if window > chunk {
+                let mut lm_bufs = LayerMajorBufs::alloc_for_vram(self, window)?;
                 let d = self.cfg.dim;
                 let ns = self.cfg.num_residuals;
                 let mut streams_host = vec![0u16; lm_bufs.batch_cap * ns * d];
@@ -393,27 +428,16 @@ impl Mistral5Engine {
                             has_mtp,
                         )?;
                     } else {
-                        #[cfg(test)]
-                        {
-                            self.layer_major_batches += 1;
-                        }
-                        self.pool.pf_begin(&self.stream)?;
                         let h_slice = h_final_host.as_deref_mut().map(|v| &mut v[..b * d]);
-                        let run = self.run_trunk_layer_major_batch(
-                            slice,
+                        self.run_layer_major(
+                            &[slice],
                             start_pos,
                             vision_spans,
                             is_last_batch,
                             &mut streams_host[..b * ns * d],
                             h_slice,
                             &mut lm_bufs,
-                        );
-                        if run.is_err() {
-                            let _ = self.pool.pf_reap_nvme_wave();
-                        }
-                        let drained = self.pool.pf_end();
-                        run?;
-                        drained?;
+                        )?;
 
                         if let Some(h_host) = h_final_host.as_deref() {
                             let h_batch = &h_host[..b * d];
@@ -1265,13 +1289,81 @@ impl Mistral5Engine {
         Ok(())
     }
 
-    /// Layer-major prefill for a batch of `b > chunk_rows` tokens: dense mixers & FFNs run in
+    pub(super) fn calibrate_reap_batches(
+        &mut self,
+        mut episodes: &[&[i32]],
+        limit: Option<usize>,
+        on_batch: &mut dyn FnMut(usize, usize, f64),
+    ) -> Result<()> {
+        self.fwd_opts = Default::default();
+        self.state.reset(&self.stream)?;
+        while !episodes.is_empty() {
+            // Release the previous batch's route buffers before sampling free memory.
+            self.reap_bufs = None;
+            let available = crate::glm53::read_mem_available_gib().unwrap_or(0.0);
+            let host = self.cfg.reap_host_cap(available);
+            let vram = LayerMajorBufs::vram_cap(self)?;
+            let cap = host.min(vram).min(limit.unwrap_or(usize::MAX));
+            let count = reap_batch_len(episodes, cap, self.chunk_rows);
+            let (batch, rest) = episodes.split_at(count);
+            let rows = batch.iter().map(|ep| ep.len()).sum::<usize>();
+            if count == 1 {
+                eprintln!("[mistral5] serial REAP episode ({rows} tokens, batch_cap={cap}, tile={}, host={host}, vram={vram})", self.chunk_rows);
+                crate::engine::calibrate_reap_serial(self, batch, on_batch)?;
+                self.state.reset(&self.stream)?;
+            } else {
+                eprintln!("[mistral5] REAP macro-batch batch_cap={cap} (host={host}, vram={vram})");
+                let start = std::time::Instant::now();
+                let mut bufs = LayerMajorBufs::alloc_for_vram(self, rows)?;
+                let mut streams = vec![0u16; rows * self.cfg.num_residuals * self.cfg.dim];
+                let run = self.run_layer_major(batch, 0, &[], false, &mut streams, None, &mut bufs);
+                let reset = self.state.reset(&self.stream);
+                let sync = self.stream.synchronize();
+                run?;
+                reset?;
+                sync?;
+                on_batch(count, rows, start.elapsed().as_secs_f64());
+            }
+            episodes = rest;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer_major(
+        &mut self,
+        episodes: &[&[i32]],
+        start_pos: usize,
+        vision_spans: &[VisionEmbedSpan<'_>],
+        compute_logits: bool,
+        streams_host: &mut [u16],
+        h_final_host: Option<&mut [u16]>,
+        bufs: &mut LayerMajorBufs,
+    ) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.layer_major_batches += 1;
+        }
+        self.pool.pf_begin(&self.stream)?;
+        let run = self.run_trunk_layer_major_batch(
+            episodes, start_pos, vision_spans, compute_logits, streams_host, h_final_host, bufs,
+        );
+        if run.is_err() {
+            let _ = self.pool.pf_reap_nvme_wave();
+        }
+        let drained = self.pool.pf_end();
+        run?;
+        drained?;
+        Ok(())
+    }
+
+    /// Layer-major prefill for a batch of `b` tokens: dense mixers & FFNs run in
     /// `chunk_rows`-sized tiles over `streams_host`, while every MoE layer executes ONE single
     /// wave pass across all `b` tokens so each missed RAM/NVMe/HDD expert is read once per batch.
     #[allow(clippy::too_many_arguments)]
     fn run_trunk_layer_major_batch(
         &mut self,
-        tokens: &[i32],
+        episodes: &[&[i32]],
         start_pos: usize,
         vision_spans: &[VisionEmbedSpan<'_>],
         compute_logits: bool,
@@ -1279,7 +1371,7 @@ impl Mistral5Engine {
         mut h_final_host: Option<&mut [u16]>,
         bufs: &mut LayerMajorBufs,
     ) -> Result<()> {
-        let b = tokens.len();
+        let b = episodes.iter().map(|ep| ep.len()).sum::<usize>();
         let tile = self.chunk_rows;
         let d = self.cfg.dim;
         let ns = self.cfg.num_residuals;
@@ -1288,13 +1380,32 @@ impl Mistral5Engine {
         let topk = self.cfg.num_experts_per_tok;
         let num_experts = self.cfg.num_experts;
 
+        // Keep dense tile shapes identical to serial prefill. Only the host streams and
+        // MoE routes use the global row offset. Mixer positions restart for each episode.
+        let tiles = || {
+            episodes.iter().flat_map(|ep| ep.chunks(tile).enumerate()).scan(
+                0usize,
+                |offset, (i, tokens)| {
+                    let row = *offset;
+                    *offset += tokens.len();
+                    Some((row, start_pos + i * tile, tokens))
+                },
+            )
+        };
+        let mut frames = Vec::new();
+        if self.reap_traces.is_some() {
+            for ep in episodes {
+                let window = prefill_window(ep.len(), self.prefill_batch, tile);
+                frames.extend(ep.chunks(window).map(<[i32]>::len));
+            }
+        }
+
         // 1. Initialize wide residual streams across tiles -> `streams_host`
-        let mut t0 = 0usize;
-        while t0 < b {
-            let n = tile.min(b - t0);
+        for (t0, pos, tokens) in tiles() {
+            let n = tokens.len();
             self.upload_embeddings(
-                &tokens[t0..t0 + n],
-                start_pos + t0,
+                tokens,
+                pos,
                 vision_spans,
                 self.scratch.x_attn.ptr(),
             )?;
@@ -1314,7 +1425,6 @@ impl Mistral5Engine {
                 )?;
             }
             self.stream.synchronize()?;
-            t0 += n;
         }
 
         // 2. Layer-major block loop
@@ -1329,52 +1439,14 @@ impl Mistral5Engine {
             let is_dense =
                 matches!(self.weights.blocks[block_idx].ffn, BlockFfnWeights::Dense { .. });
 
-            if !is_moe {
-                let mut t0 = 0usize;
-                while t0 < b {
-                    let n = tile.min(b - t0);
-                    let tile_start = start_pos + t0;
-                    let tile_end = tile_start + n;
-                    pos_vals.clear();
-                    pos_vals.extend((tile_start..tile_end).map(|p| p as i32));
-                    upload_slice(&self.stream, &self.scratch.positions, &pos_vals)?;
-                    let s_slice = &mut streams_host[t0 * ns * d..(t0 + n) * ns * d];
-                    unsafe {
-                        self.stream.htod_async(
-                            self.scratch.streams.ptr(),
-                            s_slice.as_ptr() as *const u8,
-                            n * ns * d * 2,
-                        )?;
-                    }
-                    let dsa_cap = if is_dsa && tile_end > self.cfg.dsa_topk {
-                        tile_end.min(self.state.max_ctx)
-                    } else {
-                        0
-                    };
-                    if is_dense {
-                        self.run_dense_block(block_idx, n, false, dsa_cap, false, tile_start)?;
-                    } else {
-                        self.run_mixer_only_block(block_idx, n, false, dsa_cap, false, tile_start)?;
-                    }
-                    unsafe {
-                        self.stream.dtoh_async(
-                            s_slice.as_mut_ptr() as *mut u8,
-                            self.scratch.streams.ptr(),
-                            n * ns * d * 2,
-                        )?;
-                    }
-                    self.stream.synchronize()?;
-                    t0 += n;
-                }
-                continue;
-            }
-
-            // MoE Phase 1: per-tile shortcut router + down_proj -> `bufs.latent_in`, mixer -> updated `streams_host`
+            // Phase 1 runs the mixer and, on MoE blocks, routes and projects each tile.
             let mut pack_layer = 0usize;
-            let mut t0 = 0usize;
-            while t0 < b {
-                let n = tile.min(b - t0);
-                let tile_start = start_pos + t0;
+            for (t0, tile_start, tokens) in tiles() {
+                let n = tokens.len();
+                if tile_start == 0 && t0 != 0 && let MixerKind::Gdp { gdp_idx } = spec.mixer {
+                    self.state.zero_gdp_layer(&self.stream, gdp_idx)?;
+                }
+                // DSA overwrites both caches at these positions before reading 0..=pos.
                 let tile_end = tile_start + n;
                 pos_vals.clear();
                 pos_vals.extend((tile_start..tile_end).map(|p| p as i32));
@@ -1392,7 +1464,11 @@ impl Mistral5Engine {
                 } else {
                     0
                 };
-                {
+                if is_dense {
+                    self.run_dense_block(block_idx, n, false, dsa_cap, false, tile_start)?;
+                } else if !is_moe {
+                    self.run_mixer_only_block(block_idx, n, false, dsa_cap, false, tile_start)?;
+                } else {
                     let cfg = &self.cfg;
                     let ops = &self.ops;
                     let linear = &self.linear;
@@ -1495,19 +1571,24 @@ impl Mistral5Engine {
                         self.scratch.streams.ptr(),
                         n * ns * d * 2,
                     )?;
-                    self.stream.dtoh_async(
-                        batch_tags[t0 * topk..t0 * topk + routes_t].as_mut_ptr() as *mut u8,
-                        self.scratch.router_ids.ptr(),
-                        routes_t * 4,
-                    )?;
-                    self.stream.dtoh_async(
-                        batch_weights[t0 * topk..t0 * topk + routes_t].as_mut_ptr() as *mut u8,
-                        self.scratch.router_weights.ptr(),
-                        routes_t * 4,
-                    )?;
+                    if is_moe {
+                        self.stream.dtoh_async(
+                            batch_tags[t0 * topk..t0 * topk + routes_t].as_mut_ptr() as *mut u8,
+                            self.scratch.router_ids.ptr(),
+                            routes_t * 4,
+                        )?;
+                        self.stream.dtoh_async(
+                            batch_weights[t0 * topk..t0 * topk + routes_t].as_mut_ptr() as *mut u8,
+                            self.scratch.router_weights.ptr(),
+                            routes_t * 4,
+                        )?;
+                    }
                 }
                 self.stream.synchronize()?;
-                t0 += n;
+            }
+
+            if !is_moe {
+                continue;
             }
 
             // MoE Phase 2: single layer-major expert wave pass over all `b` tokens
@@ -1532,6 +1613,7 @@ impl Mistral5Engine {
                 &batch_tags,
                 &batch_weights,
                 &keys,
+                &frames,
                 bufs,
             )?;
             if self.all_experts_in_vram_plus_ram {
@@ -1539,9 +1621,8 @@ impl Mistral5Engine {
             }
 
             // MoE Phase 3: per-tile shared_mlp + routed_norm -> up_proj -> wide_write(y + shared)
-            let mut t0 = 0usize;
-            while t0 < b {
-                let n = tile.min(b - t0);
+            for (t0, _, tokens) in tiles() {
+                let n = tokens.len();
                 let s_slice = &mut streams_host[t0 * ns * d..(t0 + n) * ns * d];
                 unsafe {
                     self.stream.htod_async(
@@ -1636,12 +1717,15 @@ impl Mistral5Engine {
                     )?;
                 }
                 self.stream.synchronize()?;
-                t0 += n;
             }
         }
 
         if let Some(ref mut prof) = self.reap_profile {
             prof.add_tokens(b as u64);
+        }
+
+        if episodes.len() > 1 {
+            return Ok(());
         }
 
         // 3. Final wide_residual_readout + norm (`state.last_h`, optional `h_final_host` & `last_logits`)
@@ -3053,6 +3137,7 @@ impl Mistral5Engine {
             &plan,
             base,
             rows,
+            &[rows],
             tags,
             weights,
             latent_in,
@@ -3072,6 +3157,7 @@ impl Mistral5Engine {
         tags: &[i32],
         weights: &[f32],
         keys: &[usize],
+        frames: &[usize],
         bufs: &mut LayerMajorBufs,
     ) -> Result<()> {
         let topk = self.cfg.num_experts_per_tok;
@@ -3111,6 +3197,7 @@ impl Mistral5Engine {
             &plan,
             base,
             rows,
+            frames,
             tags,
             weights,
             bufs.latent_in.ptr(),
@@ -3129,6 +3216,7 @@ impl Mistral5Engine {
         plan: &PrefillPlan,
         base: usize,
         rows: usize,
+        frames: &[usize],
         tags: &[i32],
         weights: &[f32],
         latent_in: CuDevicePtr,
@@ -3156,25 +3244,39 @@ impl Mistral5Engine {
                     e.insert(std::fs::File::create_new(path)?)
                 }
             };
-            m3tis_format::reap::write_trace_frame(file, layer, lat, topk, &x, tags, weights)?;
+            let mut row = 0;
+            for &n in frames {
+                let end = row + n;
+                m3tis_format::reap::write_trace_frame(
+                    file, layer, lat, topk,
+                    &x[row * lat..end * lat],
+                    &tags[row * topk..end * topk],
+                    &weights[row * topk..end * topk],
+                )?;
+                row = end;
+            }
+            debug_assert_eq!(row, rows);
         }
 
         let n_routes = plan.tokens.len();
         let reap_active = self.reap_profile.is_some() && n_routes > 0;
         if reap_active {
             let need_bytes = n_routes * 4;
+            // All waves share the partial-sum scratch after the route norms.
+            let largest_wave = plan.waves.iter().map(|w| w.routes.len()).max().unwrap();
+            let sq_bytes = need_bytes + largest_wave * (lat / 16) * 4;
             let realloc = self
                 .reap_bufs
                 .as_ref()
-                .is_none_or(|(sq, ord)| sq.len() < need_bytes || ord.len() < need_bytes);
+                .is_none_or(|(sq, ord)| sq.len() < sq_bytes || ord.len() < need_bytes);
             if realloc {
+                self.reap_bufs = None;
                 self.reap_bufs = Some((
-                    self.ctx.alloc_device(need_bytes)?,
+                    self.ctx.alloc_device(sq_bytes)?,
                     self.ctx.alloc_device(need_bytes)?,
                 ));
             }
-            let (d_sq, d_ord) = self.reap_bufs.as_ref().unwrap();
-            self.stream.memset_d32_async(d_sq.ptr(), 0, n_routes)?;
+            let (_, d_ord) = self.reap_bufs.as_ref().unwrap();
             self.stream.memset_d32_async(d_ord.ptr(), 0, n_routes)?;
         }
 
@@ -3273,6 +3375,7 @@ impl Mistral5Engine {
                     expert_out + (r_start * lat * 2) as u64,
                     d_sq.at(r_start * 4),
                     d_ord.at(r_start * 4),
+                    d_sq.at(n_routes * 4),
                     wave_routes,
                     wave.slots.len(),
                     lat,

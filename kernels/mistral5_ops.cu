@@ -591,7 +591,7 @@ KERNEL m3tis_m5_mxfp4_w2_reduce(const bf *mid, const byte *w2, const int *slots,
         return;
     float sum = 0.0f;
     for (int j = 0; j < topk; ++j) {
-        int route = token * topk + j;
+        size_t route = size_t(token) * topk + j;
         int slot = slots[route];
         int e_k = 2 * route_half_ns[route];
         if (unsigned(slot) < unsigned(capacity) && e_k > 0 && e_k <= max_k) {
@@ -711,7 +711,7 @@ KERNEL m3tis_m5_mxfp4_reduce_route_dots(const float *route_dots, const float *we
         return;
     float sum = 0.0f;
     for (int j = 0; j < topk; ++j) {
-        int route = token * topk + j;
+        size_t route = size_t(token) * topk + j;
         sum += weights[route] * route_dots[size_t(route) * n + row];
     }
     out[size_t(token) * n + row] = bf(sum);
@@ -755,9 +755,9 @@ KERNEL m3tis_m5_mxfp4_pf_w1_act(const bf *x, const byte *w1_lo, const byte *w1_h
     const byte *s_row = hit ? (w + size_t(e_half_n) * (k >> 1) + size_t(wr) * (k >> 5)) : nullptr;
 
     int max_full_n = 2 * max_half_n;
-    for (int m = beg; m < end; m += 16) {
+    for (size_t m = beg; m < size_t(end); m += 16) {
         wmma::fill_fragment(acc, 0.0f);
-        const int tok = (m + row < end) ? tokens[m + row] : -1;
+        const int tok = (m + row < size_t(end)) ? tokens[m + row] : -1;
         const bool tok_ok = unsigned(tok) < unsigned(t_count);
         const bf *x_row = tok_ok ? (x + size_t(tok) * k) : nullptr;
         for (int kk = 0; hit && kk < k; kk += 16) {
@@ -776,8 +776,8 @@ KERNEL m3tis_m5_mxfp4_pf_w1_act(const bf *x, const byte *w1_lo, const byte *w1_h
         wmma::store_matrix_sync(y, acc, 16, wmma::mem_row_major);
         __syncwarp();
         for (int i = lane; i < 256; i += 32) {
-            int route = m + (i >> 4);
-            if (route < end) {
+            size_t route = m + (i >> 4);
+            if (route < size_t(end)) {
                 mid[size_t(route) * max_full_n + half * e_half_n + blockIdx.x * 16 + (i & 15)] =
                     hit ? clamped_relu2_bf16_val(y[i], clamp_scale) : bf(0.0f);
             }
@@ -795,7 +795,7 @@ template <bool Reap>
 static __device__ void m5_mxfp4_pf_w2_impl(const bf *mid, const byte *w2, const int *slots,
                                            const int *group_half_ns, const int *offsets,
                                            const int *active, const float *weights, bf *out_sorted,
-                                           float *reap_sq, unsigned int *reap_max_ord, int routes,
+                                           float *reap_partials, unsigned int *reap_max_ord, int routes,
                                            int n, int max_k, int capacity, int hot_slots,
                                            size_t hot_stride, size_t cold_stride) {
     int group = blockIdx.y;
@@ -823,10 +823,10 @@ static __device__ void m5_mxfp4_pf_w2_impl(const bf *mid, const byte *w2, const 
     const byte *w_row = hit ? (w + (size_t(wr) * e_k >> 1)) : nullptr;
     const byte *s_row = hit ? (w + size_t(n) * (e_k >> 1) + size_t(wr) * (e_k >> 5)) : nullptr;
 
-    for (int m = beg; m < end; m += 16) {
+    for (size_t m = beg; m < size_t(end); m += 16) {
         wmma::fill_fragment(acc, 0.0f);
-        const int r_idx = m + row;
-        const bool r_ok = (r_idx < end);
+        const size_t r_idx = m + row;
+        const bool r_ok = (r_idx < size_t(end));
         const bf *mid_row = r_ok ? (mid + size_t(r_idx) * max_k) : nullptr;
         for (int kk = 0; hit && kk < e_k; kk += 16) {
             *reinterpret_cast<uint4 *>(a + row * 16 + col_half) =
@@ -844,16 +844,16 @@ static __device__ void m5_mxfp4_pf_w2_impl(const bf *mid, const byte *w2, const 
         wmma::store_matrix_sync(y, acc, 16, wmma::mem_row_major);
         __syncwarp();
         for (int i = lane; i < 256; i += 32) {
-            int route = m + (i >> 4);
-            if (route < end) {
+            size_t route = m + (i >> 4);
+            if (route < size_t(end)) {
                 out_sorted[size_t(route) * n + blockIdx.x * 16 + (i & 15)] =
                     hit ? bf(y[i] * weights[route]) : bf(0.0f);
             }
         }
         if constexpr (Reap) {
             if (lane < 16) {
-                int route = m + lane;
-                if (route < end) {
+                size_t route = m + lane;
+                if (route < size_t(end)) {
                     float sq = 0.0f;
                     float mx = -__int_as_float(0x7f800000);
                     for (int c = 0; c < 16; ++c) {
@@ -861,7 +861,7 @@ static __device__ void m5_mxfp4_pf_w2_impl(const bf *mid, const byte *w2, const 
                         sq = fmaf(v, v, sq);
                         mx = fmaxf(mx, v);
                     }
-                    atomicAdd(reap_sq + route, sq);
+                    reap_partials[route * (n / 16) + blockIdx.x] = sq;
                     unsigned int bits = __float_as_uint(mx);
                     unsigned int ord = (bits & 0x80000000u) ? (~bits) : (bits | 0x80000000u);
                     atomicMax(reap_max_ord + route, ord);
@@ -883,13 +883,25 @@ KERNEL m3tis_m5_mxfp4_pf_w2(const bf *mid, const byte *w2, const int *slots,
 
 KERNEL m3tis_m5_mxfp4_pf_w2_reap(const bf *mid, const byte *w2, const int *slots,
                                  const int *group_half_ns, const int *offsets, const int *active,
-                                 const float *weights, bf *out_sorted, float *reap_sq,
+                                 const float *weights, bf *out_sorted, float *reap_partials,
                                  unsigned int *reap_max_ord, int routes, int n, int max_k,
                                  int capacity, int hot_slots, size_t hot_stride,
                                  size_t cold_stride) {
     m5_mxfp4_pf_w2_impl<true>(mid, w2, slots, group_half_ns, offsets, active, weights, out_sorted,
-                              reap_sq, reap_max_ord, routes, n, max_k, capacity, hot_slots,
+                              reap_partials, reap_max_ord, routes, n, max_k, capacity, hot_slots,
                               hot_stride, cold_stride);
+}
+
+// Sum column tiles in a fixed order. Floating-point atomicAdd made a route's norm
+// depend on which other experts and episodes happened to share the launch.
+KERNEL m3tis_m5_reap_sum_sq(const float *partials, float *squares, int routes, int tiles) {
+    size_t route = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (route >= size_t(routes))
+        return;
+    float sum = 0.0f;
+    for (int col = 0; col < tiles; ++col)
+        sum += partials[route * tiles + col];
+    squares[route] = sum;
 }
 
 // Scatter-reduce sorted prefill W2 outputs back to token order [T, n].
@@ -902,7 +914,7 @@ KERNEL m3tis_m5_moe_scatter_reduce(const bf *sorted_out, const int *inv_perm, bf
         return;
     float sum = 0.0f;
     for (int j = 0; j < topk; ++j) {
-        int r = inv_perm[t * topk + j];
+        int r = inv_perm[size_t(t) * topk + j];
         if (r >= 0)
             sum += float(sorted_out[size_t(r) * n + col]);
     }

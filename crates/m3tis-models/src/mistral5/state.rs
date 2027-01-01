@@ -151,10 +151,16 @@ impl Mistral5State {
         Ok(st)
     }
 
+    pub fn zero_gdp_layer(&mut self, stream: &Stream, gdp_idx: usize) -> Result<()> {
+        let g = &self.gdp_layers[gdp_idx];
+        stream.memset_d32_async(g.conv_state.ptr(), 0, g.conv_state.len() / 4)?;
+        stream.memset_d32_async(g.ssm_state.ptr(), 0, g.ssm_state.len() / 4)?;
+        Ok(())
+    }
+
     pub fn zero_recurrent(&mut self, stream: &Stream) -> Result<()> {
-        for g in &self.gdp_layers {
-            stream.memset_d32_async(g.conv_state.ptr(), 0, g.conv_state.len() / 4)?;
-            stream.memset_d32_async(g.ssm_state.ptr(), 0, g.ssm_state.len() / 4)?;
+        for i in 0..self.gdp_layers.len() {
+            self.zero_gdp_layer(stream, i)?;
         }
         Ok(())
     }

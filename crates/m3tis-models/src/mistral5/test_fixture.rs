@@ -48,6 +48,25 @@ pub(crate) fn write_mistral5_fixture_with_widths(
     exp_lat: usize,
     width: impl Fn(usize) -> usize,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
+    write_fixture(dir, flash_mode, num_exp, topk, exp_lat, width, false)
+}
+
+pub(crate) fn write_mistral5_reap_fixture(
+    dir: &Path,
+    flash: bool,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    write_fixture(dir, flash, 32, 2, if flash { 1024 } else { 768 }, |_| 256, true)
+}
+
+fn write_fixture(
+    dir: &Path,
+    flash_mode: bool,
+    num_exp: usize,
+    topk: usize,
+    exp_lat: usize,
+    width: impl Fn(usize) -> usize,
+    extra_moe: bool,
+) -> (std::path::PathBuf, std::path::PathBuf) {
     let dim = 256usize;
     let hidden = 512usize;
     let vocab = 256usize;
@@ -63,10 +82,12 @@ pub(crate) fn write_mistral5_fixture_with_widths(
     let bias_space = if flash_mode { "logit" } else { "score" };
     let mtp_shortcut = if flash_mode { "false" } else { "true" };
 
+    let pattern = if extra_moe { "M-*EME*E" } else { "M-*EM" };
+    let n_layers = pattern.len();
     let params = format!(
         r#"{{
   "dim": {dim},
-  "n_layers": 5,
+  "n_layers": {n_layers},
   "head_dim": 256,
   "hidden_dim": {hidden},
   "n_heads": {n_heads},
@@ -76,7 +97,7 @@ pub(crate) fn write_mistral5_fixture_with_widths(
   "max_position_embeddings": 1024,
   "squared_relu_tanh_clamp_scale": 16.0,
   "unemb_logits_in_fp32": true,
-  "hybrid_layer_pattern": "M-*EM",
+  "hybrid_layer_pattern": "{pattern}",
   "residual": {{
     "wide_residual": {{
       "num_residuals": 3,
@@ -517,6 +538,23 @@ pub(crate) fn write_mistral5_fixture_with_widths(
         &mut rng,
     );
 
+    // A shortcut router reads the residual *before* its mixer. Later routers expose
+    // the DSA and second GDP outputs to trace comparisons.
+    if extra_moe {
+        for i in 0..tensors.len() {
+            if let Some(rest) = tensors[i].0.strip_prefix("layers.2.") {
+                let mut copy = tensors[i].clone();
+                copy.0 = format!("layers.6.{rest}");
+                if !rest.starts_with("attention") {
+                    let mut ffn = copy.clone();
+                    ffn.0 = format!("layers.4.{rest}");
+                    tensors.push(ffn);
+                }
+                tensors.push(copy);
+            }
+        }
+    }
+
     // MTP outer weights
     push_bf16(
         &mut tensors,
@@ -695,9 +733,9 @@ pub(crate) fn write_mistral5_fixture_with_widths(
     }
     sf.flush().unwrap();
 
-    // Write M3TISPK4 pack for 2 MoE layers (trunk + MTP) x 8 experts
+    // One pack layer per trunk MoE, plus the MTP layer.
     let pack_path = dir.join("experts.m3tis");
-    let layers = 2usize;
+    let layers = pattern.matches('E').count() + 1;
     let align4k = |n: u64| (n + 4095) & !4095;
     let mut max_strides = [0u64; 3];
     let zeros = [0u8; 4096];

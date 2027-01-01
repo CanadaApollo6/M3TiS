@@ -936,6 +936,34 @@ impl InferenceEngine for Mistral5Engine {
         Ok(())
     }
 
+    fn calibrate_reap_episodes(
+        &mut self,
+        episodes: &[&[i32]],
+        macro_batch_tokens: Option<usize>,
+        on_batch: &mut dyn FnMut(usize, usize, f64),
+    ) -> Result<()> {
+        for (i, ep) in episodes.iter().enumerate() {
+            if ep.is_empty() || ep.len() > self.state.max_ctx {
+                return Err(format!(
+                    "Mistral 5 episode {} has {} tokens, expected 1..={}",
+                    i + 1, ep.len(), self.state.max_ctx
+                ).into());
+            }
+        }
+        if episodes.len() <= 1 || macro_batch_tokens == Some(0) {
+            return crate::engine::calibrate_reap_serial(self, episodes, on_batch);
+        }
+        // A loaded drafter contributes its own REAP observations during MTP catch-up.
+        // The calibration CLI loads only the trunk.
+        if self.state.mtp.is_some()
+            || std::env::var("M3TIS_MISTRAL5_TRACE_LAYERS").as_deref() == Ok("1")
+        {
+            eprintln!("[mistral5] serial REAP prefill to preserve MTP or layer debug traces");
+            return crate::engine::calibrate_reap_serial(self, episodes, on_batch);
+        }
+        self.calibrate_reap_batches(episodes, macro_batch_tokens, on_batch)
+    }
+
     fn take_reap_profile(&mut self) -> Option<ReapProfile> {
         self.reap_bufs = None;
         self.reap_profile.take()
@@ -2586,6 +2614,88 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn gpu_mistral5_reap_macro_batch_parity() -> Result<()> {
+        use m3tis_format::reap::ReapTrace;
+
+        let ctx = CudaContext::new(0)?;
+        let inputs: Vec<Vec<i32>> = [19, 7, 37, 11, 29]
+            .into_iter()
+            .enumerate()
+            .map(|(e, n)| (0..n).map(|t| ((e * 47 + t * 31) % 240 + 1) as i32).collect())
+            .collect();
+        let episodes: Vec<_> = inputs.iter().map(Vec::as_slice).collect();
+        for flash in [false, true] {
+            let dir = temp_dir("reap_macro");
+            let (ckpt, pack) = write_mistral5_reap_fixture(&dir, flash);
+            let opts = LoadOptions {
+                vram_gib: Some(0.0001),
+                ram_gib: 0.0,
+                max_ctx: 40,
+                max_chunk_rows: 8,
+                prefill_batch: 32,
+                disable_drafter: true,
+                ..LoadOptions::default()
+            };
+            let mut eng = Mistral5Engine::load(&ctx, &ckpt, &pack, &opts)?;
+            assert_eq!(eng.cfg.mtp.as_ref().unwrap().shortcut_moe, !flash);
+            assert_eq!(eng.cfg.expert_latent_dim, if flash { 1024 } else { 768 });
+            assert!(eng.cfg.num_gdp_layers >= 2 && eng.cfg.dsa_topk < 7);
+            let layers = eng.cfg.num_moe_layers;
+            assert_eq!(layers, 3);
+            for bad in [&[][..], &[1; 41][..]] {
+                assert!(eng.calibrate_reap_episodes(&[episodes[0], bad], None, &mut |_, _, _| {
+                    panic!("must validate all episodes before processing")
+                }).is_err());
+            }
+            let calibrate = |eng: &mut Mistral5Engine, name: &str, cap| -> Result<_> {
+                let traces = dir.join(name);
+                eng.set_reap_calibration(true)?;
+                eng.set_reap_trace_dir(Some(&traces))?;
+                let mut batches = Vec::new();
+                eng.layer_major_batches = 0;
+                eng.calibrate_reap_episodes(&episodes, cap, &mut |n, rows, _| {
+                    batches.push((n, rows));
+                })?;
+                eng.set_reap_trace_dir(None)?;
+                let profile = eng.take_reap_profile().unwrap();
+                assert_eq!(profile.total_tokens, 103);
+                let mut files = Vec::new();
+                for layer in 0..layers {
+                    let bytes = std::fs::read(traces.join(format!("layer_{layer:02}.bin")))?;
+                    let t = ReapTrace::read(&bytes, layer)?;
+                    assert_eq!(t.latent_in.len(), 103 * eng.cfg.expert_latent_dim);
+                    assert_eq!(t.tags.len(), 103 * 2);
+                    assert_eq!(t.weights.len(), 103 * 2);
+                    files.push(bytes);
+                }
+                Ok((profile, files, batches))
+            };
+            let before = eng.pool.stats.disk_bytes;
+            let (serial, expected, calls) = calibrate(&mut eng, "serial", Some(0))?;
+            let serial_bytes = eng.pool.stats.disk_bytes - before;
+            assert_eq!(calls, [(1, 19), (1, 7), (1, 37), (1, 11), (1, 29)]);
+            let before = eng.pool.stats.disk_bytes;
+            let (batched, files, calls) = calibrate(&mut eng, "batched", Some(63))?;
+            let batch_bytes = eng.pool.stats.disk_bytes - before;
+            eprintln!("Flash={flash} serial={serial_bytes} batched={batch_bytes} disk bytes");
+            assert!(batch_bytes > 0 && batch_bytes < serial_bytes);
+            assert_eq!(calls, [(3, 63), (2, 40)]);
+            assert_eq!(eng.layer_major_batches, calls.len());
+            assert!(eng.state.prefix_tokens.is_empty() && !eng.state.has_logits);
+            assert_eq!(eng.state.pos, 0);
+            for (layer, (a, b)) in expected.iter().zip(&files).enumerate() {
+                assert!(a == b, "Flash={flash} layer {layer} trace bytes differ");
+            }
+            for (i, (a, b)) in serial.stats.iter().zip(&batched.stats).enumerate() {
+                assert_eq!(a, b, "Flash={flash} expert {i}");
+            }
+            assert_eq!(serial, batched);
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
     }
 
     #[test]

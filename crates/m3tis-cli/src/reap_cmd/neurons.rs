@@ -2335,6 +2335,55 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn gpu_mistral5_reap_macro_batch_cli() -> Result<()> {
+        for flash in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let (dir, src) = test_fixture::write_mistral5_reap_fixture(tmp.path(), flash);
+            fs::write(
+                dir.join("tokenizer.json"),
+                r#"{"model":{"type":"BPE","vocab":{"a":1,"b":2,"c":3,"d":4},"merges":[]}}"#,
+            )?;
+            let mut eps = File::create(dir.join("episodes.jsonl"))?;
+            for (i, n) in [19, 7, 37, 11, 29].into_iter().enumerate() {
+                let ids: Vec<_> = (0..n).map(|t| (i + t) % 4 + 1).collect();
+                writeln!(eps, "{}", serde_json::json!({
+                    "id": i.to_string(), "token_ids": ids,
+                    "split": if i == 1 { "val" } else { "train" },
+                }))?;
+            }
+            let run = |name: &str, cap: Option<&str>| -> Result<_> {
+                let traces = dir.join(name);
+                let profile = dir.join(format!("{name}.bin"));
+                let mut args = vec![
+                    "calibrate".into(), dir.display().to_string(), src.display().to_string(),
+                    "--episodes".into(), dir.join("episodes.jsonl").display().to_string(),
+                    "--traces-dir".into(), traces.display().to_string(),
+                    "--out".into(), profile.display().to_string(),
+                    "--ram-gib".into(), "0".into(), "--vram-gib".into(), "0.5".into(),
+                    "--no-weight-cache".into(),
+                ];
+                if let Some(n) = cap {
+                    args.extend(["--macro-batch-tokens".into(), n.into()]);
+                }
+                reap(&args)?;
+                Ok((fs::read(profile)?, traces))
+            };
+            let (reference, serial) = run("serial", Some("0"))?;
+            let (profile, batched) = run("auto", None)?;
+            assert!(profile == reference, "Flash={flash} profile bytes differ");
+            for file in [TRACE_TOKENS, "layer_00.bin", "layer_01.bin", "layer_02.bin"]
+                .into_iter()
+                .chain(crate::reap_cmd::episodes::SIDECARS)
+            {
+                assert!(fs::read(serial.join(file))? == fs::read(batched.join(file))?,
+                    "Flash={flash} {file} differs");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn calibrate_prune_neurons_reload_nano_flash() -> Result<()> {
         for flash in [false, true] {
             let tmp = tempfile::tempdir()?;

@@ -18,8 +18,7 @@ use m3tis_cuda::CudaContext;
 use m3tis_format::reap::{ReapMetric, ReapPlanOpts, ReapProfile};
 use m3tis_format::tokenizer::BpeTokenizer;
 use m3tis_format::PackCatalog;
-use m3tis_models::engine::{open_engine, GenerateRequest, LoadOptions, ModelArch};
-use m3tis_models::glm53::ForwardOpts;
+use m3tis_models::engine::{open_engine, LoadOptions, ModelArch};
 use std::error::Error;
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -30,10 +29,11 @@ use std::time::Instant;
 const CALIBRATE_USAGE: &str = "\
 usage: m3tis reap calibrate <model|checkpoint_dir> [pack.m3tis] (--corpus <file> ... | --episodes <path.jsonl>) --out <reap.bin>
        [--traces-dir <dir>] [--engram-dir <PATH>] [--max-tokens 32768] [--chunk <1..32768>] [--ram-gib 12.0] [--vram-gib <f>]
-       [--prewarm] [--prewarm-ram] [--dense-exl3 | --no-dense-exl3]
+       [--macro-batch-tokens <N>] [--prewarm] [--prewarm-ram] [--dense-exl3 | --no-dense-exl3]
        [--weight-cache-dir <dir> | --no-weight-cache] [--weight-cache-max-gib 32.0] [--force]
        REAP++ traces support Qwen4Exp, GLM-5.3, Inkling-2, Nemotron-H, Mistral 5, ERNIE-5.5 and DeepSeek-V4/V4.1/INTELLECT-4.
        --chunk defaults to 2048 for --corpus and 32768 for --episodes.
+       --macro-batch-tokens caps Mistral 5 batches of independent episodes (default auto, 0 disables).
        --traces-dir saves row-aligned tokens, episode IDs, splits, weights and a v2 manifest.";
 
 const PRUNE_USAGE: &str = "\
@@ -458,6 +458,7 @@ struct CalibrateArgs {
     out_path: PathBuf,
     max_tokens: usize,
     chunk_tokens: usize,
+    macro_batch_tokens: Option<usize>,
     ram_gib: f64,
     vram_gib: Option<f64>,
     prewarm_vram: bool,
@@ -474,6 +475,7 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
     let mut out_path: Option<PathBuf> = None;
     let mut max_tokens: usize = 32_768;
     let mut chunk = None;
+    let mut macro_batch_tokens = None;
     let mut ram_gib: f64 = 12.0;
     let mut vram_gib: Option<f64> = None;
     let mut prewarm_vram = false;
@@ -516,6 +518,12 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
                 max_tokens = v
                     .parse()
                     .map_err(|_| format!("invalid --max-tokens '{v}'\n{CALIBRATE_USAGE}"))?;
+            }
+            "--macro-batch-tokens" => {
+                let v = next_val(args, &mut i, a, CALIBRATE_USAGE)?;
+                macro_batch_tokens = Some(v.parse::<usize>().map_err(|_| {
+                    format!("invalid --macro-batch-tokens '{v}'\n{CALIBRATE_USAGE}")
+                })?);
             }
             "--chunk" => {
                 let v = next_val(args, &mut i, "--chunk", CALIBRATE_USAGE)?;
@@ -603,6 +611,7 @@ fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, Box<dyn Error>
         out_path,
         max_tokens,
         chunk_tokens,
+        macro_batch_tokens,
         ram_gib,
         vram_gib,
         prewarm_vram,
@@ -727,17 +736,17 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
             .into());
     }
     let tokenizer = BpeTokenizer::from_path(&ckpt_dir)?;
-    let cap = match arch {
-        ModelArch::DeepseekV4 => parsed.chunk_tokens.min(
+    let mistral5 = (arch == ModelArch::Mistral5)
+        .then(|| m3tis_models::mistral5::config::Mistral5Config::from_ckpt_dir(&ckpt_dir))
+        .transpose()?;
+    let cap = match (arch, &mistral5) {
+        (ModelArch::DeepseekV4, _) => parsed.chunk_tokens.min(
             m3tis_models::deepseek_v4::DeepseekV4Config::parse(&fs::read(
                 ckpt_dir.join("config.json"),
             )?)?
             .max_positions,
         ),
-        ModelArch::Mistral5 => parsed.chunk_tokens.min(
-            m3tis_models::mistral5::config::Mistral5Config::from_ckpt_dir(&ckpt_dir)?
-                .max_position_embeddings,
-        ),
+        (_, Some(cfg)) => parsed.chunk_tokens.min(cfg.max_position_embeddings),
         _ => parsed.chunk_tokens,
     };
     if cap == 0 {
@@ -755,7 +764,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
         prepare_trace_dir(dir, &pack_path, &inputs, &parsed.out_path, parsed.force)?;
     }
 
-    let load_opts = LoadOptions {
+    let mut load_opts = LoadOptions {
         engram_dir: parsed.engram_dir,
         dense_exl3,
         weight_cache_dir,
@@ -774,6 +783,16 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
         prewarm_ram: parsed.prewarm_ram,
         ..LoadOptions::default()
     };
+
+    if let Some(cfg) = mistral5
+        && episodes.len() > 1
+        && parsed.macro_batch_tokens != Some(0)
+        && parsed.vram_gib.is_none()
+    {
+        let total = episodes.iter().map(|ep| ep.tokens.len()).sum::<usize>();
+        let target = parsed.macro_batch_tokens.unwrap_or(total).min(total);
+        load_opts.vram_headroom_gib = cfg.reap_headroom_gib(target);
+    }
 
     let ctx = CudaContext::new(0)?;
     let mut engine = open_engine(&ctx, &ckpt_dir, &pack_path, &load_opts)?;
@@ -814,51 +833,41 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let t_cal = Instant::now();
     let mut done_tokens = 0usize;
-    let calibration: Result<(), Box<dyn Error>> =
-        chunks.iter().enumerate().try_for_each(|(ci, chunk)| {
-            let req = GenerateRequest {
-                prompt_tokens: chunk,
-                max_tokens: 0,
-                max_drafts: 0,
-                conf_threshold: 0.0,
-                temperature: 0.0,
-                top_p: 1.0,
-                min_p: 0.0,
-                seed: 1,
-                fwd_opts: ForwardOpts::default(),
-                vision_spans: &[],
-            };
-            let res = engine.generate_stream(&req, &mut |_| false)?;
-            done_tokens += chunk.len();
-            let dt = t_cal.elapsed().as_secs_f64().max(1e-6);
+    let mut done_episodes = 0;
+    let mut batch = 0usize;
+    let calibration = engine.calibrate_reap_episodes(
+        &chunks,
+        parsed.macro_batch_tokens,
+        &mut |count, tokens, secs| {
+            batch += 1;
+            done_episodes += count;
+            done_tokens += tokens;
+            let elapsed = t_cal.elapsed().as_secs_f64().max(1e-6);
+            let kind = if count > 1 { "macro-batch" } else { "batch" };
+            let unit = if count == 1 { "episode" } else { "episodes" };
             println!(
-                "  chunk {}/{}: {} tok ({:.2}s, {:.0} tok/s | cumulative {}/{} tok, {:.0} tok/s)",
-                ci + 1,
+                "  {kind} {batch}: {count} {unit}, {tokens} tok ({secs:.2}s, {:.0} tok/s | \
+                 cumulative {done_episodes}/{} episodes, {done_tokens}/{total_tokens} tok, {:.0} tok/s)",
+                tokens as f64 / secs.max(1e-6),
                 chunks.len(),
-                chunk.len(),
-                res.prefill_secs,
-                chunk.len() as f64 / res.prefill_secs.max(1e-6),
-                done_tokens,
-                total_tokens,
-                done_tokens as f64 / dt,
+                done_tokens as f64 / elapsed,
             );
-            Ok(())
-        });
+        },
+    );
     engine.set_reap_trace_dir(None)?;
     calibration?;
 
     let profile = engine
         .take_reap_profile()
         .ok_or("engine returned no REAP profile after calibration")?;
+    if profile.total_tokens != total_tokens as u64 {
+        return Err(format!(
+            "REAP calibrated {} of {} tokens, refusing to write calibration output",
+            profile.total_tokens, total_tokens
+        )
+        .into());
+    }
     if let Some(dir) = &parsed.traces_dir {
-        // REAP disables prefix reuse and prefill consumes each chunk in prompt order.
-        if profile.total_tokens != total_tokens as u64 {
-            return Err(format!(
-                "REAP calibrated {} of {} tokens, refusing to write {TRACE_TOKENS}",
-                profile.total_tokens, total_tokens
-            )
-            .into());
-        }
         let layers = neurons::trunk_layers(arch, &ckpt_dir, profile.layers)?;
         episodes::save(dir, &episodes, arch, &ckpt_dir, &pack_path, layers)?;
     }
