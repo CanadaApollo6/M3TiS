@@ -958,12 +958,14 @@ impl PrefixCache {
         }
 
         if let Some(idx) = best_ram {
-            let snap = self.snapshots[idx].clone();
-            validate_snapshot(model, state, need, &snap)?;
+            validate_snapshot(model, state, need, &self.snapshots[idx])?;
             self.invalidate_live();
-            restore_kv_session(&model.dev, state, &snap, true)?;
-            copy_snapshot_to_device(model, state, need_mtp, &snap)?;
+            // Invalidation leaves the snapshot in place. The copy synchronizes before returning.
+            let snap = &self.snapshots[idx];
+            restore_kv_session(&model.dev, state, snap, true)?;
+            copy_snapshot_to_device(model, state, need_mtp, snap)?;
             let cached_len = snap.tokens.len();
+            let cached_vision = snap.vision_spans.clone();
             let rope_delta = snap.rope_delta;
             let last_logits = snap.last_logits.clone();
             let (last_stack, mtp_pos) = if need_mtp {
@@ -980,8 +982,8 @@ impl PrefixCache {
                 None
             };
             self.record_live_after_prefill(
-                &snap.tokens,
-                &snap.vision_spans,
+                &prompt[..cached_len],
+                &cached_vision,
                 rope_delta,
                 last_logits.clone(),
                 last_stack.clone(),
